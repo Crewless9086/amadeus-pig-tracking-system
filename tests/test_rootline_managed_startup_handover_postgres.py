@@ -248,12 +248,23 @@ def test_actual_loader_fresh_claim_gets_grace_then_real_recovery(db,kind):
     assert not dispatch(body,kind,lambda:calls.append('ON'))['accepted_unambiguous']
 
 
-def test_injector_parent_stop_remains_a_fence_mixer_has_no_parent(db):
-    body,family=execution(db,'injector')
-    seed(db,'mark_stopping',{'execution_id':body['zone_execution_id']})
-    assert dispatch(body,'injector',lambda:{'accepted_unambiguous':True})['status']=='parent_edge_authority_revoked'
-    mixer,_=execution(db,'mixer')
-    assert dispatch(mixer,'mixer',lambda:{'accepted_unambiguous':True})['accepted_unambiguous']
+@pytest.mark.parametrize('kind',['injector','mixer'])
+def test_injector_parent_stop_remains_a_fence_mixer_has_no_parent(db,kind):
+    body,_=execution(db,kind)
+    parent=body.get('zone_execution_id') or 'UNRELATED-PARENT-'+uuid.uuid4().hex
+    seed(db,'mark_stopping',{'execution_id':parent})
+    calls=[]
+    def sender():
+        calls.append('ON')
+        return {'accepted_unambiguous':True}
+    outcome=dispatch(body,kind,sender)
+    if kind=='injector':
+        assert outcome['status']=='parent_edge_authority_revoked'
+        mixer,_=execution(db,'mixer')
+        assert dispatch(mixer,'mixer',sender)['status']=='shared_fertilizer_pump_busy'
+        assert calls==[]  # Revocation does not silently retire the injector claim.
+    else:
+        assert outcome['accepted_unambiguous'] and calls==['ON']
 
 @pytest.mark.parametrize('kind',['mixer','injector','borehole'])
 @pytest.mark.parametrize('late_off',[False,True])

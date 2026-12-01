@@ -356,6 +356,11 @@ def _run_rootline_managed_device_cycle(*, evidence, transport, environ=None,
         ("FERTILIZER-INJECTION-CH1", "ROOTLINE_FERTILIZER_INJECTION_ENABLED"),
         ("BOREHOLE-1-MINI-R4-CH1", "ROOTLINE_BOREHOLE_ENABLED")) if _enabled(source, flag)}
     pending -= active_ids
+    # Do not spend an injector preparation slot while this safety pass still
+    # owns the shared pump for mixing, including the pass that closes it.
+    if "FERTILIZER-MIXER-CH2" in active_ids and "FERTILIZER-INJECTION-CH1" in pending:
+        pending.discard("FERTILIZER-INJECTION-CH1")
+        outcomes.append(_admission_rejection("FERTILIZER-INJECTION-CH1", "shared_fertilizer_pump_busy"))
     if not allow_new_starts or not auxiliary_inventory_proven:
         pending -= set(DEVICE_KEYS)
     if not allow_borehole_starts or active_borehole or not borehole_inventory_proven:

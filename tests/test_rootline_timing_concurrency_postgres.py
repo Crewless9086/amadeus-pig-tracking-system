@@ -81,7 +81,7 @@ def test_weather_snapshot_preserves_live_safety_holds(weather_db,gate):
     assert status==200 and snapshot["rain_release"]["continuous_zero_rain_confirmed"] is False
 
 
-def test_distinct_auxiliaries_claim_together_but_same_device_replay_is_rejected(db):
+def test_shared_pump_claims_have_one_winner_and_same_device_replay_is_rejected(db):
     at=datetime.now(timezone.utc)
     parent={"execution_id":"PARENT-"+uuid.uuid4().hex,"job_id":"ROOTLINE-IRRIGATION-JOB-"+"A"*24,
         "job_sha256":"a"*64,"segment_identity":"ROOTLINE-JOB-SEGMENT-"+"B"*24,
@@ -98,13 +98,22 @@ def test_distinct_auxiliaries_claim_together_but_same_device_replay_is_rejected(
         **{key:parent[key] for key in ("job_id","job_sha256","segment_identity","zone_id")}}
     with ThreadPoolExecutor(max_workers=2) as pool:
         results=list(pool.map(lambda body:store.rootline_irrigation_execution_store("claim_auxiliary_before_on",body),(mixer,injector)))
-    assert all(result["created"] for result in results)
+    assert sum(result["created"] is True for result in results)==1
+    winner=next(body for body,result in zip((mixer,injector),results) if result["created"])
+    assert next(result for result in results if not result["created"])["status"]=="shared_fertilizer_pump_busy"
     all_active=store.rootline_irrigation_execution_store("load_active_auxiliaries",None)
-    assert {row["execution_id"] for row in all_active}=={mixer["execution_id"],injector["execution_id"]}
-    for body in (mixer,injector):
+    assert {row["execution_id"] for row in all_active}=={winner["execution_id"]}
+    loser=next(body for body in (mixer,injector) if body is not winner)
+    assert store.rootline_irrigation_execution_store("load_active_auxiliary",loser["auxiliary_device_id"]) is None
+    assert store.rootline_irrigation_execution_store("claim_auxiliary_before_on",loser)["status"]=="shared_fertilizer_pump_busy"
+    for body in (winner,):
         selected=store.rootline_irrigation_execution_store("load_active_auxiliary",body["auxiliary_device_id"])
         assert selected["execution_id"]==body["execution_id"]
         duplicate={**body,"execution_id":uuid.uuid4().hex,"consumption_key":uuid.uuid4().hex}
         assert store.rootline_irrigation_execution_store("claim_auxiliary_before_on",duplicate)["created"] is False
+    assert store.rootline_irrigation_execution_store("load_active_auxiliary",None)["execution_id"]==winner["execution_id"]
+
+    # Legacy overlapping claims remain ambiguous; admission above cannot create them.
+    seed(db,"claim_auxiliary_before_on",loser)
     with pytest.raises(store.RootlineExecutionStoreUnavailable):
         store.rootline_irrigation_execution_store("load_active_auxiliary",None)
