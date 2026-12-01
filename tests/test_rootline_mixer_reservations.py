@@ -368,7 +368,7 @@ def legacy_provider_chain(*, at=NOW-timedelta(days=1), duration=600, identity='S
         'control_completion_proof':'authoritative_provider_on_then_off',
         'accounted_mixing_seconds':duration,'physical_outcome':'Unknown'})
     return [event('claim_auxiliary_before_on',claim),event('claim_auxiliary_dispatch',claim),
-        event('record_auxiliary_on_outcome',{**claim,'on_attempts':1,'on_outcome':{
+        event('record_auxiliary_on_outcome',{**{k:v for k,v in claim.items() if k not in {'action','event_id'}},'on_attempts':1,'on_outcome':{
             'event':'controller_1_ch2_on','status':'accepted','provider_status':200,'accepted_unambiguous':True}}),
         active,event('claim_auxiliary_off_attempt',{'execution_id':identity,'attempt':1}),
         event('record_auxiliary_off_outcome',{'execution_id':identity,'attempt':1,'outcome':{
@@ -623,3 +623,108 @@ def test_interrupted_start_cannot_claim_completed_work(field, value):
     rows[-1][field] = value
     rows[-1] = event(rows[-1]['action'], mixer._body(rows[-1]))
     assert mixer.closed_interrupted_command_session(rows, now=NOW+timedelta(seconds=700)) is None
+
+
+def no_send_recovered_chain(*, at, session, identity='ROOTLINE-AUX-NO-SEND', reported=False):
+    # Synthetic identities/permit; production ECFC chronology and writer shape.
+    claim = chain(at=at, session=session, identity=identity)[0]
+    claim = event('claim_auxiliary_before_on',
+        {**claim, 'provider_capacity_permit':'home_assistant:synthetic-test'})
+    off = receipt(claim, 'OFF', at=at+timedelta(minutes=7), attempt=2)
+    if reported:
+        off.pop('controller_acceptance')
+        stamp=off['command_attempted_at']
+        off['confirmation_scope']='ha_service_and_addon_report'
+        off['reported_confirmation']={'version':'rootline_ha_reported_command.v1',
+            'accepted':True,'status':'ha_report_confirmed','service_command_attempted':True,
+            'confirmation_scope':'ha_service_and_addon_report','physical_state_proof':False,
+            'mqtt_retained':False,'device_id':off['device_id'],'channel':2,'state':'OFF',
+            'attempt_id':off['idempotency_key'],'entity_id':off['entity_id'],
+            'topic':'cube2ha/switch/100204d497/toggle_2/state','report_digest':'a'*64,
+            'issued_at':stamp,'expires_at':(ca.moment(stamp)+timedelta(seconds=30)).isoformat(),
+            'consumed_at':stamp,'service_started_at':stamp,'service_completed_at':stamp,'reported_at':stamp}
+        off['receipt_sha256']=ca.digest({k:v for k,v in off.items() if k!='receipt_sha256'})
+    terminal=ca.terminal(claim,off,now=at+timedelta(minutes=7),reason='interrupted_start_or_invalid_deadline')
+    terminal.update(on_not_dispatched=True,command_program_completed=False,command_accounted_mixing_seconds=0,accounted_mixing_seconds=0,control_completed=False)
+    return [claim,event('claim_auxiliary_dispatch',claim),
+        event('record_auxiliary_on_outcome',{**{k:v for k,v in claim.items() if k not in {'action','event_id'}},'on_attempts':1,'on_outcome':{
+            'status':'home_assistant_command_not_sent','accepted_unambiguous':False,'provider_command_attempted':False}}),
+        event('claim_auxiliary_off_attempt',{'execution_id':identity,'attempt':1}),
+        event('contain_auxiliary_device',{**claim,'reason':'off_command_failed_or_unknown','on_not_dispatched':True}),
+        event('claim_auxiliary_off_attempt',{'execution_id':identity,'attempt':2}),
+        event('record_auxiliary_off_outcome',{'execution_id':identity,'attempt':2,'outcome':off}),
+        event('record_auxiliary_completed',terminal)]
+
+
+@pytest.mark.parametrize('reported',[False,True])
+def test_proven_no_send_continues_same_reservation_without_credit_or_replay(reported):
+    first=chain(at=NOW-timedelta(minutes=40),elapsed_us=712_411_341,session=mixer.initial_session(NOW),identity='FIRST')
+    second_at=NOW-timedelta(minutes=20)
+    session=mixer.project_mixer_sessions(first,now=second_at)['mixer_session']
+    second=no_send_recovered_chain(at=second_at,session=session,reported=reported)
+    rows=first+second
+    projected=mixer.project_mixer_sessions(rows,now=NOW)
+    assert projected['session_history_valid']
+    assert projected['session_reserved_microseconds']==1_312_411_341
+    assert projected['command_accounted_microseconds']==712_411_341
+    assert projected['known_residual_microseconds']==600_000_000
+    child=projected['mixer_session']
+    assert child['kind']=='continuation' and child['session_number']==3
+    assert child['root_execution_id']==second[0]['execution_id']
+    assert child['reservation_id']==session['reservation_id']
+    assert mixer.session_key(child)!=mixer.session_key(session)
+    continued=chain(at=NOW,session=child,identity='NEW-CHILD')
+    done=mixer.project_mixer_sessions(rows+continued,now=NOW+timedelta(minutes=11))
+    assert done['session_history_valid']
+    assert done['session_reserved_microseconds']==1_312_411_341
+    assert done['command_accounted_microseconds']==1_312_411_341
+    assert done['mixer_session']['kind']=='reservation'
+    assert done['mixer_session']['maximum_duration_seconds']==487
+    last=chain(at=NOW+timedelta(minutes=12),session=done['mixer_session'],duration=487,identity='FINAL')
+    final=mixer.project_mixer_sessions(rows+continued+last,now=NOW+timedelta(minutes=21))
+    assert final['session_history_valid'] and final['mixer_session'] is None
+    assert final['command_accounted_microseconds']==1_799_411_341
+    assert final['command_shortfall_microseconds']==588_659  # unchanged whole-second limit
+
+
+@pytest.mark.parametrize('defect',['attempted','unknown','accepted_on','missing_off','retained','wrong_attempt',
+    'stale_off','later_hold','later_off','manual','active','hash','credit','hold_channel','hold_device','hold_binding','hold_receipt'])
+def test_no_send_residual_never_refunds_uncertain_or_unclosed_start(defect):
+    rows=no_send_recovered_chain(at=NOW-timedelta(minutes=20),session=mixer.initial_session(NOW),reported=True)
+    if defect=='attempted': rows[2]['on_outcome']['provider_command_attempted']=True
+    if defect=='unknown': rows[2]['on_outcome']['provider_command_attempted']=None
+    if defect=='accepted_on': rows[2]['on_outcome']['accepted_unambiguous']=True
+    if defect=='missing_off': rows.pop(-2)
+    if defect=='retained': rows[-1]['command_off_receipt']['reported_confirmation']['mqtt_retained']=True
+    if defect=='wrong_attempt': rows[5]['attempt']=rows[6]['attempt']=3
+    if defect=='stale_off': rows[-1]['command_off_receipt']['reported_confirmation']['reported_at']=(NOW-timedelta(hours=1)).isoformat()
+    if defect=='later_hold': rows.insert(-1,deepcopy(rows[4]))
+    if defect=='later_off': rows.insert(-1,event('claim_auxiliary_off_attempt',{'execution_id':rows[0]['execution_id'],'attempt':3}))
+    if defect=='manual': rows[-1]['manual_isolation_active']=True
+    if defect=='active': rows.insert(3,event('mark_auxiliary_active',rows[0]))
+    if defect=='credit': rows[-1]['command_accounted_mixing_seconds']=1
+    if defect=='hold_channel': rows[4]['channel']=1
+    if defect=='hold_device': rows[4]['device_id']='OTHER'
+    if defect=='hold_binding': rows[4]['eligibility_id']='OTHER'
+    if defect=='hold_receipt': rows[4]['command_off_receipt']=deepcopy(rows[-1]['command_off_receipt'])
+    # Rehash semantic defects so failures cannot rely on stale event hashes.
+    if defect!='hash':
+        rows=[event(row['action'],{k:v for k,v in row.items() if k not in {'action','event_id'}}) for row in rows]
+    else: rows[-1]['event_id']='FORGED'
+    result=mixer.project_mixer_sessions(rows,now=NOW)
+    assert not result['session_history_valid']
+    assert result['mixer_session'] is None and result['known_residual_microseconds']==0
+    assert result['session_reserved_microseconds']==600_000_000
+    assert result['command_accounted_microseconds']==0
+
+
+def test_no_send_hold_may_carry_its_actual_earlier_confirmed_off():
+    rows=no_send_recovered_chain(at=NOW-timedelta(minutes=20),session=mixer.initial_session(NOW))
+    earlier=receipt(rows[0],'OFF',at=NOW-timedelta(minutes=19),attempt=1)
+    rows[4]['command_off_receipt']=earlier
+    rows.insert(4,event('record_auxiliary_off_outcome',{
+        'execution_id':rows[0]['execution_id'],'attempt':1,'outcome':earlier}))
+    rows=[event(row['action'],{k:v for k,v in row.items() if k not in {'action','event_id'}}) for row in rows]
+    result=mixer.project_mixer_sessions(rows,now=NOW)
+    assert result['session_history_valid'] and result['known_residual_microseconds']==600_000_000
+    assert result['command_accounted_microseconds']==0

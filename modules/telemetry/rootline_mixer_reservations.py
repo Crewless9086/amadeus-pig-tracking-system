@@ -257,6 +257,86 @@ def closed_interrupted_command_session(rows, *, now):
     return {"terminal": terminal, "started_at": start, "stopped_at": stop}
 
 
+def closed_no_send_command_session(rows, *, now):
+    """Preserve an unused reservation after a proven unsent ON and fresh OFF.
+
+    This is closure and zero consumption, not physical proof or permission to
+    replay the consumed ON. A future child uses the existing continuation key.
+    """
+    from modules.telemetry.rootline_irrigation_execution_store import _no_send_preimage, _event_id
+    from modules.telemetry.rootline_command_acceptance import command_confirmed
+    claims = [row for row in rows if row.get("action") == _CLAIM]
+    if len(claims) != 1:
+        return None
+    claim = claims[0]
+    preimage = _no_send_preimage(rows, claim.get("execution_id"))
+    if preimage is None:
+        return None
+    _, on_row = preimage
+    on = on_row.get("on_outcome") or {}
+    if on.get("status") != "home_assistant_command_not_sent":
+        return None
+    terminals = [row for row in rows if row.get("action") == "record_auxiliary_completed"]
+    dispatches = [row for row in rows if row.get("action") == "claim_auxiliary_dispatch"]
+    barriers = [row for row in rows if row.get("action") == "claim_auxiliary_off_attempt"]
+    outcomes = [row for row in rows if row.get("action") == "record_auxiliary_off_outcome"]
+    if len(terminals) != 1 or len(dispatches) != 1 or not barriers or not outcomes:
+        return None
+    terminal, barrier, outcome = terminals[0], barriers[-1], outcomes[-1]
+    off = outcome.get("outcome") or {}
+    attempt = barrier.get("attempt")
+    claimed = moment(claim.get("claimed_at")); duration = claim.get("maximum_duration_seconds")
+    if (claim.get("auxiliary_device_id") != DEVICE or claim.get("device_type") != "fertilizer_mixer"
+            or claim.get("device_id") != "100204d497" or type(claim.get("channel")) is not int or claim["channel"] != 2
+            or claim.get("acceptance_mode") != MODE or claim.get("stop_mode") != "scheduled"
+            or claim.get("state") != "claimed" or type(claim.get("on_attempts")) is not int or claim["on_attempts"] != 0
+            or claimed is None or type(duration) is not int or not 0 < duration <= 600
+            or moment(claim.get("primary_stop_deadline")) != claimed+timedelta(seconds=duration)
+            or type(attempt) is not int or attempt < 1 or type(outcome.get("attempt")) is not int
+            or outcome["attempt"] != attempt or off.get("idempotency_key") != claim["execution_id"]+":OFF:"+str(attempt)
+            or not command_confirmed(off, claim, "OFF") or not terminal_matches_rows(terminal, rows)
+            or terminal.get("command_off_receipt") != off or terminal.get("command_on_receipt") is not None
+            or terminal.get("reason") != "interrupted_start_or_invalid_deadline"
+            or terminal.get("on_not_dispatched") is not True
+            or any(terminal.get(key) is not False for key in
+                ("command_program_completed", "control_completed", "objective_satisfied", "physical_outcome_verified"))
+            or any(type(terminal.get(key)) is not int or terminal[key] != 0 for key in
+                ("commanded_runtime_seconds", "accounted_mixing_seconds", "verified_runtime_seconds", "command_accounted_mixing_seconds"))):
+        return None
+    allowed = {_CLAIM, "claim_auxiliary_dispatch", "record_auxiliary_on_outcome",
+        "claim_auxiliary_off_attempt", "record_auxiliary_off_outcome", "contain_auxiliary_device",
+        "record_auxiliary_completed", "record_auxiliary_eligibility", "record_notification_delivery"}
+    for index, row in enumerate(rows):
+        if (row.get("execution_id") != claim["execution_id"] or row.get("action") not in allowed
+                or any(key in row and row[key] != claim.get(key) for key in _IMMUTABLE)
+                or row.get("manual_off_active") is True or row.get("manual_isolation_active") is True
+                or row.get("command_on_receipt") is not None
+                or (not _canonical(row) and (row.get("action") not in {"contain_auxiliary_device", "record_auxiliary_completed"} or row.get("event_id") != _event_id(
+                    row["action"], {**_body(row), "action":claim["action"], "event_id":claim["event_id"]})))):
+            return None
+        carried_off = row.get("command_off_receipt")
+        if carried_off is not None and (not isinstance(carried_off, dict) or not any(
+                prior.get("action") == "record_auxiliary_off_outcome"
+                and prior.get("outcome") == carried_off
+                and type(prior.get("attempt")) is int and prior["attempt"] > 0
+                and carried_off.get("idempotency_key") == claim["execution_id"]+":OFF:"+str(prior["attempt"])
+                and command_confirmed(carried_off, claim, "OFF")
+                for prior in rows[:index])):
+            return None
+    if any(any(row.get(key) != claim.get(key) for key in _IMMUTABLE)
+            for row in (dispatches[0], on_row, terminal)):
+        return None
+    positions = [rows.index(row) for row in (claim, dispatches[0], on_row, barrier, outcome, terminal)]
+    holds = [index for index, row in enumerate(rows) if row.get("action") == "contain_auxiliary_device"]
+    obligations = [index for index, row in enumerate(rows)
+        if row.get("action") in {"claim_auxiliary_off_attempt", "record_auxiliary_off_outcome"}]
+    if (positions != sorted(set(positions)) or (holds and max(holds) >= positions[3])
+            or max(obligations) != positions[4]
+            or not claimed <= moment(off.get("command_attempted_at")) <= moment(off.get("accepted_at")) <= now):
+        return None
+    return {"terminal":terminal, "stopped_at":moment(off["accepted_at"])}
+
+
 def closed_legacy_provider_session(rows, *, now):
     """Resolve a verified old controller duty without command credit/refund."""
     selected = _canonical_closed_chain(rows)
@@ -419,6 +499,7 @@ def project_mixer_sessions(executions, *, now):
         overlap = max(0, _micros(min(at+timedelta(seconds=duration), day_end)-max(at, day_start)))
         session = claim.get("mixer_session")
         closed = closed_command_session(history, now=now)
+        no_send = closed_no_send_command_session(history, now=now) if closed is None else None
         legacy = (closed_recovered_command_session(history, now=now)
             or closed_legacy_provider_session(history, now=now)
             or closed_interrupted_command_session(history, now=now)) if closed is None else None
@@ -432,7 +513,7 @@ def project_mixer_sessions(executions, *, now):
         if abort is None:
             abort = next((row for row in history if row.get("action") == "reconcile_unstarted_auxiliary"
                 and _verified_unstarted_auxiliary_reconciliation(row, history)), None)
-        if closed is None and abort is None and legacy is None:
+        if closed is None and abort is None and legacy is None and no_send is None:
             valid = False
         if any(row.get("manual_isolation_active") is True or row.get("manual_off_active") is True for row in history):
             valid = False
@@ -447,7 +528,7 @@ def project_mixer_sessions(executions, *, now):
             reserved += max(overlap, actual_overlap, legacy_overlap)
             commanded += actual_overlap
             sessions += 1
-            predecessor = closed["terminal"] if closed else legacy["terminal"] if legacy else abort
+            predecessor = closed["terminal"] if closed else no_send["terminal"] if no_send else legacy["terminal"] if legacy else abort
             continue
         previous_stop = moment((predecessor or {}).get("command_off_receipt", {}).get("accepted_at"))
         if previous_stop is not None and at < previous_stop:
@@ -484,6 +565,13 @@ def project_mixer_sessions(executions, *, now):
                 and day_start <= closed["stopped_at"] < day_end else 0)
             commanded += actual_overlap
             predecessor = closed["terminal"]
+        elif no_send:
+            # Keep the same envelope and consumed ON identity. Only a fresh
+            # continuation child may use the proven unconsumed remainder.
+            root["remaining_microseconds"] = (max(0, root["envelope_microseconds"]-root["consumed_microseconds"])
+                if day_start <= at and at+timedelta(seconds=duration) <= day_end
+                and day_start <= no_send["stopped_at"] < day_end else 0)
+            predecessor = no_send["terminal"]
         else:
             # Provider closure resolves the duty without converting controller
             # history into accepted-command seconds or unused allowance.
