@@ -622,7 +622,7 @@ def _later_reported_borehole_off(active, reported, *, now):
 
 
 def _finish_command_borehole(active, store, transport, *, now):
-    from modules.telemetry.rootline_command_acceptance import controller_accepted as accepted, terminal
+    from modules.telemetry.rootline_command_acceptance import command_confirmed as accepted, terminal
     prior = store("load_borehole_off_attempts", active["execution_id"]) or []
     off = next((row.get("outcome") for row in prior if accepted(row.get("outcome"), active, "OFF")), None)
     commands = 0 if off else _stop_borehole(active, store, transport)

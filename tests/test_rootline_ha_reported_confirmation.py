@@ -208,3 +208,123 @@ def test_real_websocket_exchange_allows_reported_endpoint_and_rechecks_deadline(
             assert client.request("rootline_observer/reported_command",device_id="100204e9bc")=={"typed":"report"}
             assert calls[0]["type"]=="rootline_observer/reported_command"
     finally: client.close()
+
+
+def borehole_receipt(value, state, at):
+    receipt = reported_receipt(value, state, at)
+    receipt["reported_confirmation"]["topic"] = "cube2ha/switch/1002851416/power/state"
+    return seal(receipt)
+
+
+@pytest.mark.parametrize("proof_kind", ["reported", "native"])
+@pytest.mark.parametrize("persisted", [True, False])
+def test_borehole_confirmed_off_reuses_stored_receipt_or_closes_new_send(proof_kind, persisted):
+    from modules.telemetry.rootline_borehole_commissioning import _finish_command_borehole
+    from tests.test_rootline_command_mode import receipt as native_receipt
+    value = execution(device_id="1002851416", channel=1, auxiliary_device_id=None,
+        device_type="borehole_pump", stop_mode="conditions", primary_stop_deadline=None, stop_requested=True)
+    make = borehole_receipt if proof_kind == "reported" else lambda v, s, at: native_receipt(v, s, at=at)
+    value["command_on_receipt"] = make(value, "ON", AT)
+    off = make(value, "OFF", AT+timedelta(minutes=10))
+    attempts = [{"attempt": 1, "outcome": off}] if persisted else []
+    writes, sends = [], []
+    def store(action, body):
+        if action == "load_borehole_off_attempts":return attempts
+        if action == "dispatch_controller_off":
+            assert not attempts
+            result = body["dispatch"](1)
+            attempts.append({"attempt": 1, "outcome": result})
+            return result
+        assert action == "record_borehole_completed"
+        writes.append(body)
+        return {"success": True}
+    class Transport:
+        def set_state(self, **kwargs):
+            sends.append(kwargs)
+            assert kwargs["state"] == "OFF"
+            return off
+    result = _finish_command_borehole(value, store, Transport(), now=AT+timedelta(minutes=11))
+    assert result["status"] == "borehole_off_command_accepted"
+    assert result["hardware_commands"] == len(sends) == int(not persisted) and len(writes) == 1
+    assert ca.duty_closed(writes[0]) and writes[0]["shutdown_verified"] is False
+    assert writes[0]["command_off_receipt"] == off
+    assert ca.controller_accepted(off, value, "OFF") is (proof_kind == "native")
+
+
+@pytest.mark.parametrize("fault", ["retained", "malformed", "queue_only", "stale", "wrong_attempt"])
+def test_borehole_invalid_reported_off_keeps_shutdown_duty_open(fault):
+    from modules.telemetry.rootline_borehole_commissioning import _finish_command_borehole
+    value = execution(device_id="1002851416", channel=1, auxiliary_device_id=None,
+        device_type="borehole_pump", stop_mode="conditions", primary_stop_deadline=None)
+    off = borehole_receipt(value, "OFF", AT+timedelta(minutes=10))
+    if fault == "retained":off["reported_confirmation"]["mqtt_retained"] = True
+    elif fault == "malformed":off["reported_confirmation"]["reported_at"] = None
+    elif fault == "stale":off["reported_confirmation"]["reported_at"] = AT.isoformat()
+    elif fault == "wrong_attempt":off["reported_confirmation"]["attempt_id"] = "other:OFF:1"
+    else:off.pop("reported_confirmation")
+    seal(off)
+    actions = []
+    def store(action, body):
+        actions.append(action)
+        if action == "load_borehole_off_attempts":return [{"attempt": 1, "outcome": off}]
+        if action == "dispatch_controller_off":
+            return {"accepted_unambiguous": False, "provider_command_attempted": False, "status": "shutdown_retry_not_due"}
+        assert action == "contain_borehole" and body["command_duty_closed"] is False
+        return {"success": True}
+    result = _finish_command_borehole(value, store, object(), now=AT+timedelta(minutes=11))
+    assert result["status"] == "borehole_off_command_unknown"
+    assert "contain_borehole" in actions and "record_borehole_completed" not in actions
+
+
+def test_borehole_reported_off_completion_persistence_failure_remains_unproven():
+    from modules.telemetry.rootline_borehole_commissioning import _finish_command_borehole
+    value = execution(device_id="1002851416", auxiliary_device_id=None, stop_mode="conditions", primary_stop_deadline=None)
+    off = borehole_receipt(value, "OFF", AT+timedelta(minutes=10))
+    def store(action, body):
+        if action == "load_borehole_off_attempts":return [{"outcome": off}]
+        assert action == "record_borehole_completed"
+        return {"success": False}
+    result = _finish_command_borehole(value, store, object(), now=AT+timedelta(minutes=11))
+    assert result["status"] == "borehole_command_completion_persistence_unproven"
+    assert result["execution"] == value and not result.get("command_duty_closed")
+
+
+@pytest.mark.parametrize("proof_kind", ["reported", "native", "legacy_observer"])
+def test_camp_started_notification_recovers_once_for_each_confirmation_type(proof_kind):
+    from tests.test_rootline_command_mode import receipt as native_receipt, confirm_fixture
+    from tests.test_rootline_visible_operation import Events
+    from modules.oom_sakkie.rootline_transition_notifications import transition, recover_transition_notifications
+    value = execution(auxiliary_device_id=None, zone_id="B12345", planned_runtime_seconds=600,
+        action="mark_active", event_id="typed-camp-start")
+    value["command_on_receipt"] = (reported_receipt(value, "ON", AT) if proof_kind == "reported"
+        else native_receipt(value, "ON", at=AT, controller=proof_kind == "native"))
+    if proof_kind == "legacy_observer":confirm_fixture(value, at=AT+timedelta(seconds=5))
+    else:value["controller_confirmation"] = camp.confirmation(value, {}, now=AT+timedelta(seconds=5))
+    assert camp.confirmed(value)
+    state, payload = transition(value)
+    assert state == "Started"
+    seconds = 2 if proof_kind == "reported" else 5 if proof_kind == "legacy_observer" else 0
+    assert payload["notification_observed_at"] == (AT+timedelta(seconds=seconds)).isoformat()
+    assert payload["primary_stop_deadline"] == value["primary_stop_deadline"]
+    events = Events([value]); sends = []
+    def notify(state, body, **kwargs):
+        sends.append((state, body["notification_identity"]))
+        return {"provider_delivery_confirmed": True, "provider_message_id": "one", "telegram_sends": 1}
+    first = recover_transition_notifications(notify=notify, now=AT+timedelta(seconds=10), store=events.store)
+    replay = recover_transition_notifications(notify=notify, now=AT+timedelta(seconds=11), store=events.store)
+    assert first["notification_count"] == 1 and replay["telegram_sends"] == 0
+    assert sends == [("Started", value["execution_id"]+":Started")]
+
+
+def test_invalid_typed_camp_confirmation_never_promotes_started_notice():
+    from modules.oom_sakkie.rootline_transition_notifications import transition
+    value = execution(auxiliary_device_id=None, zone_id="B12345", planned_runtime_seconds=600,
+        action="mark_active", event_id="invalid-typed-camp-start")
+    value["command_on_receipt"] = reported_receipt(value, "ON", AT)
+    value["controller_confirmation"] = camp.confirmation(value, {}, now=AT+timedelta(seconds=5))
+    value["controller_confirmation"]["reported_confirmation"]["mqtt_retained"] = True
+    seal(value["command_on_receipt"])
+    proof = value["controller_confirmation"]
+    proof["confirmation_sha256"] = ca.digest({k:v for k,v in proof.items() if k != "confirmation_sha256"})
+    assert not camp.confirmed(value)
+    assert transition(value)[0] == "Requested"
