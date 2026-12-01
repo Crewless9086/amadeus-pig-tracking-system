@@ -61,7 +61,7 @@ def rootline_irrigation_execution_store(action, payload):
                   "load_auxiliary_containment", "load_auxiliary_history",
                   "load_auxiliary_physical_outcome", "load_job_events",
                   "load_active_borehole", "load_borehole_off_attempts", "load_borehole_shutdown_history", "load_eskom_events",
-                  "load_notification_transitions"}:
+                  "load_notification_transitions", "load_notification_disposition"}:
         return _load(action, payload)
     body = dict(payload or {})
     if action == "claim_notification_recovery_epoch":
@@ -766,6 +766,11 @@ def _load(action, payload, *, connection=None):
     try:
       with (nullcontext(connection) if connection is not None else _load_connection(action)) as connection:
         with connection.cursor() as cursor:
+            if action == "load_notification_disposition":
+                from modules.telemetry.rootline_notification_disposition import suppressed_ids
+                body = dict(payload or {})
+                ids = suppressed_ids(cursor, [(body.get("transition"), body.get("review_event_id"))], body, source=EVENT_SOURCE)
+                return {"checked": True, "suppressed": body.get("review_event_id") in ids}
             if action == "load_notification_transitions":
                 # The initial server-day boundary persists across midnight/redeploy.
                 epoch_id = _event_id("claim_notification_recovery_epoch", {"execution_id": _NOTIFICATION_EPOCH_ID})
@@ -776,34 +781,8 @@ def _load(action, payload, *, connection=None):
                 if not found:
                     return {"epoch": None, "transitions": []}
                 epoch = found[0]
-                # Retain the current query during the staged notification cutover.
-                # Faster indexed lookup remains separately qualified and held.
-                cursor.execute("""with notices as materialized (
-                        select distinct on (r.review_json->'rootline_execution'->>'transition_event_id')
-                            r.review_json->'rootline_execution'->>'transition_event_id' as transition_event_id,
-                            r.review_json->'rootline_execution' as notice
-                        from public.sam_live_stock_conversation_review_events r
-                        where r.event_source=%s
-                          and r.review_json->'rootline_execution'->>'action'='record_notification_delivery'
-                        order by r.review_json->'rootline_execution'->>'transition_event_id',
-                            (coalesce(r.review_json->'rootline_execution'->>'delivery_confirmed','false')='true') desc,
-                            r.created_at desc,r.review_event_id desc
-                    )
-                    select e.review_json->'rootline_execution', n.notice, e.review_event_id
-                    from public.sam_live_stock_conversation_review_events e
-                    left join notices n on n.transition_event_id=e.review_event_id
-                    where e.event_source=%s and e.created_at >= %s and e.created_at <= clock_timestamp()
-                      and e.review_json->'rootline_execution'->>'action' in
-                        ('mark_active','record_completed','mark_auxiliary_active',
-                         'record_auxiliary_completed','record_auxiliary_control_pulse_stopped',
-                         'mark_borehole_active','record_borehole_completed','record_eskom_completed')
-                      and coalesce(n.notice->>'delivery_confirmed','false') != 'true'
-                      and coalesce(n.notice->>'delivery_ambiguous','false') != 'true'
-                      and coalesce(n.notice->>'notification_projection_rejected','false') != 'true'
-                    order by e.created_at,e.review_event_id limit 8""",
-                    (EVENT_SOURCE, EVENT_SOURCE, epoch['since']))
-                return {"epoch": epoch, "transitions": [
-                    {"transition": row[0], "notification": row[1] or {}, "review_event_id": row[2]} for row in cursor.fetchall()]}
+                from modules.telemetry.rootline_notification_disposition import load_candidates
+                return load_candidates(cursor, epoch, payload, source=EVENT_SOURCE)
             if action == "load_eskom_events":
                 cursor.execute("""select review_json->'rootline_execution'
                     from public.sam_live_stock_conversation_review_events

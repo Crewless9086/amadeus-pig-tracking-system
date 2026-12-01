@@ -504,7 +504,7 @@ jobs:
           ROOTLINE_NOTIFICATION_QUERY_TEST_URL: postgresql://postgres:postgres@127.0.0.1:5432/rootline_notification_query_test
           ROOTLINE_NOTIFICATION_QUERY_TEST_LEASE: notice46
           PYTHON_DOTENV_DISABLED: "1"
-        run: python -B -m pytest -q -p no:cacheprovider tests/test_rootline_notification_query_postgres.py
+        run: python -B -m pytest -q -p no:cacheprovider tests/test_rootline_notification_query_postgres.py tests/test_rootline_notification_disposition.py
 
       - name: Create isolated ROOTLINE reporting cutoff database
         env:

@@ -1508,11 +1508,15 @@ def handle_rootline_reassessment_trigger(payload, headers=None, environ=None, *,
             transitions_reported = True
             try:
                 if equipment_notification_cycle is None:
-                    # Temporary routine-notice cutover hold; direct interventions
-                    # and independent provider/input/controller rails continue.
-                    outcome = {"success": False,
-                        "status": "rootline_transition_notifications_maintenance",
-                        "telegram_sends": 0, "notification_count": 0, "hardware_commands": 0}
+                    from modules.oom_sakkie.rootline_transition_notifications import recover_transition_notifications
+                    configured_owner = str(source.get("ROOTLINE_REASSESSMENT_OWNER_USER_ID") or "").strip()
+                    if configured_owner and configured_owner != scheduled_owner:
+                        outcome = {"success": False, "status": "notification_recipient_unproven",
+                            "telegram_sends": 0, "notification_count": 0, "hardware_commands": 0}
+                    else:
+                        outcome = stage_timings.call("equipment_notifications", recover_transition_notifications,
+                            notify=notify, now=scheduler_now,
+                            owner_user_id=scheduled_owner, chat_id=scheduled_chat)
                 else:
                     outcome = stage_timings.call("equipment_notifications", equipment_notification_cycle,
                         notify=notify, now=scheduler_now)

@@ -31,8 +31,8 @@ def run(kind):
     initial=_notify(notice,store,state,payload)
     first=deepcopy(events.notifications[-1])
     assert first['delivery_definitely_not_sent'] is (kind=='definite')
-    recovery=recover_transition_notifications(notify=notice,now=NOW,store=store)
-    replay=recover_transition_notifications(notify=notice,now=NOW,store=store)
+    recovery=recover_transition_notifications(owner_user_id="42", chat_id="42", notify=notice,now=NOW,store=store)
+    replay=recover_transition_notifications(owner_user_id="42", chat_id="42", notify=notice,now=NOW,store=store)
     assert len(set(cards))==1
     if kind=='definite':
         assert len(calls)==2 and events.notifications[-1]['delivery_confirmed'] is True and proofs[-1]

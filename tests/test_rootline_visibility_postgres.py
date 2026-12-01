@@ -16,7 +16,7 @@ def db(monkeypatch):
     import psycopg
     from psycopg.conninfo import conninfo_to_dict
     url=os.environ['ROOTLINE_DISPOSABLE_POSTGRES_URL'];target=conninfo_to_dict(url)
-    assert target.get('host')=='127.0.0.1' and target.get('dbname')=='rootline_visibility_20261116'
+    assert target.get('host')=='127.0.0.1' and (target.get('dbname')=='rootline_visibility_20261116' or (target.get('dbname')=='rootline_ha_command_mode_test' and target.get('port')=='55485' and os.getenv('ROOTLINE_NOTIFICATION_QUERY_TEST_LEASE')=='notice46'))
     source=Path(os.getenv('ROOTLINE_SOURCE_CHECKOUT') or Path(__file__).resolve().parents[1])
     with psycopg.connect(url) as connection:
         connection.execute((source/'supabase/migrations/202607070001_create_sam_live_stock_conversation_review_events.sql').read_text())
@@ -81,9 +81,9 @@ def test_persisted_epoch_survives_midnight_and_restart_without_historical_backfi
     old=seed(db,'mark_borehole_active',edge(),created_at=cutoff-timedelta(seconds=1))
     active=seed(db,'mark_borehole_active',edge(),created_at=cutoff+timedelta(seconds=1))
     future_clock=datetime.now(timezone.utc)+timedelta(days=1)
-    first=recover_transition_notifications(notify=notifier(sent),now=future_clock)
-    again=recover_transition_notifications(notify=notifier(sent),now=future_clock+timedelta(minutes=1))
-    loaded=store.rootline_irrigation_execution_store('load_notification_transitions',{})
+    first=recover_transition_notifications(owner_user_id="42", chat_id="42", notify=notifier(sent),now=future_clock)
+    again=recover_transition_notifications(owner_user_id="42", chat_id="42", notify=notifier(sent),now=future_clock+timedelta(minutes=1))
+    loaded=store.rootline_irrigation_execution_store('load_notification_transitions',{'owner_user_id':'42','chat_id':'42'})
     assert loaded['epoch']==initial and sent==[active['execution_id']+':Started:STARTED']
     assert first['notification_count']==1 and again['notification_count']==0
     import psycopg
@@ -96,11 +96,11 @@ def test_invalid_and_already_delivered_backlog_does_not_starve_later_valid_edges
     store.rootline_irrigation_execution_store('claim_notification_recovery_epoch',{})
     invalid=[seed(db,'mark_borehole_active',edge(valid=False)) for _ in range(8)]
     valid=[seed(db,'mark_borehole_active',edge()) for _ in range(9)];sent=[]
-    result1=recover_transition_notifications(notify=notifier(sent))
+    result1=recover_transition_notifications(owner_user_id="42", chat_id="42", notify=notifier(sent))
     assert result1['status']=='rootline_transition_evidence_unproven' and sent==[]
-    result2=recover_transition_notifications(notify=notifier(sent))
-    result3=recover_transition_notifications(notify=notifier(sent))
-    result4=recover_transition_notifications(notify=notifier(sent))
+    result2=recover_transition_notifications(owner_user_id="42", chat_id="42", notify=notifier(sent))
+    result3=recover_transition_notifications(owner_user_id="42", chat_id="42", notify=notifier(sent))
+    result4=recover_transition_notifications(owner_user_id="42", chat_id="42", notify=notifier(sent))
     assert result2['notification_count']==8 and result3['notification_count']==1 and result4['notification_count']==0
     assert len(sent)==len(set(sent))==9
     import psycopg
@@ -116,8 +116,8 @@ def test_concurrent_recovery_uses_real_family_atomic_claim_and_restart_proof(db)
     store.rootline_irrigation_execution_store('claim_notification_recovery_epoch',{})
     seed(db,'mark_borehole_active',edge());sent=[]
     with ThreadPoolExecutor(max_workers=2) as pool:
-        outcomes=list(pool.map(lambda _:recover_transition_notifications(notify=notifier(sent)),range(2)))
-    recover_transition_notifications(notify=notifier(sent))
+        outcomes=list(pool.map(lambda _:recover_transition_notifications(owner_user_id="42", chat_id="42", notify=notifier(sent)),range(2)))
+    recover_transition_notifications(owner_user_id="42", chat_id="42", notify=notifier(sent))
     assert len(sent)==1
 
 
@@ -134,11 +134,11 @@ def test_malformed_ids_do_not_starve_valid_edges(db):
                 (uuid.uuid4().hex,store.EVENT_SOURCE,Jsonb({'rootline_execution':body})))
     for _ in range(9):seed(db,'mark_borehole_active',edge())
     sent=[]
-    first=recover_transition_notifications(notify=notifier(sent))
+    first=recover_transition_notifications(owner_user_id="42", chat_id="42", notify=notifier(sent))
     assert first['status']=='rootline_transition_evidence_unproven' and not sent
-    assert recover_transition_notifications(notify=notifier(sent))['notification_count']==8
-    assert recover_transition_notifications(notify=notifier(sent))['notification_count']==1
-    assert recover_transition_notifications(notify=notifier(sent))['notification_count']==0
+    assert recover_transition_notifications(owner_user_id="42", chat_id="42", notify=notifier(sent))['notification_count']==8
+    assert recover_transition_notifications(owner_user_id="42", chat_id="42", notify=notifier(sent))['notification_count']==1
+    assert recover_transition_notifications(owner_user_id="42", chat_id="42", notify=notifier(sent))['notification_count']==0
     assert len(sent)==len(set(sent))==9
 
 
@@ -151,12 +151,12 @@ def test_confirmed_receipt_dominates_later_uncertain_records(db):
         'provider_message_id':'synthetic-confirmed-receipt'})
     ambiguous=seed(db,'record_notification_delivery',{**shared,'delivery_confirmed':False,
         'delivery_ambiguous':True})
-    assert store.rootline_irrigation_execution_store('load_notification_transitions',{})['transitions']==[]
+    assert store.rootline_irrigation_execution_store('load_notification_transitions',{'owner_user_id':'42','chat_id':'42'})['transitions']==[]
     # A later stale zero-send observation must not erase the same confirmation either.
     unsent=seed(db,'record_notification_delivery',{**shared,'delivery_confirmed':False,
         'delivery_definitely_not_sent':True})
-    assert store.rootline_irrigation_execution_store('load_notification_transitions',{})['transitions']==[]
-    recover_transition_notifications(notify=lambda *a,**k:pytest.fail('confirmed edge retried'))
+    assert store.rootline_irrigation_execution_store('load_notification_transitions',{'owner_user_id':'42','chat_id':'42'})['transitions']==[]
+    recover_transition_notifications(owner_user_id="42", chat_id="42", notify=lambda *a,**k:pytest.fail('confirmed edge retried'))
     with psycopg.connect(db) as connection:
         preserved=connection.execute('select count(*) from public.sam_live_stock_conversation_review_events where review_event_id=any(%s)',
             ([row['event_id'] for row in (confirmed,ambiguous,unsent)],)).fetchone()[0]

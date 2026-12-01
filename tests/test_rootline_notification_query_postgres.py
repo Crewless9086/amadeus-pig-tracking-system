@@ -65,15 +65,16 @@ def notice(db,key,target,seconds=100,**flags):
 
 def equal(db):
     old=db[0].execute(ORIGINAL.replace(TABLE,TEMP),(store.EVENT_SOURCE,store.EVENT_SOURCE,SINCE)).fetchall()
-    before=len(db[2]);actual=store._load('load_notification_transitions',{},connection=db[1])
-    assert len(db[2])==before+2 and 'with notices as materialized' in db[2][-1][0].lower()
-    assert 'chatwoot_conversation_id' not in db[2][-1][0]
+    before=len(db[2]);actual=store._load('load_notification_transitions',{'owner_user_id':'42','chat_id':'42'},connection=db[1])
+    candidate_queries=[q for q,args in db[2][before:] if 'left join lateral' in q]
+    assert len(candidate_queries)==1 and actual['scan_complete'] is True
+    assert 'chatwoot_conversation_id' not in candidate_queries[0]
     expected=[{'transition':r[0],'notification':r[1] or {},'review_event_id':r[2]} for r in old]
     assert actual['transitions']==expected
     return expected
 
 def test_missing_epoch_and_empty(db):
-    assert store._load('load_notification_transitions',{},connection=db[1])=={'epoch':None,'transitions':[]}
+    assert store._load('load_notification_transitions',{'owner_user_id':'42','chat_id':'42'},connection=db[1])=={'epoch':None,'transitions':[]}
     epoch(db);assert equal(db)==[]
 
 @pytest.mark.parametrize('flag',['delivery_confirmed','delivery_ambiguous','notification_projection_rejected'])

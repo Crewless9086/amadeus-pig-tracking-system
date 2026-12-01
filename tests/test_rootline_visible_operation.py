@@ -19,6 +19,8 @@ class Events:
         self.family = {}
         self.lock = Lock()
     def store(self, action, payload):
+        if action == 'load_notification_disposition':
+            return {'checked': True, 'suppressed': False}
         if action == 'load_notification_transitions':
             return {'epoch':{'since':NOW.isoformat()},'transitions':[{'transition': row, 'notification': next((r for r in reversed(self.notifications)
                 if r.get('transition_event_id') == row['event_id']), {})} for row in self.transitions]}
@@ -69,7 +71,7 @@ def current():
 def gateway(events, sender, *, now=NOW, schedules=None, plans=None, control_success=False, unrelated=False):
     def deliver(parsed, result, **kwargs):
         return deliver_family_result(parsed,result,event_store=events.delivery,sender=sender,**kwargs)
-    def reporter(**kwargs):return recover_transition_notifications(store=events.store,**kwargs)
+    def reporter(**kwargs):return recover_transition_notifications(owner_user_id="42", chat_id="42", store=events.store,**kwargs)
     return handle_rootline_reassessment_trigger({**scheduled_payload(due_at=now.isoformat()),
         'owner_user_id':'42','chat_id':'42','trigger':'declared_time','trigger_id':now.isoformat(),
         'trigger_timestamp':now.isoformat()},HEADERS,ENV,scheduler_now=now,
@@ -187,7 +189,7 @@ def test_two_concurrent_workers_cannot_duplicate_transition_send():
 def test_expired_optional_budget_never_delivers_or_loads_notifications():
     import time
     with cycle_budget(time.monotonic()-1),pytest.raises(TimeoutError):
-        recover_transition_notifications(now=NOW,store=lambda *a:pytest.fail('read after deadline'),
+        recover_transition_notifications(owner_user_id="42", chat_id="42", now=NOW,store=lambda *a:pytest.fail('read after deadline'),
             notify=lambda *a:pytest.fail('send after deadline'))
 
 

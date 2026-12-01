@@ -310,8 +310,8 @@ def test_camp_started_notification_recovers_once_for_each_confirmation_type(proo
     def notify(state, body, **kwargs):
         sends.append((state, body["notification_identity"]))
         return {"provider_delivery_confirmed": True, "provider_message_id": "one", "telegram_sends": 1}
-    first = recover_transition_notifications(notify=notify, now=AT+timedelta(seconds=10), store=events.store)
-    replay = recover_transition_notifications(notify=notify, now=AT+timedelta(seconds=11), store=events.store)
+    first = recover_transition_notifications(owner_user_id="42", chat_id="42", notify=notify, now=AT+timedelta(seconds=10), store=events.store)
+    replay = recover_transition_notifications(owner_user_id="42", chat_id="42", notify=notify, now=AT+timedelta(seconds=11), store=events.store)
     assert first["notification_count"] == 1 and replay["telegram_sends"] == 0
     assert sends == [("Started", value["execution_id"]+":Started")]
 
