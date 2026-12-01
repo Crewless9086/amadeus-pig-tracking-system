@@ -172,3 +172,51 @@ def test_observed_starvation_costs_leave_start_window_and_shared_pump_fences(mon
 def test_malformed_counterpart_inventory_cannot_be_idle(row,monkeypatch):
     monkeypatch.setattr(store_module,'_auxiliary_containment_state',lambda *a:{'contained':False})
     assert store_module._shared_fertilizer_pump_busy(Cursor([row]),{'auxiliary_device_id':'FERTILIZER-INJECTION-CH1'})
+
+
+@pytest.mark.parametrize('defect',[None,'missing_off','false_shutdown','wrong_identity',
+    'later_on','manual','command_mode','conflicting_evidence','missing_claim'])
+def test_captured_physical_hold_uses_existing_closure_contract(defect,monkeypatch):
+    from tests.test_rootline_auxiliary_shutdown_history import history
+    rows=history()
+    held=next(row for row in rows if row.get('action')=='contain_auxiliary_device')
+    identity=held['execution_id']
+    if defect=='missing_off': rows=[row for row in rows if not (row.get('execution_id')==identity and row.get('action')=='record_auxiliary_off_outcome')]
+    elif defect=='false_shutdown': held['shutdown_verified']=False
+    elif defect=='wrong_identity': held['device_id']='other'
+    elif defect=='later_on': rows.append({'action':'record_auxiliary_on_outcome','execution_id':identity})
+    elif defect=='manual': held['manual_off_active']=True
+    elif defect=='command_mode': held['acceptance_mode']=ca.MODE
+    elif defect=='conflicting_evidence': rows.append({**deepcopy(held),'execution_id':'OTHER'})
+    elif defect=='missing_claim': rows=[row for row in rows if not (row.get('execution_id')==identity and row.get('action')=='claim_auxiliary_before_on')]
+    monkeypatch.setattr(store_module,'_auxiliary_containment_state',lambda *a:{'contained':True,'evidence':held})
+    assert store_module._shared_fertilizer_pump_busy(Cursor(rows),{'auxiliary_device_id':'FERTILIZER-INJECTION-CH1'}) is (defect is not None)
+
+
+@pytest.mark.parametrize('defect',[None,'pending','forged','older_report','retained','physical_claim','old_queue'])
+def test_shared_pump_reported_off_requires_typed_fresh_confirmation(defect,monkeypatch):
+    rows=chain(at=NOW-timedelta(minutes=15))
+    off=rows[-1]['command_off_receipt']
+    off.pop('controller_acceptance')
+    at=off['command_attempted_at']
+    off['confirmation_scope']='ha_service_and_addon_report'
+    proof={'version':'rootline_ha_reported_command.v1','accepted':True,'status':'ha_report_confirmed',
+        'service_command_attempted':True,'confirmation_scope':'ha_service_and_addon_report',
+        'physical_state_proof':False,'mqtt_retained':False,'device_id':off['device_id'],
+        'channel':off['channel'],'state':'OFF','attempt_id':off['idempotency_key'],
+        'entity_id':off['entity_id'],'topic':'cube2ha/switch/100204d497/toggle_2/state',
+        'report_digest':'a'*64,'issued_at':at,'expires_at':(ca.moment(at)+timedelta(seconds=30)).isoformat(),
+        'consumed_at':at,'service_started_at':at,'service_completed_at':at,'reported_at':at}
+    off['reported_confirmation']=proof
+    if defect=='pending': proof['accepted']=False
+    elif defect=='forged': proof['attempt_id']='OTHER:OFF:1'
+    elif defect=='older_report': proof['reported_at']=(ca.moment(at)-timedelta(seconds=1)).isoformat()
+    elif defect=='retained': proof['mqtt_retained']=True
+    elif defect=='physical_claim': proof['physical_state_proof']=True
+    elif defect=='old_queue': off.pop('reported_confirmation')
+    off['receipt_sha256']=ca.digest({k:v for k,v in off.items() if k!='receipt_sha256'})
+    rows[-2]['outcome']=deepcopy(off)
+    rows=[event(row['action'],{k:v for k,v in row.items() if k not in {'action','event_id'}}) for row in rows]
+    monkeypatch.setattr(store_module,'_auxiliary_containment_state',lambda *a:{'contained':False})
+    assert store_module._shared_fertilizer_pump_busy(Cursor(rows),{'auxiliary_device_id':'FERTILIZER-INJECTION-CH1'}) is (defect is not None)
+    assert not ca.controller_accepted(off,rows[0],'OFF')

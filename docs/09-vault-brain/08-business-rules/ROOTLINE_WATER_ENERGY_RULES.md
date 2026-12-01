@@ -1102,3 +1102,30 @@ auxiliary timing/dispatch are unchanged by this bounded camp repair.
 Historical receipt intervals remain visible as unconfirmed command time only;
 they grant no running/completion credit or injector authority. Preserve their
 existing notification identities rather than replaying old results as new alerts.
+
+
+## Owner-directed existing Home Assistant command path — 1 December 2026
+
+Charl directs ROOTLINE to reuse the working Home Assistant control path with
+truthful confirmation. The explicitly selected MQTT/add-on path may use the
+registered switch service and a fresh matching, non-retained add-on state report.
+Successful service return alone, cached entity state, retained replay, an unrelated
+channel report or an unconfirmed timeout do not close a command duty.
+
+This evidence is explicitly typed as Home Assistant service plus add-on report.
+It is not a direct controller acknowledgement or proof of physical water, dose
+or mixing. Keep the existing direct-controller acknowledgement type unchanged.
+Validate exact registered device/channel/entity/topic, attempt identity, bounded
+command/report chronology and durable attempt consumption. Subscribe before
+dispatch; replay cannot resend a consumed ON or extend its original OFF deadline.
+The report has no command identifier: matching identity and chronology establish
+the stated report scope, not causal device acknowledgement.
+
+The existing canonical scheduler, claims, shared-pump exclusion, original stop
+duties, owner controls and operating limits apply to both paths. Unknown OFF keeps
+its duty and conflict containment. A matching validated OFF report can close the
+command duty without inventing physical verification. Completed command intervals
+may count toward the existing programme only under its current completion rules.
+A recovered stop must be described as recovery, not an ordinary unattended
+success; owner intervention must remain visible when known. This authorizes no
+threshold, schedule, duration, IFTTT or controller firmware change.

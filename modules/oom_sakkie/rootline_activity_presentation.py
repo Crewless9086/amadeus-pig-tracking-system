@@ -6,7 +6,7 @@ from zoneinfo import ZoneInfo
 IRRIGATION_URL = "https://amadeus-pig-tracking-system.onrender.com/irrigation"
 
 def activity_notice(state, execution, *, language="en"):
-    from modules.telemetry.rootline_command_acceptance import command_execution, accepted, duty_closed, program_completed, job_completed
+    from modules.telemetry.rootline_command_acceptance import command_execution, accepted, duty_closed, program_completed, job_completed, reported_confirmed
     af = str(language).casefold().startswith("af")
     zone = str(execution.get("zone_id") or "")
     device = execution.get("auxiliary_device_id")
@@ -19,6 +19,7 @@ def activity_notice(state, execution, *, language="en"):
     command = command_execution(execution)
     on = state in {"Started", "Requested"}
     receipt = execution.get("command_on_receipt" if on else "command_off_receipt") or {}
+    reported = reported_confirmed(receipt, execution, "ON" if on else "OFF")
     proof = (execution.get("start_evidence" if on else "shutdown_evidence")
         or execution.get("provider_start_evidence" if on else "provider_final_off_evidence")
         or execution.get("readback") or {})
@@ -27,13 +28,15 @@ def activity_notice(state, execution, *, language="en"):
     camp = camp_command(execution)
     if camp and on and confirmed(execution):
         proof = execution["controller_confirmation"]
-        stamp = (proof.get("controller_acceptance") or {}).get("responded_at") or proof["report"]["reported_at"]
+        stamp = ((proof.get("controller_acceptance") or {}).get("responded_at")
+            or (receipt.get("reported_confirmation") or {}).get("reported_at")
+            or (proof.get("report") or {}).get("reported_at"))
     event_day = ""
     try:
         observed = datetime.fromisoformat(str(stamp).replace("Z", "+00:00"))
         local = observed.astimezone(ZoneInfo("Africa/Johannesburg")) if observed.tzinfo else None
         event_day = local.strftime("%d %b %Y") if local else ""
-        stamp = local.strftime("%Hh%M SAST") if local else ""
+        stamp = local.strftime("%Hh%M") if local else ""
     except (TypeError, ValueError):
         stamp = ""
     edge_proven = (proof.get("authoritative") is True and proof.get("state") == ("ON" if on else "OFF")
@@ -66,11 +69,20 @@ def activity_notice(state, execution, *, language="en"):
     if historical_interval is not None:
         title, icon = ("Opdragtyd aangeteken" if af else "Command interval recorded"), "📝"
         interrupted = False
+    if reported:
+        title = ("AAN gerapporteer" if af else "ON reported") if on else ("Lopie geëindig" if af else "Run ended") if closed else title
+    retry = str(receipt.get("idempotency_key") or "").rsplit(":OFF:", 1)
+    recovered_stop = not on and closed and len(retry) == 2 and retry[1].isdigit() and int(retry[1]) > 1
+    if recovered_stop:
+        title, icon = ("Gestop ná herpogings" if af else "Stopped after retries"), "⏹️"
     dated = " · " + event_day if event_day else ""
     lines = [f"<b>{icon} ROOTLINE · {escape(label)} · {title}{dated}</b>"]
     if stamp: lines.append(stamp)
     if state == "Adopted":
         lines += ["", "ROOTLINE hou outomaties toesig oor hierdie bestaande lopie." if af else "ROOTLINE has resumed supervision of this existing run."]
+    elif reported:
+        lines += ["", ("Home Assistant het "+("AAN" if on else "AF")+" gerapporteer." if af else
+            "Home Assistant reported "+("ON" if on else "OFF")+".")]
     elif camp and on and accepted(receipt, execution, "ON"):
         acknowledged = (execution.get("controller_confirmation") or {}).get("confirmation_source") == "controller_command_response"
         confirmation_text = (("Die beheerder het die AAN-opdrag aanvaar." if af else "Controller accepted the ON command.") if acknowledged else
@@ -100,7 +112,10 @@ def activity_notice(state, execution, *, language="en"):
         "active_weather_rain_hold": ("Gestop weens reën.", "Stopped because of rain."),
         "primary_deadline_reached": ("Die beplande looptyd is bereik.", "The scheduled run time was reached."),
     }
-    if reason in reasons: lines.append(reasons[reason][0 if af else 1])
+    if recovered_stop:
+        lines.append("Die eerste afskakelpoging is nie bevestig nie; AF is later aanvaar." if af else
+            "The first stop attempt was unconfirmed; OFF was accepted later.")
+    elif reason in reasons: lines.append(reasons[reason][0 if af else 1])
     if device == "FERTILIZER-INJECTION-CH1" and command and closed:
         from modules.telemetry.rootline_command_acceptance import injector_target_timing
         timing = injector_target_timing(execution)

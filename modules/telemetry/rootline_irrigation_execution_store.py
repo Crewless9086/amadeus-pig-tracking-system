@@ -1892,8 +1892,7 @@ def _shared_fertilizer_pump_busy(cursor, body):
     if counterpart is None:
         return False
     identity, channel = counterpart
-    if _auxiliary_containment_state(cursor, identity).get("contained") is True:
-        return True
+    containment = _auxiliary_containment_state(cursor, identity)
     cursor.execute("""select event.review_json->'rootline_execution'
         from public.sam_live_stock_conversation_review_events event
         where event.event_source=%s and (jsonb_typeof(event.review_json->'rootline_execution') is distinct from 'object'
@@ -1913,18 +1912,33 @@ def _shared_fertilizer_pump_busy(cursor, body):
     groups = {}
     for row in rows:
         groups.setdefault(row.get("execution_id"), []).append(row)
-    from modules.telemetry.rootline_command_acceptance import command_execution, controller_accepted, terminal_matches_rows
+    from modules.telemetry.rootline_command_acceptance import command_execution, command_confirmed, terminal_matches_rows
     for history in groups.values():
         if any(row.get("manual_off_active") is True or row.get("manual_isolation_active") is True for row in history):
             return True
         obligations = [row for row in history if row.get("action") in {
             "claim_auxiliary_before_on", "claim_auxiliary_dispatch", "mark_auxiliary_active",
             "record_auxiliary_on_outcome", "claim_auxiliary_off_attempt", "record_auxiliary_off_outcome"}]
-        if not obligations:
-            continue
         if any(_verified_not_dispatched(row, history)
                 or _verified_auxiliary_startup_abort(row, history)
                 or _verified_unstarted_auxiliary_reconciliation(row, history) for row in history):
+            continue
+        held = [row for row in history if row.get("action") == "contain_auxiliary_device"]
+        if held:
+            if any(command_execution(row) for row in history):
+                # Command-mode holds still require their existing explicit
+                # abort/reconciliation; physical compatibility cannot clear them.
+                return True
+            from modules.telemetry.rootline_irrigation_lifecycle import auxiliary_shutdown_unverified
+            evidence_ids = {row.get("shutdown_evidence", {}).get("evidence_id")
+                for row in history if isinstance(row.get("shutdown_evidence"), dict)}
+            conflicts = [row for row in rows if row not in history
+                and isinstance(row.get("shutdown_evidence"), dict)
+                and row["shutdown_evidence"].get("evidence_id") in evidence_ids]
+            if auxiliary_shutdown_unverified(history+conflicts, evidence_cutoff=datetime.now(timezone.utc)):
+                return True
+            continue
+        if not obligations:
             continue
         claims = [row for row in history if row.get("action") == "claim_auxiliary_before_on"]
         if len(claims) != 1:
@@ -1935,7 +1949,7 @@ def _shared_fertilizer_pump_busy(cursor, body):
                     or not _managed_claim_matches(history, row, _managed_family(borehole=False))):
                 return False
             if command_execution(row):
-                return terminal_matches_rows(row, history) and controller_accepted(row.get("command_off_receipt"), row, "OFF")
+                return terminal_matches_rows(row, history) and command_confirmed(row.get("command_off_receipt"), row, "OFF")
             from modules.telemetry.rootline_irrigation_lifecycle import controller_readback_time
             from modules.telemetry.rootline_command_acceptance import moment
             stopped = controller_readback_time(row, "shutdown_evidence", "OFF")
@@ -1957,6 +1971,9 @@ def _shared_fertilizer_pump_busy(cursor, body):
                 and proof["terminal"].get("controller_acceptance_required") is not True)
         if not closed:
             return True
+    if containment.get("contained") is True and not any(
+            row.get("action") == "contain_auxiliary_device" for row in rows):
+        return True  # A missing held history is not proof that the pump is free.
     return False
 
 

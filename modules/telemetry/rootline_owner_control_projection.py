@@ -5,6 +5,7 @@ This adapter never calls devices, creates plans, or infers water delivery.
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 import math
+import os
 
 from modules.telemetry.weather_service import get_weather_forecast
 from modules.telemetry.rootline_water_energy_plan import get_current_water_energy_plan
@@ -113,13 +114,21 @@ def project_execution_event(event_id, at, row):
         state, summary, kind = "not_dispatched", "Request closed without an ON command", "run_not_dispatched"
     elif "contain" in action or "ambiguous" in action:
         state, summary, kind = "needs_attention", "Controller recorded an unresolved command outcome", "runtime_hold"
+    from modules.telemetry.rootline_command_acceptance import reported_confirmed
+    reported = reported_confirmed(row.get("command_off_receipt" if state == "off_command_accepted" else "command_on_receipt"),
+        row, "OFF" if state == "off_command_accepted" else "ON")
+    if reported and state in {"on_command_accepted", "off_command_accepted"}:
+        summary = "Home Assistant reported " + ("OFF" if state == "off_command_accepted" else "ON")
+        if seconds:
+            summary += f"; {seconds / 60:.1f} command minutes accounted"
     reason = row.get("reason")
     if isinstance(reason, str) and reason:
         summary += " - " + reason.replace("_", " ")[:250]
     return {"id": str(event_id), "at": _iso(at), "device_id": _identity(row), "kind": kind,
         "summary": summary, "actor": "ROOTLINE", "status": state,
         "execution_id": row.get("execution_id"), "accounted_seconds": seconds,
-        "state_basis": "Latest recorded controller event; see its timestamp"}
+        "state_basis": ("Latest Home Assistant report; see its timestamp" if reported
+            else "Latest recorded controller event; see its timestamp")}
 
 
 def read_execution_projection(database_url, now, *, include_plan=False):
@@ -238,6 +247,16 @@ def build_owner_control_projection(panel, *, control_state, now=None, database_u
                     continue
                 contract = get_device_contract(identity) or {}
                 availability = controllers.get(contract.get("device_id"))
+                reported_path = (os.environ.get("ROOTLINE_SONOFF_TRANSPORT") == "home_assistant"
+                    and os.environ.get("ROOTLINE_HOME_ASSISTANT_ACCEPTANCE_MODE") == "command_accepted"
+                    and os.environ.get("ROOTLINE_HOME_ASSISTANT_COMMAND_PATH") == "mqtt_reported")
+                if reported_path:
+                    device["native_controller_availability"] = availability or {"state": "unknown", "output_state": "Unknown"}
+                    device["controller_availability"] = {"state": "unknown", "output_state": "Unknown",
+                        "source": "selected_ha_reported_route_not_observed"}
+                    device["local_link_status"] = ("Local link available" if availability and availability.get("state") == "online"
+                        else "Local link unconfirmed")
+                    continue  # Native LAN evidence cannot override the separate command/report history.
                 device["controller_availability"] = availability or {"state": "unknown", "output_state": "Unknown"}
                 if availability and availability.get("state") == "offline":
                     device["state"] = "controller_offline"
@@ -300,7 +319,12 @@ def project_plan_run(task, operating_date, records, *, truncated=False, unavaila
     # Input order is the canonical created_at DESC, event-id DESC ordering.
     _, at, row = matching[0]
     action = str(row.get("action") or "")
+    from modules.telemetry.rootline_command_acceptance import reported_confirmed
+    reported_on = reported_confirmed(row.get("command_on_receipt"), row, "ON")
+    reported_off = reported_confirmed(row.get("command_off_receipt"), row, "OFF")
     if job_completed(row):
+        if reported_on or reported_off:
+            return result("completed", "Command programme completed", at, "The complete command programme is recorded as closed.")
         return result("completed", "Completed", at, "The complete controller programme is recorded as closed.")
     if duty_closed(row):
         return result("stopped", "Stopped", at, "The command duty closed; full programme completion is not proven.")
@@ -310,6 +334,8 @@ def project_plan_run(task, operating_date, records, *, truncated=False, unavaila
         if action == "mark_active":
             from modules.telemetry.rootline_camp_confirmation import camp_command, confirmed
             if camp_command(row):
+                if reported_on and confirmed(row):
+                    return result("running", "ON reported", at, "Home Assistant reported ON.")
                 return (result("running", "ON command", at, "Controller accepted ON; relay state remains separately observed.") if confirmed(row)
                     else result("pending", "Requested", at, "Awaiting the controller report; the scheduled stop remains active."))
             return result("running", "Running", at, "ON command accepted; this is recorded controller status.")

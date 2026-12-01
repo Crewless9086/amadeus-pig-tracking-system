@@ -1,5 +1,12 @@
 # Vault Brain Changelog
 
+## 2026-12-01 - Reuse working Home Assistant control with typed reports
+
+Owner directs the existing HA switch/add-on command path with fresh matching
+non-retained reports. Keep report evidence distinct from direct controller ACK,
+retain original OFF duties and shared-pump exclusion, and describe recovered
+stops truthfully. No operating limits or schedules changed.
+
 ## 2026-12-01 - Mixer and injector share one pump
 
 Owner clarified that mixing may overlap camp irrigation, borehole and Eskom,

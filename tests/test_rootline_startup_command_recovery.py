@@ -125,7 +125,7 @@ def test_scheduler_keeps_bounded_recovery_stage_without_payload():
     assert len(_managed_outcomes({'recovery_reason': 'x'*1000})[0]['recovery_reason']) == 100
 
 
-def test_synthetic_fixture_keeps_resolved_predecessors_and_valid_eligibility_bindings():
+def test_synthetic_fixture_keeps_resolved_predecessors_but_old_parallel_policy_is_rejected():
     from modules.telemetry.rootline_auxiliary_management import validate_auxiliary_eligibility
     assert CAPTURE['fixture_kind'] == 'DETERMINISTIC_SYNTHETIC_TEST_ONLY'
     histories = [row['execution'] for row in CAPTURE['execution_histories']]
@@ -142,5 +142,20 @@ def test_synthetic_fixture_keeps_resolved_predecessors_and_valid_eligibility_bin
             assert row['containment_sha256'] == store._event_digest(by_id[row['containment_event_id']])
         elif row['action'] == 'record_auxiliary_eligibility':
             value = {key: item for key, item in row.items() if key not in {'action', 'event_id'}}
+            # Historical proposals allowed mixer/injector overlap. Current owner
+            # policy identifies a shared pump, so those proposals must not replay.
+            original = deepcopy(value)
+            assert value['simultaneous_with_other_auxiliary'] is True
             assert validate_auxiliary_eligibility(value,
+                now=datetime.fromisoformat(row['decision_at'])) is None
+            current = {**value, 'simultaneous_with_other_auxiliary': False}
+            excluded = {'eligible', 'status', 'eligibility_id', 'execution_id',
+                'consumption_key', 'eligibility_sha256', 'command_authority', 'hardware_control'}
+            material = {key: item for key, item in current.items() if key not in excluded}
+            digest = ca.digest(material)
+            current.update(eligibility_sha256=digest,
+                eligibility_id='ROOTLINE-AUX-ELIGIBILITY-'+digest[:24].upper(),
+                execution_id='ROOTLINE-AUX-EXECUTION-'+digest[:24].upper())
+            assert validate_auxiliary_eligibility(current,
                 now=datetime.fromisoformat(row['decision_at'])) is not None
+            assert value == original  # Never rewrite the captured history or IDs.

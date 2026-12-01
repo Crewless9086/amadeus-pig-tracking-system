@@ -187,7 +187,7 @@ def closed_interrupted_command_session(rows, *, now):
     and possibly zero ON attempts. Receipt chronology proves closure only.
     """
     from modules.telemetry.rootline_irrigation_execution_store import _event_id
-    from modules.telemetry.rootline_command_acceptance import controller_accepted
+    from modules.telemetry.rootline_command_acceptance import command_confirmed
     required = tuple(a for a in _REQUIRED if a != "mark_auxiliary_active")
     selected = {}
     for action in required:
@@ -234,7 +234,7 @@ def closed_interrupted_command_session(rows, *, now):
     on = selected["record_auxiliary_on_outcome"].get("on_outcome")
     off_row = selected["record_auxiliary_off_outcome"]
     off, barrier = off_row.get("outcome"), selected["claim_auxiliary_off_attempt"]
-    if (not controller_accepted(on, claim, "ON") or not controller_accepted(off, claim, "OFF")
+    if (not command_confirmed(on, claim, "ON") or not command_confirmed(off, claim, "OFF")
             or off != terminal.get("command_off_receipt") or on["entity_id"] != off["entity_id"]
             or type(barrier.get("attempt")) is not int or barrier["attempt"] != 1
             or type(off_row.get("attempt")) is not int or off_row["attempt"] != 1

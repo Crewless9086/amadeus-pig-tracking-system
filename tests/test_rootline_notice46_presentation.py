@@ -87,7 +87,7 @@ def test_activity_uses_local_h_clock_and_preserves_unfinished_status():
     from tests.test_rootline_command_notice_routing import duty
     row=duty();row['command_on_receipt']['accepted_at']='2026-11-26T08:05:00Z';row['notification_observed_at']='2026-11-27T10:00:00Z'
     text=activity_notice('Started',row)
-    assert '26 Nov 2026</b>' in text and '10h05 SAST' in text
+    assert '26 Nov 2026</b>' in text and '10h05' in text and 'SAST' not in text
     assert '27 Nov' not in text and '26 Nov' in text.splitlines()[0]
     assert '• ' in text
 
@@ -157,3 +157,35 @@ def test_early_gate_preserves_existing_delivery_packet(existing_state):
     assert status == 200 and result['status'] == 'rootline_reassessment_not_due'
     assert not calls and rows['existing-packet'] == before
     assert all(row['delivery_state'] == 'observation_only' for key, row in rows.items() if key != 'existing-packet')
+
+
+def test_reported_start_names_home_assistant_without_controller_ack():
+    from modules.oom_sakkie.rootline_activity_presentation import activity_notice
+    from tests.test_rootline_ha_reported_confirmation import execution, reported_receipt, AT
+    from modules.telemetry.rootline_camp_confirmation import confirmation
+    from datetime import timedelta
+    value=execution(auxiliary_device_id=None,zone_id="C12345",planned_runtime_seconds=600)
+    value["command_on_receipt"]=reported_receipt(value,"ON")
+    value["controller_confirmation"]=confirmation(value,{},now=AT+timedelta(seconds=5))
+    text=activity_notice("Started",value)
+    assert "ON reported" in text and "Home Assistant reported ON." in text
+    assert "Controller accepted" not in text and "SAST" not in text
+    assert "14h00" in text and "Planned run: 10 min." in text
+
+
+def test_recovered_stop_does_not_claim_ordinary_programme_completion():
+    from modules.oom_sakkie.rootline_activity_presentation import activity_notice
+    from tests.test_rootline_ha_reported_confirmation import execution, reported_receipt, seal, AT
+    from modules.telemetry import rootline_command_acceptance as ca
+    from datetime import timedelta
+    value=execution(auxiliary_device_id=None,zone_id="C12345",planned_runtime_seconds=600)
+    value["command_on_receipt"]=reported_receipt(value,"ON")
+    off=reported_receipt(value,"OFF",AT+timedelta(seconds=660))
+    off["idempotency_key"]=value["execution_id"]+":OFF:3"
+    off["reported_confirmation"]["attempt_id"]=off["idempotency_key"]
+    value=ca.terminal(value,seal(off),now=AT+timedelta(seconds=665),reason="primary_deadline_reached")
+    text=activity_notice("Completed",value)
+    assert "Stopped after retries" in text and "Home Assistant reported OFF." in text
+    assert "first stop attempt was unconfirmed" in text
+    assert "Programme completed" not in text and "scheduled run time was reached" not in text
+    assert "Controller OFF confirmed" not in text
