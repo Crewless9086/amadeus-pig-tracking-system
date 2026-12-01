@@ -220,3 +220,72 @@ def test_shared_pump_reported_off_requires_typed_fresh_confirmation(defect,monke
     monkeypatch.setattr(store_module,'_auxiliary_containment_state',lambda *a:{'contained':False})
     assert store_module._shared_fertilizer_pump_busy(Cursor(rows),{'auxiliary_device_id':'FERTILIZER-INJECTION-CH1'}) is (defect is not None)
     assert not ca.controller_accepted(off,rows[0],'OFF')
+
+
+@pytest.mark.parametrize('proof_kind', ['native', 'reported'])
+@pytest.mark.parametrize('defect', [None, 'unknown', 'retained', 'stale', 'mismatch',
+    'missing_outcome', 'later_hold', 'later_obligation', 'replayed_terminal', 'old_off_claim', 'wrong_attempt', 'physical_terminal'])
+def test_interrupted_mixer_hold_released_only_by_later_strict_off(proof_kind, defect, monkeypatch):
+    # Dec1 ECFC startup: ON not dispatched, OFF1 unknown, containment,
+    # then OFF2 confirmed and interrupted-start terminal. No mixing credit.
+    from tests.test_rootline_command_mode import receipt
+    identity = 'ROOTLINE-AUX-EXECUTION-ECFCB4282E62EF3374CD11F9'
+    at = NOW-timedelta(minutes=15)
+    claim = chain(at=at, identity=identity)[0]
+    no_send = {'status':'home_assistant_command_not_sent',
+        'provider_command_attempted':False, 'accepted_unambiguous':False}
+    held = {**claim, 'action':'contain_auxiliary_device',
+        'reason':'off_command_failed_or_unknown', 'on_not_dispatched':True}
+    off = receipt(claim, 'OFF', at=at+timedelta(minutes=7), attempt=2)
+    if proof_kind == 'reported':
+        off.pop('controller_acceptance')
+        stamp = off['command_attempted_at']
+        off['confirmation_scope'] = 'ha_service_and_addon_report'
+        off['reported_confirmation'] = {
+            'version':'rootline_ha_reported_command.v1', 'accepted':True,
+            'status':'ha_report_confirmed', 'service_command_attempted':True,
+            'confirmation_scope':'ha_service_and_addon_report',
+            'physical_state_proof':False, 'mqtt_retained':False,
+            'device_id':off['device_id'], 'channel':off['channel'], 'state':'OFF',
+            'attempt_id':off['idempotency_key'], 'entity_id':off['entity_id'],
+            'topic':'cube2ha/switch/100204d497/toggle_2/state', 'report_digest':'a'*64,
+            'issued_at':stamp, 'expires_at':(ca.moment(stamp)+timedelta(seconds=30)).isoformat(),
+            'consumed_at':stamp, 'service_started_at':stamp,
+            'service_completed_at':stamp, 'reported_at':stamp}
+    off['receipt_sha256'] = ca.digest({k:v for k,v in off.items() if k!='receipt_sha256'})
+    terminal = ca.terminal(claim, off, now=at+timedelta(minutes=7),
+        reason='interrupted_start_or_invalid_deadline')
+    terminal.update(on_not_dispatched=True)
+    if defect == 'unknown': off['accepted_unambiguous'] = False
+    if defect == 'retained':
+        if proof_kind == 'reported': off['reported_confirmation']['mqtt_retained'] = True
+        else: off['controller_acceptance']['accepted'] = False
+    if defect == 'stale':
+        key = 'reported_confirmation' if proof_kind == 'reported' else 'controller_acceptance'
+        field = 'reported_at' if proof_kind == 'reported' else 'responded_at'
+        off[key][field] = (at-timedelta(seconds=1)).isoformat()
+    off['receipt_sha256'] = ca.digest({k:v for k,v in off.items() if k!='receipt_sha256'})
+    terminal['command_off_receipt'] = deepcopy(off)
+    rows = [claim, event('claim_auxiliary_dispatch', claim),
+        event('record_auxiliary_on_outcome', {**claim, 'on_outcome':no_send}),
+        event('claim_auxiliary_off_attempt', {'execution_id':identity, 'attempt':1}),
+        event('contain_auxiliary_device', held),
+        event('claim_auxiliary_off_attempt', {'execution_id':identity, 'attempt':2}),
+        event('record_auxiliary_off_outcome', {'execution_id':identity, 'attempt':2, 'outcome':off}),
+        event('record_auxiliary_completed', terminal)]
+    if defect == 'mismatch': rows[-1]['channel'] = 1
+    if defect == 'missing_outcome': rows.pop(-2)
+    if defect == 'later_hold': rows.append(deepcopy(rows[4]))
+    if defect == 'replayed_terminal': rows.insert(-1, deepcopy(rows[4]))
+    if defect == 'old_off_claim': rows[4], rows[5] = rows[5], rows[4]
+    if defect == 'wrong_attempt': rows[5]['attempt'] = rows[6]['attempt'] = 3
+    if defect == 'later_obligation': rows.append(event('claim_auxiliary_off_attempt',
+        {'execution_id':identity, 'attempt':3}))
+    if defect == 'physical_terminal':
+        rows[-1].pop('acceptance_mode', None)
+        rows[-1].pop('controller_acceptance_required', None)
+        rows[-1]['shutdown_verified'] = True
+    monkeypatch.setattr(store_module, '_auxiliary_containment_state',
+        lambda *a: {'contained':True, 'evidence':held})
+    assert store_module._shared_fertilizer_pump_busy(Cursor(rows),
+        {'auxiliary_device_id':'FERTILIZER-INJECTION-CH1'}) is (defect is not None)
