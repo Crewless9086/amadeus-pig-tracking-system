@@ -544,8 +544,11 @@ def revalidate_auxiliary_execution_edge(artifact, *, current_context, current_sa
                 return False
         elif (output.get("zone_execution_id")!=value.get("zone_execution_id") or output.get("state")!="ON"):
             return False
-        if int(value.get("pulse_number") or 0)>1:
-            prior=current_context.get("prior_pulse_shutdown_evidence") or {}
+        prior=current_context.get("prior_pulse_shutdown_evidence") or {}
+        pulse_index=int(value.get("pulse_number") or 0)-1
+        requires_prior = (pulse_index % _per_hour(current_context) > 0 if scheduled else pulse_index > 0)
+        known_prior = bool(current_context.get("completed_pulse_numbers")) or bool(current_context.get("completed_pulses"))
+        if requires_prior or known_prior or prior or value.get("prior_pulse_shutdown_evidence_id"):
             prior_id = (((prior.get("command_execution") or {}).get("command_off_receipt") or {}).get("receipt_sha256")
                 if command_mode else prior.get("evidence_id"))
             if (prior_id!=value.get("prior_pulse_shutdown_evidence_id")

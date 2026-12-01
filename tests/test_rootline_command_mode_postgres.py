@@ -326,3 +326,50 @@ def test_real_locked_ha_transport_sends_exact_entity_once(db,monkeypatch):
     assert calls[0]["attempt_id"] == claim["execution_id"]+":ON"
     assert db("dispatch_irrigation_on_edge",{**claim,"dispatch":dispatch})["accepted_unambiguous"] is False
     assert len(calls)==1
+
+
+def test_managed_edge_lookup_uses_canonical_identity_and_preserves_exact_history(db):
+    # The existing writer binds the indexed envelope identity to the JSON duty.
+    # Keep the JSON/source predicates: sharing an envelope ID is not authority.
+    import json
+    identity = 'ROOTLINE-EDGE-INDEX-TEST'
+    actions = ['claim_auxiliary_before_on', 'claim_auxiliary_dispatch',
+        'claim_auxiliary_off_attempt', 'record_auxiliary_off_outcome']
+    with connect() as c, c.cursor() as cursor:
+        for number, action in enumerate(actions):
+            store_module._insert_managed_event(cursor, action,
+                {'execution_id':identity, 'attempt':number+1, 'state':'claimed'})
+            c.commit()
+        cursor.execute("select chatwoot_conversation_id,review_json->'rootline_execution'->>'execution_id' "
+            "from public.sam_live_stock_conversation_review_events where chatwoot_conversation_id=%s", (identity,))
+        assert cursor.fetchall() == [(identity,identity)]*len(actions)
+        # Malformed/unrelated envelopes were never matching execution evidence.
+        for number, (source, body) in enumerate([
+            ('other_source', {'rootline_execution':{'execution_id':identity}}),
+            (store_module.EVENT_SOURCE, {'rootline_execution':{'execution_id':'OTHER'}}),
+            (store_module.EVENT_SOURCE, {'rootline_execution':'malformed'})]):
+            cursor.execute("insert into public.sam_live_stock_conversation_review_events "
+                "(review_event_id,chatwoot_conversation_id,source_agent,event_source,recommended_action,review_json) "
+                "values(%s,%s,'test',%s,'test',%s::jsonb)",
+                ('EDGE-UNRELATED-'+str(number),identity,source,json.dumps(body)))
+        cursor.execute("select review_json->'rootline_execution' "
+            "from public.sam_live_stock_conversation_review_events "
+            "where event_source=%s and review_json->'rootline_execution'->>'execution_id'=%s "
+            "order by created_at,review_event_id", (store_module.EVENT_SOURCE,identity))
+        old_rows = [row[0] for row in cursor.fetchall()]
+        class CapturedCursor:
+            def execute(self, sql, parameters):
+                assert 'chatwoot_conversation_id=%s' in sql
+                assert parameters == (store_module.EVENT_SOURCE,identity,identity)
+                cursor.execute(sql, parameters)
+            def fetchall(self): return cursor.fetchall()
+        actual = store_module._managed_edge_rows(CapturedCursor(),identity)
+        assert actual == old_rows
+        assert [row['action'] for row in actual] == actions
+        cursor.execute("insert into public.sam_live_stock_conversation_review_events "
+            "(review_event_id,chatwoot_conversation_id,source_agent,event_source,recommended_action,review_json) "
+            "values('EDGE-WRONG-ENVELOPE','OTHER','test',%s,'test',%s::jsonb)",
+            (store_module.EVENT_SOURCE,json.dumps({'rootline_execution':{'execution_id':identity}})))
+        assert store_module._managed_edge_rows(cursor,identity) == actual
+        assert store_module._managed_edge_retired(actual, store_module._managed_family(borehole=False))
+        assert store_module._managed_edge_rows(cursor,'MISSING') == []

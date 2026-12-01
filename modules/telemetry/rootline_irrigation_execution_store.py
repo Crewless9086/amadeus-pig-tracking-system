@@ -2603,8 +2603,9 @@ def _managed_family(*, borehole):
 def _managed_edge_rows(cursor, execution_id):
     cursor.execute("""select review_json->'rootline_execution'
         from public.sam_live_stock_conversation_review_events
-        where event_source=%s and review_json->'rootline_execution'->>'execution_id'=%s
-        order by created_at,review_event_id""", (EVENT_SOURCE, str(execution_id)))
+        where event_source=%s and chatwoot_conversation_id=%s
+          and review_json->'rootline_execution'->>'execution_id'=%s
+        order by created_at,review_event_id""", (EVENT_SOURCE, str(execution_id), str(execution_id)))
     return [row[0] if isinstance(row[0],dict) else json.loads(row[0])
             for row in cursor.fetchall()]
 
