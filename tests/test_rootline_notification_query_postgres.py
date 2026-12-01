@@ -1,5 +1,6 @@
 """Exact SQL equivalence using session-local tables on an explicit disposable database."""
 ORIGINAL = "select e.review_json->'rootline_execution',\n                        n.review_json->'rootline_execution', e.review_event_id\n                    from public.sam_live_stock_conversation_review_events e\n                    left join lateral (\n                        select r.review_json from public.sam_live_stock_conversation_review_events r\n                        where r.event_source=%s\n                          and r.review_json->'rootline_execution'->>'action'='record_notification_delivery'\n                          and r.review_json->'rootline_execution'->>'transition_event_id'=e.review_event_id\n                        order by (coalesce(r.review_json->'rootline_execution'->>'delivery_confirmed','false')='true') desc,\n                            r.created_at desc,r.review_event_id desc limit 1\n                    ) n on true\n                    where e.event_source=%s and e.created_at >= %s and e.created_at <= clock_timestamp()\n                      and e.review_json->'rootline_execution'->>'action' in\n                        ('mark_active','record_completed','mark_auxiliary_active',\n                         'record_auxiliary_completed','record_auxiliary_control_pulse_stopped',\n                         'mark_borehole_active','record_borehole_completed','record_eskom_completed')\n                      and coalesce(n.review_json->'rootline_execution'->>'delivery_confirmed','false') != 'true'\n                      and coalesce(n.review_json->'rootline_execution'->>'delivery_ambiguous','false') != 'true'\n                      and coalesce(n.review_json->'rootline_execution'->>'notification_projection_rejected','false') != 'true'\n                    order by e.created_at,e.review_event_id limit 8"
+MATERIALIZED_BASELINE = "with notices as materialized (\n                        select distinct on (r.review_json->'rootline_execution'->>'transition_event_id')\n                            r.review_json->'rootline_execution'->>'transition_event_id' as transition_event_id,\n                            r.review_json->'rootline_execution' as notice\n                        from public.sam_live_stock_conversation_review_events r\n                        where r.event_source=%s\n                          and r.review_json->'rootline_execution'->>'action'='record_notification_delivery'\n                        order by r.review_json->'rootline_execution'->>'transition_event_id',\n                            (coalesce(r.review_json->'rootline_execution'->>'delivery_confirmed','false')='true') desc,\n                            r.created_at desc,r.review_event_id desc\n                    )\n                    select e.review_json->'rootline_execution', n.notice, e.review_event_id\n                    from public.sam_live_stock_conversation_review_events e\n                    left join notices n on n.transition_event_id=e.review_event_id\n                    where e.event_source=%s and e.created_at >= %s and e.created_at <= clock_timestamp()\n                      and e.review_json->'rootline_execution'->>'action' in\n                        ('mark_active','record_completed','mark_auxiliary_active',\n                         'record_auxiliary_completed','record_auxiliary_control_pulse_stopped',\n                         'mark_borehole_active','record_borehole_completed','record_eskom_completed')\n                      and coalesce(n.notice->>'delivery_confirmed','false') != 'true'\n                      and coalesce(n.notice->>'delivery_ambiguous','false') != 'true'\n                      and coalesce(n.notice->>'notification_projection_rejected','false') != 'true'\n                    order by e.created_at,e.review_event_id limit 8"
 from datetime import datetime,timedelta,timezone
 import os
 from ipaddress import ip_address, ip_network
@@ -66,6 +67,7 @@ def equal(db):
     old=db[0].execute(ORIGINAL.replace(TABLE,TEMP),(store.EVENT_SOURCE,store.EVENT_SOURCE,SINCE)).fetchall()
     before=len(db[2]);actual=store._load('load_notification_transitions',{},connection=db[1])
     assert len(db[2])==before+2 and 'with notices as materialized' in db[2][-1][0].lower()
+    assert 'chatwoot_conversation_id' not in db[2][-1][0]
     expected=[{'transition':r[0],'notification':r[1] or {},'review_event_id':r[2]} for r in old]
     assert actual['transitions']==expected
     return expected
@@ -116,3 +118,66 @@ def test_source_epoch_future_null_action_and_chronological_limit(db):
 ])
 def test_server_identity_guard(url, identity, github, expected):
     assert _server_identity_allowed(urlparse(url), identity, github_actions=github) is expected
+
+
+def test_suppressed_prefix_and_synthetic_rejection_identity(db):
+    epoch(db)
+    db[0].execute("alter table "+TEMP+" add column chatwoot_conversation_id text default 'unrelated-envelope'")
+    for i in range(24):
+        add(db, f'closed-{i:02}', i)
+        notice(db, f'receipt-{i:02}', f'closed-{i:02}', 100+i,
+               notification_projection_rejected=True, execution_id='synthetic-rejection')
+    for i in range(10):
+        add(db, f'pending-{i:02}', 30+i)
+    assert [r['review_event_id'] for r in equal(db)] == [f'pending-{i:02}' for i in range(8)]
+
+
+@pytest.mark.parametrize('body', [None, [], True, 7, 'broken', {'action':None},
+    {'action':'record_notification_delivery'}, {'action':'record_notification_delivery','transition_event_id':None}])
+def test_malformed_and_unbound_notices_do_not_hide_real_transition(db, body):
+    epoch(db);add(db,'pending')
+    db[0].execute('insert into '+TEMP+' values(%s,%s,%s,%s)',
+        ('malformed',store.EVENT_SOURCE,SINCE,Jsonb({'rootline_execution':body})))
+    assert [r['review_event_id'] for r in equal(db)] == ['pending']
+
+
+def test_confirmed_history_wins_newer_ambiguous_and_nested_payload_survives(db):
+    epoch(db);add(db,'closed',body={'action':'mark_active','proof':{'full':[1,None,False]}})
+    notice(db,'confirmed','closed',1,delivery_confirmed=True)
+    notice(db,'ambiguous','closed',2,delivery_ambiguous=True)
+    assert equal(db)==[]
+    add(db,'open',body={'action':'record_completed','proof':{'full':[1,None,False]}})
+    assert equal(db)[0]['transition']['proof']=={'full':[1,None,False]}
+
+
+def test_indexed_custom_and_generic_plan_with_full_history(db):
+    from scripts import rootline_accounting_index as index
+    import json
+    epoch(db)
+    db[0].execute("insert into "+TEMP+" select 'history-'||i,%s,%s::timestamptz,jsonb_build_object('rootline_execution',jsonb_build_object('action','record_notification_delivery','transition_event_id','old-'||i,'delivery_confirmed',true,'payload',repeat('x',500))) from generate_series(1,30000) i", (store.EVENT_SOURCE,SINCE))
+    for i in range(40):
+        add(db,f'edge-{i:02}',i)
+        if i<32:notice(db,f'done-{i:02}',f'edge-{i:02}',100+i,delivery_confirmed=True)
+    expected=equal(db)
+    baseline=db[0].execute('explain (analyze,buffers,format json) '+MATERIALIZED_BASELINE.replace(TABLE,TEMP),(store.EVENT_SOURCE,store.EVENT_SOURCE,SINCE)).fetchone()[0]
+    db[0].execute(index.NOTIFICATION_CREATE_SQL.replace(' CONCURRENTLY','').replace(TABLE,TEMP))
+    db[0].execute('analyze '+TEMP)
+    # Fast query remains an offline component while production recovery is held.
+    candidate=ORIGINAL.replace(TABLE,TEMP)
+    for number in range(1,4):candidate=candidate.replace('%s','$'+str(number),1)
+    plans={}
+    for mode in ('force_custom_plan','force_generic_plan'):
+        db[0].execute('set local plan_cache_mode='+mode)
+        db[0].execute('prepare notification78(text,text,timestamptz) as '+candidate)
+        call="execute notification78('rootline_irrigation_execution','rootline_irrigation_execution','2020-01-01T00:00:00Z')"
+        plan=db[0].execute('explain (analyze,buffers,format json) '+call).fetchone()[0]
+        plans[mode]=plan
+        assert index.NOTIFICATION_INDEX_NAME in json.dumps(plan)
+        rows=db[0].execute(call).fetchall()
+        assert [{'transition':r[0],'notification':r[1] or {},'review_event_id':r[2]} for r in rows]==expected
+        db[0].execute('deallocate notification78')
+    assert equal(db)==expected
+    output=os.environ.get('ROOTLINE_INDEX69_REPORT')
+    if output:
+        from pathlib import Path
+        Path(output).write_text(json.dumps({'materialized_baseline':baseline,'plans':plans,'rows':len(expected),'limitation':'Local synthetic warmed fixture only; no live timing claim.'},indent=2),encoding='utf-8')

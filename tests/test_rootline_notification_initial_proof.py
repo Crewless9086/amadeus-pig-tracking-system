@@ -83,3 +83,73 @@ def test_real_gateway_scheduler_retains_equipment_failure_classification(reports
     assert outcome["equipment_notification_status"]=="rootline_transition_notifications_unavailable"
     assert outcome["equipment_notification_failure"]=={"error_type":error.__name__}
     assert "private exception" not in str(outcome)
+
+
+
+def diagnostic_delivery(*, response=None, error=None, claimed=True):
+    rows=[];calls=[]
+    def store(action,body):
+        if action=='claim_notification':return {'success':True,'created':claimed}
+        assert action=='record_notification_delivery';rows.append(body)
+    def notify(*args):
+        calls.append(1)
+        if error is not None:raise error
+        return response
+    result=_notify(notify,store,'Started',{'execution_id':'diagnostic-synthetic'})
+    return result,rows,calls
+
+
+@pytest.mark.parametrize('response,expected', [
+    ({'success':False,'status':'bounded_read_timeout'},(0,False,False)),
+    ({'success':False,'status':'delivery_ambiguous','delivery_definitely_not_sent':True},(0,True,False)),
+    ({'success':False,'status':'not_sent','delivery_definitely_not_sent':True},(0,False,True)),
+    ({'success':True,'status':'delivered','provider_delivery_confirmed':True,'provider_message_id':'receipt'},(1,False,False)),
+])
+def test_diagnostic_status_keeps_existing_delivery_certainty(response,expected):
+    result,rows,calls=diagnostic_delivery(response=response)
+    row=rows[0]
+    assert (result['confirmed'],result['ambiguous'],row['delivery_definitely_not_sent'])==expected
+    assert row['notification_delivery_status']==response['status']
+    assert calls==[1]
+
+
+@pytest.mark.parametrize('status',['secret url https://private.invalid/token','x'*97,'','space value','hyphen-value'])
+def test_non_identifier_status_is_not_persisted(status):
+    _,rows,_=diagnostic_delivery(response={'success':False,'status':status})
+    assert rows[0]['notification_delivery_status'] is None
+    assert status not in str(rows) if status else True
+
+
+def test_wrapped_sqlstate_keeps_type_without_exception_message_or_retry_permission():
+    class QueryCanceled(Exception):sqlstate='57014'
+    error=RuntimeError('private details must never persist')
+    error.__cause__=QueryCanceled('private database text')
+    result,rows,_=diagnostic_delivery(error=error)
+    row=rows[0]
+    assert row['notification_error_type']=='RuntimeError'
+    assert row['notification_sqlstate']=='57014'
+    assert row['notification_delivery_status']=='notification_delivery_failed'
+    assert not row['delivery_confirmed'] and not row['delivery_ambiguous'] and not row['delivery_definitely_not_sent']
+    assert result['status']=='failed' and 'private' not in str(rows)
+
+
+def test_raising_diagnostic_attributes_do_not_prevent_failure_receipt():
+    class Hostile(Exception):
+        def __getattribute__(self,name):
+            if name in {'sqlstate','__cause__'}:raise ValueError('secret attribute')
+            return super().__getattribute__(name)
+        def __str__(self):raise AssertionError('must not stringify exception')
+    result,rows,_=diagnostic_delivery(error=Hostile())
+    assert result['status']=='failed' and rows[0]['notification_error_type']=='Hostile'
+    assert 'notification_sqlstate' not in rows[0]
+    assert not rows[0]['delivery_definitely_not_sent']
+
+
+def test_diagnostics_do_not_change_claim_replay_or_follow_unbounded_cause_chain():
+    result,rows,calls=diagnostic_delivery(response={'success':True},claimed=False)
+    assert result['status']=='replayed_noop' and rows==calls==[]
+    class Deep(Exception):sqlstate='57014'
+    outer=RuntimeError();middle=RuntimeError();inner=RuntimeError()
+    outer.__cause__=middle;middle.__cause__=inner;inner.__cause__=Deep()
+    _,rows,_=diagnostic_delivery(error=outer)
+    assert 'notification_sqlstate' not in rows[0]

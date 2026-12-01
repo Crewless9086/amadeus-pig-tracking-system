@@ -12,6 +12,12 @@ ITEM=next(item for item in rail.ALLOWLIST if item.migration_id==index.AUXILIARY_
 PREFIX=rail.ALLOWLIST[:rail.ALLOWLIST.index(ITEM)]
 
 
+@pytest.fixture(autouse=True)
+def auxiliary_prefix_only():
+    with patch.object(rail, "ALLOWLIST", PREFIX + (ITEM,)):
+        yield
+
+
 def test_closed_registration_verification_only_sql_and_existing_runner():
     assert len(PREFIX)==13 and PREFIX[-1].migration_id==index.CAMP_MIGRATION_ID
     assert ITEM.migration_id not in (*rail.BASELINE_ELIGIBLE_IDS,*rail.LEGACY_ADOPTION_RECEIPT_IDS)

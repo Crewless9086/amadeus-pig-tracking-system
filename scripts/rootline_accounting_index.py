@@ -30,7 +30,12 @@ AUXILIARY_DESCRIPTION = 'Add exact auxiliary inventory partial index; retain mal
 AUXILIARY_INDEX_NAME = 'idx_rootline_auxiliary_inventory_created'
 AUXILIARY_EXPECTED_DEFINITION = "CREATE INDEX idx_rootline_auxiliary_inventory_created ON public.sam_live_stock_conversation_review_events USING btree (created_at DESC, review_event_id DESC) WHERE ((event_source = 'rootline_irrigation_execution'::text) AND ((jsonb_typeof((review_json -> 'rootline_execution'::text)) IS DISTINCT FROM 'object'::text) OR (jsonb_typeof(((review_json -> 'rootline_execution'::text) -> 'action'::text)) IS DISTINCT FROM 'string'::text) OR (((review_json -> 'rootline_execution'::text) ->> 'action'::text) = ANY (ARRAY['claim_auxiliary_before_on'::text, 'claim_auxiliary_dispatch'::text, 'claim_auxiliary_off_attempt'::text, 'contain_auxiliary_device'::text, 'mark_auxiliary_active'::text, 'record_auxiliary_completed'::text, 'record_auxiliary_control_pulse_stopped'::text, 'record_auxiliary_off_outcome'::text, 'record_auxiliary_on_outcome'::text, 'record_auxiliary_startup_aborted'::text, 'record_execution_not_dispatched'::text, 'record_on_outcome'::text]))))"
 AUXILIARY_CREATE_SQL = "CREATE INDEX CONCURRENTLY idx_rootline_auxiliary_inventory_created on public.sam_live_stock_conversation_review_events (created_at desc,review_event_id desc) where event_source='rootline_irrigation_execution' and (jsonb_typeof(review_json->'rootline_execution') is distinct from 'object' or jsonb_typeof(review_json->'rootline_execution'->'action') is distinct from 'string' or review_json->'rootline_execution'->>'action'=any(ARRAY['claim_auxiliary_before_on','claim_auxiliary_dispatch','claim_auxiliary_off_attempt','contain_auxiliary_device','mark_auxiliary_active','record_auxiliary_completed','record_auxiliary_control_pulse_stopped','record_auxiliary_off_outcome','record_auxiliary_on_outcome','record_auxiliary_startup_aborted','record_execution_not_dispatched','record_on_outcome']::text[]))"
-MIGRATION_IDS = frozenset((MIGRATION_ID, RESTORATION_MIGRATION_ID, CAMP_MIGRATION_ID, AUXILIARY_MIGRATION_ID))
+NOTIFICATION_MIGRATION_ID = '20261201194000_rootline_notification_transition_index'
+NOTIFICATION_DESCRIPTION = 'Add exact transition delivery lookup index; preserve confirmed-first precedence, ambiguous suppression and full notification history.'
+NOTIFICATION_INDEX_NAME = 'idx_rootline_notification_transition_delivery'
+NOTIFICATION_EXPECTED_DEFINITION = "CREATE INDEX idx_rootline_notification_transition_delivery ON public.sam_live_stock_conversation_review_events USING btree (event_source, (((review_json -> 'rootline_execution'::text) ->> 'transition_event_id'::text)), ((COALESCE(((review_json -> 'rootline_execution'::text) ->> 'delivery_confirmed'::text), 'false'::text) = 'true'::text)) DESC, created_at DESC, review_event_id DESC) WHERE (((review_json -> 'rootline_execution'::text) ->> 'action'::text) = 'record_notification_delivery'::text)"
+NOTIFICATION_CREATE_SQL = "CREATE INDEX CONCURRENTLY idx_rootline_notification_transition_delivery ON public.sam_live_stock_conversation_review_events (event_source, ((review_json->'rootline_execution'->>'transition_event_id')), ((coalesce(review_json->'rootline_execution'->>'delivery_confirmed','false')='true')) DESC, created_at DESC, review_event_id DESC) WHERE review_json->'rootline_execution'->>'action'='record_notification_delivery'"
+MIGRATION_IDS = frozenset((MIGRATION_ID, RESTORATION_MIGRATION_ID, CAMP_MIGRATION_ID, AUXILIARY_MIGRATION_ID, NOTIFICATION_MIGRATION_ID))
 
 
 def _contracts(migration_id):
@@ -45,6 +50,8 @@ def _contracts(migration_id):
         return ((CAMP_INDEX_NAME, CAMP_EXPECTED_DEFINITION, CAMP_CREATE_SQL, "rootline_camp_inventory_index"),)
     if migration_id == AUXILIARY_MIGRATION_ID:
         return ((AUXILIARY_INDEX_NAME, AUXILIARY_EXPECTED_DEFINITION, AUXILIARY_CREATE_SQL, "rootline_auxiliary_inventory_index"),)
+    if migration_id == NOTIFICATION_MIGRATION_ID:
+        return ((NOTIFICATION_INDEX_NAME, NOTIFICATION_EXPECTED_DEFINITION, NOTIFICATION_CREATE_SQL, "rootline_notification_transition_index"),)
     raise ValueError("unregistered_concurrent_index_migration")
 
 

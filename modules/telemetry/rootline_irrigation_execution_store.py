@@ -776,9 +776,8 @@ def _load(action, payload, *, connection=None):
                 if not found:
                     return {"epoch": None, "transitions": []}
                 epoch = found[0]
-                # Read delivery history once. A correlated scan per transition
-                # exceeds the normal read deadline as the event ledger grows.
-                # Preserve confirmed-first precedence and the original cutoff.
+                # Retain the current query during the staged notification cutover.
+                # Faster indexed lookup remains separately qualified and held.
                 cursor.execute("""with notices as materialized (
                         select distinct on (r.review_json->'rootline_execution'->>'transition_event_id')
                             r.review_json->'rootline_execution'->>'transition_event_id' as transition_event_id,

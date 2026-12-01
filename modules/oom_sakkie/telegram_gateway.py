@@ -1507,9 +1507,15 @@ def handle_rootline_reassessment_trigger(payload, headers=None, environ=None, *,
             # Mark before invocation so failure cannot cause another attempt here.
             transitions_reported = True
             try:
-                from modules.oom_sakkie.rootline_transition_notifications import recover_transition_notifications
-                reporter = equipment_notification_cycle or recover_transition_notifications
-                outcome = stage_timings.call("equipment_notifications", reporter, notify=notify, now=scheduler_now)
+                if equipment_notification_cycle is None:
+                    # Temporary routine-notice cutover hold; direct interventions
+                    # and independent provider/input/controller rails continue.
+                    outcome = {"success": False,
+                        "status": "rootline_transition_notifications_maintenance",
+                        "telegram_sends": 0, "notification_count": 0, "hardware_commands": 0}
+                else:
+                    outcome = stage_timings.call("equipment_notifications", equipment_notification_cycle,
+                        notify=notify, now=scheduler_now)
             except RootlineCycleDeadlineExceeded:
                 outcome = {"success": False, "status": "rootline_transition_notifications_deferred",
                     "telegram_sends": 0}

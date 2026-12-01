@@ -1694,6 +1694,12 @@ def _result(status, *, commands, messages, **extra):
             **extra}
 
 
+def _notification_diagnostic_token(value, maximum=96):
+    # Identifiers only: never stringify arbitrary errors or payloads.
+    return value if (type(value) is str and 0 < len(value) <= maximum
+        and all(c in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_" for c in value)) else None
+
+
 def _notify(notify, store, state, payload):
     identity = f"{payload.get('execution_id')}:{state}"
     claim = store("claim_notification", {**payload,
@@ -1701,9 +1707,30 @@ def _notify(notify, store, state, payload):
     if not isinstance(claim, dict) or claim.get("created") is not True:
         return {"confirmed": 0, "ambiguous": False,
                 "status": "replayed_noop", "provider_message_id": ""}
+    diagnostics = {}
     try:
         delivery = notify(state, {**payload, "notification_identity": identity})
-    except Exception:
+    except Exception as exc:
+        try:
+            diagnostics["notification_error_type"] = _notification_diagnostic_token(type(exc).__name__)
+        except Exception:
+            pass
+        cause = exc
+        for _ in range(3):
+            try:
+                code = getattr(cause, "sqlstate", None)
+            except Exception:
+                code = None
+            if (type(code) is str and len(code) == 5
+                    and all(c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789" for c in code)):
+                diagnostics["notification_sqlstate"] = code
+                break
+            try:
+                cause = getattr(cause, "__cause__", None)
+            except Exception:
+                break
+            if cause is None:
+                break
         delivery = {"success": False, "status": "notification_delivery_failed"}
     delivery = delivery if isinstance(delivery, dict) else {}
     confirmed = bool(delivery.get("success") is True
@@ -1711,7 +1738,9 @@ def _notify(notify, store, state, payload):
                      and delivery.get("provider_message_id"))
     ambiguous = bool(delivery.get("provider_delivery_ambiguous") is True
                      or "ambiguous" in str(delivery.get("status") or ""))
-    record = {**payload, "notification_identity": identity,
+    record = {**payload, **diagnostics,
+              "notification_delivery_status": _notification_diagnostic_token(delivery.get("status")),
+              "notification_identity": identity,
               "notification_state": state, "delivery_confirmed": confirmed,
               "delivery_ambiguous": ambiguous,
               "delivery_definitely_not_sent": (delivery.get("delivery_definitely_not_sent") is True

@@ -109,6 +109,11 @@ ALLOWLIST = (
         migration_id="20261128085309_rootline_auxiliary_inventory_index",
         filename="20261128085309_rootline_auxiliary_inventory_index.sql",
         sha256="145175822bc981aa01a92fff59f521aff99b40d887d156e0e8e1aca13f7951e4",
+    ),
+    AllowedMigration(
+        migration_id="20261201194000_rootline_notification_transition_index",
+        filename="20261201194000_rootline_notification_transition_index.sql",
+        sha256="c2c0495038579c0d2685b90c327c9deb48a70d127292e5f55b4c307b064315f8",
     ),)
 
 
@@ -190,6 +195,7 @@ EXPECTED_MIGRATION_LOG_DESCRIPTIONS = {
     accounting_index.RESTORATION_MIGRATION_ID: accounting_index.RESTORATION_DESCRIPTION,
     accounting_index.CAMP_MIGRATION_ID: accounting_index.CAMP_DESCRIPTION,
     accounting_index.AUXILIARY_MIGRATION_ID: accounting_index.AUXILIARY_DESCRIPTION,
+    accounting_index.NOTIFICATION_MIGRATION_ID: accounting_index.NOTIFICATION_DESCRIPTION,
     PURPOSE_MIGRATION.migration_id: (
         "Admit exact-preview HERDMASTER purpose review and correction claims; "
         "no farm facts or delegated permissions are changed."
@@ -2409,6 +2415,11 @@ def _verify_catalog_checkpoint(connection, *, service_id: str | None = None) -> 
             and any(item.migration_id == auxiliary_id for item in ALLOWLIST)):
         manifest = _prior_catalog_without_prepared_restoration(connection, manifest, migration_id=auxiliary_id)
         digest = _json_sha256(manifest)
+    notification_id = accounting_index.NOTIFICATION_MIGRATION_ID
+    if (notification_id not in checkpoint_ids
+            and any(item.migration_id == notification_id for item in ALLOWLIST)):
+        manifest = _prior_catalog_without_prepared_restoration(connection, manifest, migration_id=notification_id)
+        digest = _json_sha256(manifest)
     transition = None
     if digest != latest[3] or manifest != latest[4]:
         try:
@@ -2874,7 +2885,9 @@ def run(database_url: str, environ: dict[str, str] | None = None) -> dict:
     with psycopg.connect(database_url, connect_timeout=10, autocommit=True) as connection:
         _acquire_migration_lock(connection)
         try:
-            preparation_key = ("auxiliary_inventory_index_preparation" if any(
+            preparation_key = ("notification_transition_index_preparation" if any(
+                item.migration_id == accounting_index.NOTIFICATION_MIGRATION_ID for item in ALLOWLIST)
+                else "auxiliary_inventory_index_preparation" if any(
                 item.migration_id == accounting_index.AUXILIARY_MIGRATION_ID for item in ALLOWLIST)
                 else "camp_inventory_index_preparation" if any(
                 item.migration_id == accounting_index.CAMP_MIGRATION_ID for item in ALLOWLIST)
