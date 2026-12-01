@@ -896,10 +896,15 @@ litres delivered, nutrient dose or soil benefit.
 
 ## Independent device operation and irrigation handover
 
-Only irrigation valves must remain sequential across all commissioned zones.
-Mixer, fertilizer injector, borehole and Eskom may operate together when each
-has its own current authority and safety proof. Mixing is not an injector OFF
-prerequisite and borehole operation does not reserve the mixer's operating time.
+Irrigation valves remain sequential across all commissioned zones. The owner
+clarified on 2026-12-01 that mixer and injector use the same pump and must not
+operate simultaneously. The counterpart must have a proven closed duty before
+a new start; an unresolved OFF remains blocking for that shared pump. Enforce
+this exclusion at the canonical claim and dispatch edges, including concurrent
+workers. Mixer operation may overlap irrigation, borehole and Eskom when each
+has its own authority and operating conditions. Borehole recovery does not
+reserve the mixer's operating time; supervise its OFF duty without repeatedly
+consuming another input's start opportunity within the same scheduler cycle.
 Injection still requires one actual active irrigation parent, proven preflow,
 the same-batch premix, bounded pulses, spacing, verified shutdown and final flush.
 Loss of the parent dependency stops the injector without abandoning other duties.

@@ -340,7 +340,7 @@ def advance_auxiliary_execution(*, eligibility, store, transport, revalidate=Non
         reason = claim.get("status") if isinstance(claim,dict) else None
         return _aux_result("auxiliary_claim_conflict", claim_status=reason if reason in {
             "eligibility_already_consumed", "mixer_session_history_changed", "daily_mixing_budget_unavailable",
-            "auxiliary_active", "auxiliary_contained", "canonical_auxiliary_claim_unproven",
+            "auxiliary_active", "auxiliary_contained", "shared_fertilizer_pump_busy", "canonical_auxiliary_claim_unproven",
             "eligible_irrigation_segment_not_active", "pulse_already_claimed"} else "claim_not_created")
     def dispatch():
         # The snapshot may change after claim; recheck inside the existing

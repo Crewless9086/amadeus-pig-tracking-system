@@ -7,7 +7,7 @@ Source configuration never substitutes for a canonical ``standing_active`` devic
 from __future__ import annotations
 
 from copy import deepcopy
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import os
 from time import sleep, monotonic
 
@@ -249,7 +249,8 @@ def _run_rootline_managed_device_cycle(*, evidence, transport, environ=None,
     """Supervise every owned device, then admit independent eligible work.
 
     The shared transaction locks serialize command edges. They do not reserve
-    a global operating slot: only irrigation valves must remain sequential.
+    a global operating slot: irrigation valves remain sequential, and mixer
+    and injector share one exclusive pump. Other devices remain independent.
     Each auxiliary keeps its own claim, deadline, budget and containment.
     """
     clock = clock or (lambda: datetime.now(timezone.utc))
@@ -259,13 +260,15 @@ def _run_rootline_managed_device_cycle(*, evidence, transport, environ=None,
         allow_borehole_starts = allow_new_starts
     canonical_loader = canonical_loader or _canonical_loader(connect_factory)
     deferred_no_send = {}
+    attempted_borehole_stops = {}
     def defer_no_send(execution):
         deferred_no_send[execution["execution_id"]] = (deepcopy(execution), _aware(clock()))
     safety_args = dict(store=store, transport=transport, energy_reader=energy_reader,
         borehole_safety_reader=borehole_safety_reader, clock=clock,
         borehole_conditions_reader=borehole_conditions_reader,
         defer_no_send_proof=defer_no_send if callable(after_safety) else None,
-        deferred_no_send=deferred_no_send, deadline_wait=deadline_wait, stage_timings=stage_timings, borehole_facts_reader=borehole_facts_reader)
+        deferred_no_send=deferred_no_send, deadline_wait=deadline_wait, stage_timings=stage_timings, borehole_facts_reader=borehole_facts_reader,
+        attempted_borehole_stops=attempted_borehole_stops)
     initial = _supervise_owned_devices(**safety_args)
     outcomes = list(initial["outcomes"])
     active_aux = initial["active_aux"]
@@ -430,6 +433,9 @@ def _run_rootline_managed_device_cycle(*, evidence, transport, environ=None,
             outcomes.append(_admission_rejection(identity, reason,
                 failure=context.get("injection_parent_read_failure") if isinstance(context, dict) else None))
             continue
+        if active_ids & set(DEVICE_KEYS):
+            outcomes.append(_admission_rejection(identity, "shared_fertilizer_pump_busy"))
+            continue
         considered.add(identity)
         canonical = canonical_loader(DEVICE_KEYS[identity])
         if not _standing_active(canonical, identity):
@@ -464,6 +470,8 @@ def _run_rootline_managed_device_cycle(*, evidence, transport, environ=None,
                     canonical_loader(DEVICE_KEYS[selected]),connect_factory=connect_factory,
                     identity=selected,requested_seconds=_artifact["maximum_duration_seconds"], execution=_artifact) else {}),
             now=now, auxiliary_device_id=identity, clock=clock)
+        if result.get("status") in {"auxiliary_started", "auxiliary_on_command_accepted"}:
+            active_ids.add(identity)
         outcomes.append({**result, "managed_device": identity,
             "blocks_bc": identity == "FERTILIZER-INJECTION-CH1" and result.get("status") in {"auxiliary_started", "auxiliary_on_command_accepted"}})
         if (identity == "FERTILIZER-INJECTION-CH1"
@@ -496,7 +504,8 @@ def _run_rootline_managed_device_cycle(*, evidence, transport, environ=None,
 def _supervise_owned_devices(*, store, transport, energy_reader,
         borehole_safety_reader, clock, previous_borehole=None, previous_due_auxiliaries=(),
         borehole_conditions_reader=None,
-        defer_no_send_proof=None, deferred_no_send=None, deadline_wait=None, stage_timings=None, borehole_facts_reader=None):
+        defer_no_send_proof=None, deferred_no_send=None, deadline_wait=None, stage_timings=None, borehole_facts_reader=None,
+        attempted_borehole_stops=None):
     # Inventory, due OFF, and durable final proof remain mandatory even when
     # the shared optional-work deadline expired. ON keeps its original fence.
     from modules.telemetry.rootline_owned_deadlines import check_owned_deadline
@@ -508,7 +517,8 @@ def _supervise_owned_devices(*, store, transport, energy_reader,
             borehole_conditions_reader=borehole_conditions_reader,
             previous_due_auxiliaries=previous_due_auxiliaries,
             defer_no_send_proof=defer_no_send_proof, deferred_no_send=deferred_no_send,
-            deadline_wait=deadline_wait, stage_timings=stage_timings, borehole_facts_reader=borehole_facts_reader)
+            deadline_wait=deadline_wait, stage_timings=stage_timings, borehole_facts_reader=borehole_facts_reader,
+            attempted_borehole_stops=attempted_borehole_stops)
     def safe_inventory(value):
         return (value.get("auxiliary_inventory_proven") is True
             and value.get("borehole_inventory_proven") is True
@@ -533,7 +543,8 @@ def _supervise_owned_devices(*, store, transport, energy_reader,
                     previous_due_auxiliaries=list(previous_due_auxiliaries)+result["due_auxiliaries"],
                     borehole_conditions_reader=borehole_conditions_reader,
                     defer_no_send_proof=defer_no_send_proof, deferred_no_send=deferred_no_send,
-                    deadline_wait=deadline_wait, stage_timings=stage_timings, borehole_facts_reader=borehole_facts_reader)
+                    deadline_wait=deadline_wait, stage_timings=stage_timings, borehole_facts_reader=borehole_facts_reader,
+                    attempted_borehole_stops=attempted_borehole_stops)
             fresh["outcomes"] = result["outcomes"]+fresh["outcomes"]
             fresh["due_auxiliaries"] = result["due_auxiliaries"]+[
                 row for row in fresh["due_auxiliaries"] if row not in result["due_auxiliaries"]]
@@ -545,7 +556,8 @@ def _supervise_owned_devices(*, store, transport, energy_reader,
 def _supervise_owned_devices_unbounded(*, store, transport, energy_reader,
         borehole_safety_reader, clock, previous_borehole, previous_due_auxiliaries,
         borehole_conditions_reader=None,
-        defer_no_send_proof=None, deferred_no_send=None, deadline_wait=None, stage_timings=None, borehole_facts_reader=None):
+        defer_no_send_proof=None, deferred_no_send=None, deadline_wait=None, stage_timings=None, borehole_facts_reader=None,
+        attempted_borehole_stops=None):
     outcomes = []
     auxiliary_inventory_proven = borehole_inventory_proven = True
     try:
@@ -635,7 +647,8 @@ def _supervise_owned_devices_unbounded(*, store, transport, energy_reader,
         outcomes.append({**result, "managed_device": identity,
             "managed_device_recovery": True, "blocks_bc": injector_open})
     observed_borehole = None
-    if active_borehole:
+    if active_borehole and not _same_borehole_stop_checked(
+            active_borehole, attempted_borehole_stops, store=store, now=_aware(clock())):
         observed_transport = _AttemptedTransport(transport, stage_timings=stage_timings)
         now = _aware(clock())
         try:
@@ -760,6 +773,15 @@ def _supervise_owned_devices_unbounded(*, store, transport, energy_reader,
                             "condition_stop_required": condition_result.get("stop_required")}}
                         if stop_for_energy or stop_for_protection else {}),
                     **({"defer_no_send_proof": defer_no_send_proof} if callable(defer_no_send_proof) else {}))
+                if (attempted_borehole_stops is not None
+                        and result.get("status") == "borehole_off_command_unknown"):
+                    # The bounded OFF coordinator has completed its attempt,
+                    # including a no-send/cooldown result. Keep that uncertainty.
+                    prior = store("load_borehole_shutdown_history", active_borehole["execution_id"])
+                    if isinstance(prior, list):
+                        attempted_borehole_stops[active_borehole["execution_id"]] = {
+                            "execution": _borehole_stop_identity(active_borehole), "off_rows": deepcopy(prior),
+                            "owner_stop": deepcopy(owner_stop)}
                 if evidence_pending:
                     result = {**result, "supervision_evidence_pending": True}
                 if (result.get("status") in {"borehole_active", "borehole_command_duty_active"}
@@ -777,6 +799,41 @@ def _supervise_owned_devices_unbounded(*, store, transport, energy_reader,
         "active_borehole": active_borehole, "observed_borehole": observed_borehole,
         "auxiliary_inventory_proven": auxiliary_inventory_proven,
         "borehole_inventory_proven": borehole_inventory_proven}
+
+
+def _borehole_stop_identity(active):
+    # Containment may update state/event_id while the same immutable OFF duty
+    # remains. New ownership, start receipt, manual hold or stop trigger does not.
+    return {key: deepcopy(active.get(key)) for key in (
+        "execution_id", "device_id", "channel", "claimed_at", "primary_stop_deadline",
+        "acceptance_mode", "stop_mode", "command_on_receipt", "provider_start_evidence",
+        "manual_off_active", "manual_isolation_active", "stop_reason", "stop_trigger")}
+
+
+def _same_borehole_stop_checked(active, checked, *, store, now):
+    """Reuse only an unchanged pending OFF assessment in this invocation.
+
+    Inventory remains fresh. Changed receipts, manual stop requests or a newly
+    due five-minute retry return to the normal mandatory OFF coordinator.
+    """
+    prior = (checked or {}).get(active.get("execution_id"))
+    if not prior or prior["execution"] != _borehole_stop_identity(active):
+        return False
+    try:
+        rows = store("load_borehole_shutdown_history", active["execution_id"])
+        owner_stop = store("load_owner_control_stop", active)
+        if rows != prior["off_rows"] or owner_stop != prior["owner_stop"]:
+            return False
+        from modules.telemetry.rootline_command_acceptance import moment
+        latest = max((moment(row.get("shutdown_attempt_claimed_at")) for row in rows
+            if isinstance(row, dict) and moment(row.get("shutdown_attempt_claimed_at")) is not None), default=None)
+        # Retry backoff is owned by the existing shutdown coordinator. Do not
+        # suppress crossing its deadline within an unusually long safety pass.
+        if latest is not None and now >= latest+timedelta(minutes=5):
+            return False
+        return True
+    except Exception:
+        return False
 
 
 class _AttemptedTransport:

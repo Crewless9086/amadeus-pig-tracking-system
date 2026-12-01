@@ -1,5 +1,14 @@
 # Vault Brain Changelog
 
+## 2026-12-01 - Mixer and injector share one pump
+
+Owner clarified that mixing may overlap camp irrigation, borehole and Eskom,
+but must never overlap injection. The water and energy rules now require
+shared-pump exclusion at canonical claim/dispatch, retaining unresolved OFF
+duties. Repeated unrelated recovery work must not starve eligible mixer starts.
+Daily planning-hold expiry remains a future proposal, not authority to clear
+unknown shutdowns or ongoing owner holds.
+
 ## 2026-11-20 - Minimize provider requests and expose unavailable inputs
 
 Reconcile the owner's request for fewer eWeLink calls and useful warnings when
