@@ -111,6 +111,13 @@ def notify_controller_availability(*, notify, store, now=None, database_url=None
     """One stable family-delivery identity per episode edge; never replay ambiguity."""
     from modules.oom_sakkie.bounded_postgres_read import connect_bounded_rootline_postgres
     from modules.telemetry.rootline_cycle_budget import remaining_seconds
+    # These incidents describe only the native LAN connection. The selected
+    # HA report path has its own command-failure and shutdown notifications.
+    if (os.environ.get("ROOTLINE_SONOFF_TRANSPORT") == "home_assistant"
+            and os.environ.get("ROOTLINE_HOME_ASSISTANT_ACCEPTANCE_MODE") == "command_accepted"
+            and os.environ.get("ROOTLINE_HOME_ASSISTANT_COMMAND_PATH") == "mqtt_reported"):
+        return {"success": True, "telegram_sends": 0,
+                "status": "native_connection_notices_not_selected"}
     rows=read_controller_availability(now=now,database_url=database_url,connect=connect)
     connect=connect or connect_bounded_rootline_postgres
     result={"success":True,"telegram_sends":0,"status":"controller_availability_notifications_observed"}

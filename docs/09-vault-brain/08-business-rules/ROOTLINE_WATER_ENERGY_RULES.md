@@ -1129,3 +1129,7 @@ may count toward the existing programme only under its current completion rules.
 A recovered stop must be described as recovery, not an ordinary unattended
 success; owner intervention must remain visible when known. This authorizes no
 threshold, schedule, duration, IFTTT or controller firmware change.
+
+When the reported path is selected, retain native local-link incidents in history
+without sending them as controller-offline alerts. Actual selected-path command
+failures and uncertain shutdown notifications remain active.

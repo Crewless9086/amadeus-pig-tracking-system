@@ -117,3 +117,25 @@ def test_definitely_unsent_notice_uses_existing_retry_proof_then_recovers_once()
         for _ in range(2):a.notify_controller_availability(notify=notify,store=store,now=late,connect=db.connect)
     assert [c[0] for c in calls]==['ControllerOffline','ControllerOffline','ControllerRecovered']
     assert calls[1][1]['retry_proof_identity']=='receipt-1'
+
+
+@pytest.mark.parametrize("path,sends", [("native", 1), ("mqtt_reported", 0)])
+def test_native_connection_notices_follow_selected_path_without_erasing_history(monkeypatch, path, sends):
+    monkeypatch.setenv("ROOTLINE_SONOFF_TRANSPORT", "home_assistant")
+    monkeypatch.setenv("ROOTLINE_HOME_ASSISTANT_ACCEPTANCE_MODE", "command_accepted")
+    monkeypatch.setenv("ROOTLINE_HOME_ASSISTANT_COMMAND_PATH", path)
+    db = Database()
+    a.reconcile_controller_availability(DEVICE, observation("offline"), now=NOW, connect=db.connect)
+    before = list(db.rows)
+    calls = []
+    def notify(state, payload, **kwargs):
+        calls.append(state)
+        return {"provider_delivery_confirmed": True, "provider_message_id": "1", "telegram_sends": 1}
+    with patch("modules.telemetry.rootline_cycle_budget.remaining_seconds"):
+        result = a.notify_controller_availability(notify=notify, store=lambda *args: {"success": True}, now=NOW, connect=db.connect)
+    assert len(calls) == sends and result["telegram_sends"] == sends
+    assert db.rows == before
+    current = a.read_controller_availability(now=NOW, connect=db.connect)[DEVICE]
+    assert current["state"] == "offline" and current["incident_id"]
+    if not sends:
+        assert result["status"] == "native_connection_notices_not_selected"
