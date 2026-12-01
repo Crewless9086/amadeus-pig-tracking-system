@@ -410,3 +410,51 @@ def test_command_premix_latest_selection_uses_original_off_order():
             batch={"batch_generation":"BATCH","mixed_after":NOW.isoformat()})
         assert result["command_premix_execution"]["execution_id"]=="MIX-NEWER"
         assert result["reserved_seconds"]==1200 and result["premix_verified"] is False
+
+
+@pytest.mark.parametrize('owner_programme', [False, True])
+@pytest.mark.parametrize('prior_state', ['none', 'unconfirmed', 'artifact_only', 'known_missing', 'within_phase'])
+def test_second_hour_first_pulse_does_not_require_skipped_first_hour(prior_state, owner_programme):
+    from modules.telemetry.rootline_water_energy_plan import _active_irrigation_context
+    from modules.telemetry.rootline_auxiliary_management import (
+        build_auxiliary_eligibility, revalidate_auxiliary_execution_edge, validate_auxiliary_eligibility, _digest)
+    _,_,store,transport,clock=start()
+    clock[0]=NOW+timedelta(seconds=4200)
+    context=_active_irrigation_context(store.active,store.rows,True,'BATCH',now=clock[0])
+    context.update(premix_command_accepted=True,fertilizer_history_complete_through=clock[0].isoformat())
+    if owner_programme:
+        from modules.telemetry.rootline_owner_auxiliary_policy import injection_policy_context
+        context=injection_policy_context(context, {'devices':{'injection':{'fields':{
+            'pulse_minutes':10,'pulses_per_60_minutes':2,
+            'inject_camp_a':True,'inject_camp_b':True,'inject_camp_c':True,'inject_camp_e':True}}}}, now=clock[0])
+    context['zone_output_evidence']=transport.read_output_state(device_id='100204e9bc',channel=1)
+    safety=transport.read_safety_configuration(device_id='100204d497',channel=1)
+    with timed_control_scope(ENV):
+        artifact=build_auxiliary_eligibility(task={'auxiliary_device_id':'FERTILIZER-INJECTION-CH1'},
+            safety=safety,context=context,flags={'ROOTLINE_FERTILIZER_INJECTION_ENABLED':True},now=clock[0])
+        assert artifact['eligible'] and artifact['pulse_number']==3 and artifact['phase_number']==2
+        if prior_state=='unconfirmed': context['prior_pulse_shutdown_evidence']={'shutdown_verified':False}
+        if prior_state=='artifact_only':
+            artifact['prior_pulse_shutdown_evidence_id']='a'*64
+        if prior_state=='known_missing': context['completed_pulse_numbers']=[1]
+        if prior_state=='within_phase':
+            context['completed_pulse_numbers']=[3]
+            artifact['pulse_number']=4
+            artifact['consumption_key']='ROOTLINE-AUX-CONSUME-'+_digest({
+                'plan':artifact['plan_generation'],'job':artifact['job_id'],
+                'job_sha256':artifact['job_sha256'],'segment':artifact['segment_identity'],
+                'device':artifact['auxiliary_device_id'],'pulse':4})[:24].upper()
+        excluded={'eligible','status','eligibility_id','execution_id','consumption_key',
+            'eligibility_sha256','command_authority','hardware_control'}
+        digest=_digest({k:v for k,v in artifact.items() if k not in excluded})
+        artifact.update(eligibility_sha256=digest,eligibility_id='ROOTLINE-AUX-ELIGIBILITY-'+digest[:24].upper(),
+            execution_id='ROOTLINE-AUX-EXECUTION-'+digest[:24].upper())
+        assert validate_auxiliary_eligibility(artifact,now=clock[0])
+        assert revalidate_auxiliary_execution_edge(artifact,current_context=context,
+            current_safety=safety,now=clock[0]) is (prior_state=='none')
+        if prior_state=='none':
+            result=coordinator.advance_auxiliary_execution(eligibility=artifact,store=store,
+                transport=transport,revalidate=lambda _:context,now=clock[0],clock=lambda:clock[0])
+            assert result['status']=='auxiliary_on_command_accepted'
+            assert result['execution']['pulse_number']==3
+            assert not any(row.get('pulse_number') in (1,2) for row in store.rows)
