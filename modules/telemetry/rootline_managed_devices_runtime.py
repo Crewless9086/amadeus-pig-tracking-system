@@ -560,7 +560,7 @@ def _supervise_owned_devices_unbounded(*, store, transport, energy_reader,
         failure = {**exception_failure(exc), "store_action": "load_active_auxiliaries"}
         outcomes.append({**_safe("auxiliary_inventory_unproven", blocks_bc=True),
             "success": False, "error_type": failure.get("error_type", "UnknownError"),
-            "current_failure": failure})
+            "current_failure": failure, "auxiliary_inventory_retry_required": True})
     from modules.telemetry.rootline_owned_deadlines import check_owned_deadline
     check_owned_deadline()
     try:
@@ -833,7 +833,8 @@ def _combined(outcomes, empty_status):
         "hardware_commands": sum(int(row.get("hardware_commands") or 0) for row in outcomes),
         "writes_farm_data": any(row.get("writes_farm_data") is True for row in outcomes),
         "effects_unknown": any(row.get("effects_unknown") is True for row in outcomes),
-        "blocks_bc": any(row.get("blocks_bc") is True for row in outcomes)}
+        "blocks_bc": any(row.get("blocks_bc") is True for row in outcomes),
+        "auxiliary_inventory_retry_required": any(row.get("auxiliary_inventory_retry_required") is True for row in outcomes)}
 
 
 def _canonical_loader(connect_factory):

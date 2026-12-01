@@ -2002,6 +2002,7 @@ def handle_rootline_reassessment_trigger(payload, headers=None, environ=None, *,
                     supervision["short_auxiliary_duty_owned"] = True
                     supervision["short_auxiliary_stop_deadline"] = managed_result.get("short_auxiliary_stop_deadline")
                 supervision["managed_device_status"] = str(managed_result.get("status") or "unknown")
+                supervision["auxiliary_inventory_retry_required"] = managed_result.get("auxiliary_inventory_retry_required") is True
                 from modules.telemetry.rootline_failure_diagnostics import sanitize_auxiliary_rejections
                 supervision["auxiliary_admission_rejections"] = sanitize_auxiliary_rejections(
                     managed_result.get("auxiliary_admission_rejections"))
@@ -2135,6 +2136,19 @@ def handle_rootline_reassessment_trigger(payload, headers=None, environ=None, *,
                 "plan_delivery_status": "report_cadence_unavailable_deferred",
                 "next_action_owner": "ROOTLINE", "next_trigger": "next_authenticated_minute"}
 
+        def inventory_retry(supervision, *, report_due):
+            if (supervision.get("active_execution_found") is True
+                    and supervision.get("auxiliary_inventory_retry_required") is True):
+                # Mandatory parent/auxiliary/OFF checks have completed. A failed
+                # inventory cannot admit a pulse; optional recovery scans must
+                # not occupy the next minute of its finite eligible window.
+                return {**supervision, "success": False,
+                    "status": "scheduled_rootline_inventory_retry_required",
+                    "report_work_due": report_due, "report_effects_unknown": False,
+                    "plan_delivery_status": "inventory_retry_reporting_deferred",
+                    "next_action_owner": "ROOTLINE", "next_trigger": "next_authenticated_minute"}
+            return None
+
         def invoke_safety_only():
             supervision = supervise()
             if supervision.get("short_auxiliary_duty_owned") is True:
@@ -2146,6 +2160,9 @@ def handle_rootline_reassessment_trigger(payload, headers=None, environ=None, *,
                     "report_work_due": False, "plan_delivery_status": "short_duty_reporting_deferred",
                     "report_effects_unknown": False, "next_action_owner": "ROOTLINE",
                     "next_trigger": "next_authenticated_minute"}
+            retry = inventory_retry(supervision, report_due=False)
+            if retry is not None:
+                return retry
             try:
                 with parent_optional_budget():
                     supervision = transition_reports(supervision)
@@ -2181,6 +2198,9 @@ def handle_rootline_reassessment_trigger(payload, headers=None, environ=None, *,
                     "report_work_due": True, "plan_delivery_status": "short_duty_reporting_deferred",
                     "report_effects_unknown": False, "next_action_owner": "ROOTLINE",
                     "next_trigger": "next_authenticated_minute"}
+            retry = inventory_retry(supervision, report_due=True)
+            if retry is not None:
+                return retry
             try:
                 with parent_optional_budget():
                     supervision = transition_reports(supervision)

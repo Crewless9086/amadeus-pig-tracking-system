@@ -20,6 +20,10 @@ EVENT_SOURCE = "rootline_irrigation_execution"
 _CAMP_INVENTORY_ACTIONS = frozenset(['claim_before_on', 'contain_zone', 'mark_active', 'mark_stopping', 'record_ambiguous_shutdown', 'record_auxiliary_on_outcome', 'record_claim_recovery', 'record_completed', 'record_execution_not_dispatched', 'record_on_outcome'])
 _CAMP_INVENTORY_SQL = "select review_json->'rootline_execution' from public.sam_live_stock_conversation_review_events where event_source='rootline_irrigation_execution' and (jsonb_typeof(review_json->'rootline_execution') is distinct from 'object' or jsonb_typeof(review_json->'rootline_execution'->'action') is distinct from 'string' or review_json->'rootline_execution'->>'action'=any(ARRAY['claim_before_on','contain_zone','mark_active','mark_stopping','record_ambiguous_shutdown','record_auxiliary_on_outcome','record_claim_recovery','record_completed','record_execution_not_dispatched','record_on_outcome']::text[])) order by created_at desc,review_event_id desc"
 
+# Full auxiliary history remains intact; fixed predicate permits its exact partial index.
+_AUXILIARY_INVENTORY_ACTIONS = frozenset(['claim_auxiliary_before_on', 'claim_auxiliary_dispatch', 'claim_auxiliary_off_attempt', 'contain_auxiliary_device', 'mark_auxiliary_active', 'record_auxiliary_completed', 'record_auxiliary_control_pulse_stopped', 'record_auxiliary_off_outcome', 'record_auxiliary_on_outcome', 'record_auxiliary_startup_aborted', 'record_execution_not_dispatched', 'record_on_outcome'])
+_AUXILIARY_INVENTORY_SQL = "select review_json->'rootline_execution' from public.sam_live_stock_conversation_review_events where event_source='rootline_irrigation_execution' and (jsonb_typeof(review_json->'rootline_execution') is distinct from 'object' or jsonb_typeof(review_json->'rootline_execution'->'action') is distinct from 'string' or review_json->'rootline_execution'->>'action'=any(ARRAY['claim_auxiliary_before_on','claim_auxiliary_dispatch','claim_auxiliary_off_attempt','contain_auxiliary_device','mark_auxiliary_active','record_auxiliary_completed','record_auxiliary_control_pulse_stopped','record_auxiliary_off_outcome','record_auxiliary_on_outcome','record_auxiliary_startup_aborted','record_execution_not_dispatched','record_on_outcome']::text[])) order by created_at desc,review_event_id desc"
+
 
 
 class RootlineExecutionStoreUnavailable(RuntimeError):
@@ -835,6 +839,9 @@ def _load(action, payload, *, connection=None):
                 if (not auxiliary and EVENT_SOURCE == "rootline_irrigation_execution"
                         and relevant_actions == _CAMP_INVENTORY_ACTIONS):
                     cursor.execute(_CAMP_INVENTORY_SQL)
+                elif (auxiliary and EVENT_SOURCE == "rootline_irrigation_execution"
+                        and relevant_actions == _AUXILIARY_INVENTORY_ACTIONS):
+                    cursor.execute(_AUXILIARY_INVENTORY_SQL)
                 else:
                     cursor.execute("""select review_json->'rootline_execution'
                         from public.sam_live_stock_conversation_review_events
