@@ -23,12 +23,65 @@ from modules.telemetry import rootline_mixer_reservations as mixer
 from modules.telemetry.rootline_irrigation_coordinator import advance_auxiliary_execution
 from modules.telemetry.rootline_timed_control import timed_control_scope
 from tests.test_rootline_command_mode_postgres import URL, connect, schema
-from tests.test_rootline_startup_command_recovery_postgres import Wire
+from tests.test_rootline_startup_command_recovery_postgres import ha_fixture
 from tests.test_rootline_mixer_reservations import chain, artifact, event, context, ENV, legacy_provider_chain, recovered_command_chain
 
 store = importlib.import_module('modules.telemetry.rootline_irrigation_execution_store')
 bounded = importlib.import_module('modules.oom_sakkie.bounded_postgres_read')
 pytestmark = pytest.mark.skipif(not URL, reason='root-owned explicit leased local PostgreSQL required')
+
+
+class Wire:
+    """Current HA adapter wire only; store, coordinator and transport remain real."""
+    def __init__(self, monkeypatch, *, reported=False):
+        from modules.telemetry import rootline_home_assistant as ha
+        from modules.telemetry.rootline_ifttt_transport import RootlineIFTTTTransport
+        self.services=[]
+        devices, entities, _=ha_fixture('100204d497')
+        debug={'entities':[]}
+        for channel, entity in enumerate(entities,1):
+            topic=f'cube2ha/switch/100204d497/toggle_{channel}/state'
+            debug['entities'].append({'entity_id':entity['entity_id'],'discovery_data':{'payload':{
+                'unique_id':entity['unique_id'],'platform':'switch','state_topic':topic,
+                'command_topic':topic[:-5]+'set','value_template':'{{ value_json.state }}',
+                'device':{'identifiers':'100204d497','manufacturer':'SONOFF','model':'4CHPROR3'}}}})
+        wire=self
+        class Client:
+            def __init__(self,environ):pass
+            def __enter__(self):return self
+            def __exit__(self,*args):pass
+            def request(self,kind,**fields):
+                now=datetime.now(timezone.utc).isoformat()
+                if kind=='config/device_registry/list':return deepcopy(devices)
+                if kind=='config/entity_registry/list':return deepcopy(entities)
+                if kind=='mqtt/device/debug_info':return deepcopy(debug)
+                if kind=='rootline_observer/snapshot':
+                    return {'contract_version':'rootline_sonoff_observation.v1','device_id':fields['device_id'],
+                        'generated_at':now,'controller_availability':{'state':'offline' if reported else 'online',
+                        'source':'controller_query_unanswered' if reported else 'controller_query','checked_at':now},
+                        'reported_command_capability':{'contract_version':'rootline_ha_reported_command.v1',
+                        'available':True,'physical_state_proof':False}}
+                endpoint='rootline_observer/reported_command' if reported else 'rootline_observer/command'
+                assert kind==endpoint,kind
+                wire.services.append({'service':'turn_on' if fields['state']=='ON' else 'turn_off',**fields})
+                if reported:
+                    return {**fields,'version':'rootline_ha_reported_command.v1','accepted':True,
+                        'status':'ha_report_confirmed','service_command_attempted':True,
+                        'consumed_at':now,'service_started_at':now,'service_completed_at':now,'reported_at':now,
+                        'report_digest':'a'*64,'mqtt_retained':False,'physical_state_proof':False,
+                        'entity_id':entities[fields['channel']-1]['entity_id'],
+                        'topic':f"cube2ha/switch/{fields['device_id']}/toggle_{fields['channel']}/state",
+                        'confirmation_scope':'ha_service_and_addon_report'}
+                return {**fields,'version':'rootline_controller_command.v1','accepted':True,
+                    'controller_command_attempted':True,'status':'controller_accepted','availability':'online',
+                    'consumed_at':now,'responded_at':now,'response_digest':'a'*64}
+        read,send=ha.read_registered_device,ha.send_state
+        monkeypatch.setattr(ha,'read_registered_device',lambda *a,**k:read(*a,**k,client_factory=Client))
+        monkeypatch.setattr(ha,'send_state',lambda **k:send(**k,client_factory=Client))
+        self.transport=RootlineIFTTTTransport(token_store=None,environ={**ENV,
+            'ROOTLINE_HOME_ASSISTANT_URL':'https://ha.example.test',
+            'ROOTLINE_HOME_ASSISTANT_TOKEN':'synthetic-offline-token',
+            'ROOTLINE_HOME_ASSISTANT_COMMAND_PATH':'mqtt_reported' if reported else 'native'})
 
 
 @pytest.fixture
@@ -320,3 +373,81 @@ def test_real_claim_rejects_off_retry_result_gap(db):
     seed([row for row in before if not (row['action']=='record_auxiliary_off_outcome' and row['attempt']==1)])
     result = store._claim_single_auxiliary(body)
     assert not result['created'] and result['status'] == 'mixer_session_history_changed', result
+
+
+
+def unsent_mixer_history(*, reported=True):
+    from tests.test_rootline_mixer_reservations import no_send_recovered_chain
+    now = datetime.now(timezone.utc)
+    first = chain(at=now-timedelta(minutes=40), elapsed_us=712_411_341,
+                  session=mixer.initial_session(now), identity='SYNTHETIC-FIRST-712')
+    second_at = now-timedelta(minutes=20)
+    session = mixer.project_mixer_sessions(first, now=second_at)['mixer_session']
+    second = no_send_recovered_chain(at=second_at, session=session,
+                                    identity='SYNTHETIC-ECFC-NO-SEND', reported=reported)
+    return first, second
+
+
+@pytest.mark.parametrize('reported', [False, True])
+def test_closed_unsent_mixer_hold_allows_one_new_coordinator_child(db, monkeypatch, reported):
+    first, second = unsent_mixer_history(reported=reported)
+    before = first+second; seed(before)
+    state = db('load_auxiliary_containment', mixer.DEVICE)
+    assert state == {'contained':False, 'resolution_evidence':second[-1]}
+    assert all(row in history() for row in before)
+    account = mixer.project_mixer_sessions(history(), now=datetime.now(timezone.utc))
+    assert account['command_accounted_microseconds']==712_411_341
+    assert account['session_reserved_microseconds']==1_312_411_341
+    assert account['known_residual_microseconds']==600_000_000
+    value, ctx, _ = proposed(before)
+    assert value['mixer_session']['kind']=='continuation'
+    assert value['maximum_duration_seconds']==600
+    wire = Wire(monkeypatch, reported=True)
+    result = advance_auxiliary_execution(eligibility=value, store=db, transport=wire.transport,
+                                        revalidate=lambda _:ctx)
+    assert result['status']=='auxiliary_on_command_accepted', result
+    child = result['execution']
+    assert child['execution_id']!=second[0]['execution_id']
+    assert child['mixer_session']==value['mixer_session']
+    assert len(wire.services)==1 and wire.services[0]['service']=='turn_on'
+    replay = advance_auxiliary_execution(eligibility=value, store=db, transport=wire.transport,
+                                        revalidate=lambda _:ctx)
+    assert replay['hardware_commands']==0 and len(wire.services)==1
+    after = history()
+    assert all(row in after for row in before)
+    old_claims=[row for row in after if row.get('execution_id')==second[0]['execution_id']
+                and row['action']=='claim_auxiliary_dispatch']
+    assert len(old_claims)==1
+    assert mixer.project_mixer_sessions(after,now=datetime.now(timezone.utc))['command_accounted_microseconds']==712_411_341
+
+
+@pytest.mark.parametrize('defect', ['missing_terminal','missing_off','unknown_on','attempted_on',
+    'manual_isolation','later_hold','conflicting_hold','different_execution_hold','retained_off'])
+def test_unsent_mixer_hold_remains_when_closure_or_any_pending_hold_is_unproven(db, defect):
+    first, second = unsent_mixer_history()
+    before=first+second
+    value, _, body=proposed(before)
+    held=next(row for row in second if row['action']=='contain_auxiliary_device')
+    if defect=='missing_terminal':second=second[:-1]
+    elif defect=='missing_off':second=[row for row in second if row['action']!='record_auxiliary_off_outcome']
+    elif defect in {'unknown_on','attempted_on'}:
+        updated=mixer._body(second[2]);updated['on_outcome']['provider_command_attempted']=None if defect=='unknown_on' else True
+        second[2]=event('record_auxiliary_on_outcome',updated)
+    elif defect=='manual_isolation':
+        updated=mixer._body(held);updated['manual_isolation_active']=True
+        second[second.index(held)]=event('contain_auxiliary_device',updated)
+    elif defect in {'later_hold','conflicting_hold','different_execution_hold'}:
+        updated=mixer._body(held);updated['reason']='new unresolved obligation'
+        if defect=='conflicting_hold':updated['channel']=1
+        if defect=='different_execution_hold':updated['execution_id']='OTHER-UNRESOLVED'
+        second.append(event('contain_auxiliary_device',updated))
+    elif defect=='retained_off':
+        updated=mixer._body(second[-2]);updated['outcome']['reported_confirmation']['mqtt_retained']=True
+        updated['outcome']['receipt_sha256']=ca.digest({k:v for k,v in updated['outcome'].items() if k!='receipt_sha256'})
+        second[-2]=event('record_auxiliary_off_outcome',updated)
+    seed(first+second)
+    assert db('load_auxiliary_containment',mixer.DEVICE)['contained']
+    result=store._claim_single_auxiliary(body)
+    expected={'shared_fertilizer_pump_busy'} if defect=='conflicting_hold' else {'auxiliary_contained','mixer_session_history_changed'}
+    assert not result['created'] and result['status'] in expected,result
+    assert not any(row.get('execution_id')==value['execution_id'] and row['action']=='claim_auxiliary_before_on' for row in history())
