@@ -28,7 +28,9 @@ def transition(row):
                     state = "Started" if confirmed(row) else "Requested"
                     if state == "Started":
                         proof = row["controller_confirmation"]
-                        at = (proof.get("controller_acceptance") or {}).get("responded_at") or proof["report"]["reported_at"]
+                        at = ((proof.get("controller_acceptance") or {}).get("responded_at")
+                            or (proof.get("reported_confirmation") or {}).get("reported_at")
+                            or proof["report"]["reported_at"])
             elif action == "mark_borehole_active" and active_command(row):
                 state, at = "Adopted", row["claimed_at"]
             else:
