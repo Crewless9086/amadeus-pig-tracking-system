@@ -152,3 +152,10 @@ def test_real_concurrent_full_migration_runs_reuse_single_receipt(ready_camp):
     from concurrent.futures import ThreadPoolExecutor
     with ThreadPoolExecutor(max_workers=2) as pool:results=list(pool.map(lambda _:rail.run(legacy.DATABASE_URL,legacy.ENV),range(2)))
     assert results[0]['migrations'][-1]['receipt_id']==results[1]['migrations'][-1]['receipt_id']
+
+
+@pytest.fixture(autouse=True)
+def camp_prefix_only():
+    # Preserve this historical ceremony when a later reviewed index is appended.
+    with patch.object(rail, "ALLOWLIST", PREFIX + (ITEM,)):
+        yield

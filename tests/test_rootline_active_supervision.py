@@ -787,3 +787,73 @@ def test_unknown_control_result_contains_before_report_or_delivery(report_due, f
     assert outcome["status"] == "contained" and outcome["report_work_due"] is report_due
     assert outcome["provider_effects_unknown"] is value["provider_effects_unknown"] is True
     assert outcome["report_effects_unknown"] is False
+
+
+@pytest.mark.parametrize("report_due", [True, False])
+def test_active_parent_inventory_failure_yields_before_optional_recovery_scans(report_due):
+    """The real managed inventory failure must leave the next pulse tick free."""
+    from modules.telemetry.rootline_managed_devices_runtime import run_rootline_managed_device_cycle
+    schedules = ScheduleStore()
+    if not report_due:
+        schedules.rows["prior:outcome"] = {"specialist": "ROOTLINE", "status": "completed",
+            "next_due_at": (NOW + timedelta(minutes=30)).isoformat()}
+    store = ExecutionStore(active(due=False), fail="load_active_auxiliaries")
+    transport = Transport(state="ON")
+    scans = []
+    managed = partial(run_rootline_managed_device_cycle, evidence={}, store=store,
+        transport=transport, clock=lambda: NOW)
+    value, status, starts, _ = gateway(store, transport, schedules=schedules,
+        managed_device_cycle=managed,
+        equipment_notification_cycle=lambda **kw: scans.append(kw) or {"success": True, "telegram_sends": 0})
+    assert status == 202 and value["success"] is False
+    assert value["managed_device_status"] == "managed_devices_advanced"
+    assert value["status"] == "scheduled_rootline_inventory_retry_required"
+    assert scans == [] and starts == [] and transport.calls == []
+    assert store.active is not None
+    outcome = schedules.rows[value["schedule_identity"] + ":outcome"]
+    assert outcome["report_work_due"] is report_due
+    # A duplicate delivery cannot become another control attempt.
+    replay = gateway(store, transport, schedules=schedules, managed_device_cycle=managed)[0]
+    assert replay["status"] == "scheduled_reassessment_replayed_noop"
+
+
+def test_inventory_retry_never_precedes_due_parent_off(reports):
+    from modules.telemetry.rootline_managed_devices_runtime import run_rootline_managed_device_cycle
+    store = ExecutionStore(active(due=True), fail="load_active_auxiliaries")
+    transport = Transport(state="OFF")
+    scans = []
+    managed = partial(run_rootline_managed_device_cycle, evidence={}, store=store,
+        transport=transport, clock=lambda: NOW)
+    value, status, starts, _ = gateway(store, transport, managed_device_cycle=managed,
+        equipment_notification_cycle=lambda **kw: scans.append(len(transport.calls)) or {"success": True})
+    assert status == 202 and value["success"] is False
+    assert store.active is None and len(transport.calls) == 1 and transport.calls[0]["state"] == "OFF"
+    assert value["hardware_commands"] == 1 and starts == []
+    assert all(count == 1 for count in scans)
+
+
+def test_inventory_retry_next_distinct_tick_reads_again_without_replaying_on(reports):
+    from modules.telemetry.rootline_managed_devices_runtime import run_rootline_managed_device_cycle
+    schedules = ScheduleStore()
+    store = ExecutionStore(active(due=False), fail="load_active_auxiliaries")
+    transport = Transport(state="ON")
+    managed = partial(run_rootline_managed_device_cycle, evidence={}, store=store,
+        transport=transport, clock=lambda: NOW)
+    first = gateway(store, transport, schedules=schedules, managed_device_cycle=managed)[0]
+    assert first["status"] == "scheduled_rootline_inventory_retry_required"
+    store.fail = None
+    calls = []
+    original = store.__call__
+    def reread(action, value):
+        calls.append(action)
+        return original(action, value)
+    next_managed = partial(run_rootline_managed_device_cycle, evidence={}, store=reread,
+        transport=transport, clock=lambda: NOW + timedelta(minutes=1))
+    later = NOW + timedelta(minutes=1)
+    second = gateway(store, transport, schedules=schedules, managed_device_cycle=next_managed,
+        scheduler_now=later, request_payload=payload(trigger_timestamp=later.isoformat(), due_at=later.isoformat(),
+            evidence_cutoff=later.isoformat()),
+        equipment_notification_cycle=lambda **kw: {"success": True})[0]
+    assert "load_active_auxiliaries" in calls
+    assert second["status"] != "scheduled_rootline_inventory_retry_required"
+    assert transport.calls == [] and store.active is not None

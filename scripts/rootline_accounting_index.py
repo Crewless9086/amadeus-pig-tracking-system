@@ -25,7 +25,12 @@ CAMP_DESCRIPTION = 'Add exact camp inventory partial index; retain malformed env
 CAMP_INDEX_NAME = 'idx_rootline_camp_inventory_created'
 CAMP_EXPECTED_DEFINITION = "CREATE INDEX idx_rootline_camp_inventory_created ON public.sam_live_stock_conversation_review_events USING btree (created_at DESC, review_event_id DESC) WHERE ((event_source = 'rootline_irrigation_execution'::text) AND ((jsonb_typeof((review_json -> 'rootline_execution'::text)) IS DISTINCT FROM 'object'::text) OR (jsonb_typeof(((review_json -> 'rootline_execution'::text) -> 'action'::text)) IS DISTINCT FROM 'string'::text) OR (((review_json -> 'rootline_execution'::text) ->> 'action'::text) = ANY (ARRAY['claim_before_on'::text, 'contain_zone'::text, 'mark_active'::text, 'mark_stopping'::text, 'record_ambiguous_shutdown'::text, 'record_auxiliary_on_outcome'::text, 'record_claim_recovery'::text, 'record_completed'::text, 'record_execution_not_dispatched'::text, 'record_on_outcome'::text]))))"
 CAMP_CREATE_SQL = "CREATE INDEX CONCURRENTLY idx_rootline_camp_inventory_created on public.sam_live_stock_conversation_review_events (created_at desc,review_event_id desc) where event_source='rootline_irrigation_execution' and (jsonb_typeof(review_json->'rootline_execution') is distinct from 'object' or jsonb_typeof(review_json->'rootline_execution'->'action') is distinct from 'string' or review_json->'rootline_execution'->>'action'=any(ARRAY['claim_before_on','contain_zone','mark_active','mark_stopping','record_ambiguous_shutdown','record_auxiliary_on_outcome','record_claim_recovery','record_completed','record_execution_not_dispatched','record_on_outcome']::text[]))"
-MIGRATION_IDS = frozenset((MIGRATION_ID, RESTORATION_MIGRATION_ID, CAMP_MIGRATION_ID))
+AUXILIARY_MIGRATION_ID = '20261128085309_rootline_auxiliary_inventory_index'
+AUXILIARY_DESCRIPTION = 'Add exact auxiliary inventory partial index; retain malformed envelopes, full history and outstanding shutdown ownership.'
+AUXILIARY_INDEX_NAME = 'idx_rootline_auxiliary_inventory_created'
+AUXILIARY_EXPECTED_DEFINITION = "CREATE INDEX idx_rootline_auxiliary_inventory_created ON public.sam_live_stock_conversation_review_events USING btree (created_at DESC, review_event_id DESC) WHERE ((event_source = 'rootline_irrigation_execution'::text) AND ((jsonb_typeof((review_json -> 'rootline_execution'::text)) IS DISTINCT FROM 'object'::text) OR (jsonb_typeof(((review_json -> 'rootline_execution'::text) -> 'action'::text)) IS DISTINCT FROM 'string'::text) OR (((review_json -> 'rootline_execution'::text) ->> 'action'::text) = ANY (ARRAY['claim_auxiliary_before_on'::text, 'claim_auxiliary_dispatch'::text, 'claim_auxiliary_off_attempt'::text, 'contain_auxiliary_device'::text, 'mark_auxiliary_active'::text, 'record_auxiliary_completed'::text, 'record_auxiliary_control_pulse_stopped'::text, 'record_auxiliary_off_outcome'::text, 'record_auxiliary_on_outcome'::text, 'record_auxiliary_startup_aborted'::text, 'record_execution_not_dispatched'::text, 'record_on_outcome'::text]))))"
+AUXILIARY_CREATE_SQL = "CREATE INDEX CONCURRENTLY idx_rootline_auxiliary_inventory_created on public.sam_live_stock_conversation_review_events (created_at desc,review_event_id desc) where event_source='rootline_irrigation_execution' and (jsonb_typeof(review_json->'rootline_execution') is distinct from 'object' or jsonb_typeof(review_json->'rootline_execution'->'action') is distinct from 'string' or review_json->'rootline_execution'->>'action'=any(ARRAY['claim_auxiliary_before_on','claim_auxiliary_dispatch','claim_auxiliary_off_attempt','contain_auxiliary_device','mark_auxiliary_active','record_auxiliary_completed','record_auxiliary_control_pulse_stopped','record_auxiliary_off_outcome','record_auxiliary_on_outcome','record_auxiliary_startup_aborted','record_execution_not_dispatched','record_on_outcome']::text[]))"
+MIGRATION_IDS = frozenset((MIGRATION_ID, RESTORATION_MIGRATION_ID, CAMP_MIGRATION_ID, AUXILIARY_MIGRATION_ID))
 
 
 def _contracts(migration_id):
@@ -38,6 +43,8 @@ def _contracts(migration_id):
                  FAILURE_CREATE_SQL, "rootline_failure_index"))
     if migration_id == CAMP_MIGRATION_ID:
         return ((CAMP_INDEX_NAME, CAMP_EXPECTED_DEFINITION, CAMP_CREATE_SQL, "rootline_camp_inventory_index"),)
+    if migration_id == AUXILIARY_MIGRATION_ID:
+        return ((AUXILIARY_INDEX_NAME, AUXILIARY_EXPECTED_DEFINITION, AUXILIARY_CREATE_SQL, "rootline_auxiliary_inventory_index"),)
     raise ValueError("unregistered_concurrent_index_migration")
 
 
