@@ -193,7 +193,7 @@ def test_expired_optional_budget_never_delivers_or_loads_notifications():
 
 def test_continuous_borehole_message_has_no_fabricated_stop_or_volume():
     state,row=transition(edges('borehole')[0]);text=compose_transition_notice(state,row)
-    assert 'ON confirmed' in text and 'SAST' in text
+    assert 'ON confirmed' in text and 'SAST' not in text
     assert not any(word in text.lower() for word in ('litre','water delivered','hour','stop at','completed'))
     assert 'AAN bevestig' in compose_transition_notice(state,row,language='af')
 

@@ -60,7 +60,7 @@ def rootline_irrigation_execution_store(action, payload):
                   "load_active_auxiliary", "load_active_auxiliaries", "load_auxiliary_off_attempts",
                   "load_auxiliary_containment", "load_auxiliary_history",
                   "load_auxiliary_physical_outcome", "load_job_events",
-                  "load_active_borehole", "load_borehole_off_attempts", "load_eskom_events",
+                  "load_active_borehole", "load_borehole_off_attempts", "load_borehole_shutdown_history", "load_eskom_events",
                   "load_notification_transitions"}:
         return _load(action, payload)
     body = dict(payload or {})
@@ -910,6 +910,15 @@ def _load(action, payload, *, connection=None):
                         for row in cursor.fetchall()]
                 retired = {row.get("execution_id") for row in events if _verified_not_dispatched(row, events)}
                 return [row for row in events if row.get("execution_id") not in retired]
+            if action == "load_borehole_shutdown_history":
+                cursor.execute("""select review_json->'rootline_execution'
+                    from public.sam_live_stock_conversation_review_events
+                    where event_source=%s
+                      and review_json->'rootline_execution'->>'execution_id'=%s
+                      and review_json->'rootline_execution'->>'action' in
+                        ('claim_borehole_off_attempt','record_borehole_off_outcome')
+                    order by created_at,review_event_id""", (EVENT_SOURCE, str(payload or "")))
+                return [row[0] if isinstance(row[0], dict) else json.loads(row[0]) for row in cursor.fetchall()]
             if action in {"load_off_attempts","load_auxiliary_off_attempts","load_borehole_off_attempts"}:
                 outcome_action=("record_borehole_off_outcome" if action=="load_borehole_off_attempts"
                     else "record_auxiliary_off_outcome" if action=="load_auxiliary_off_attempts"
@@ -1875,6 +1884,99 @@ def _valid_iso_date(value):
         return False
 
 
+def _shared_fertilizer_pump_busy(cursor, body):
+    """Read the opposite pump duty while the existing command locks are held."""
+    pair = {"FERTILIZER-MIXER-CH2": ("FERTILIZER-INJECTION-CH1", 1),
+        "FERTILIZER-INJECTION-CH1": ("FERTILIZER-MIXER-CH2", 2)}
+    counterpart = pair.get(body.get("auxiliary_device_id"))
+    if counterpart is None:
+        return False
+    identity, channel = counterpart
+    containment = _auxiliary_containment_state(cursor, identity)
+    cursor.execute("""select event.review_json->'rootline_execution'
+        from public.sam_live_stock_conversation_review_events event
+        where event.event_source=%s and (jsonb_typeof(event.review_json->'rootline_execution') is distinct from 'object'
+          or jsonb_typeof(event.review_json->'rootline_execution'->'action') is distinct from 'string'
+          or event.review_json->'rootline_execution'->>'execution_id' in
+          (select own.review_json->'rootline_execution'->>'execution_id'
+           from public.sam_live_stock_conversation_review_events own
+           where own.event_source=%s and
+             (own.review_json->'rootline_execution'->>'auxiliary_device_id'=%s
+              or (own.review_json->'rootline_execution'->>'device_id'='100204d497'
+                  and own.review_json->'rootline_execution'->>'channel'=%s))))
+        order by event.created_at,event.review_event_id""", (EVENT_SOURCE, EVENT_SOURCE, identity, str(channel)))
+    rows = [row[0] for row in cursor.fetchall()]
+    if any(not isinstance(row, dict) or not isinstance(row.get("action"), str)
+            or not isinstance(row.get("execution_id"), str) or not row["execution_id"] for row in rows):
+        return True
+    groups = {}
+    for row in rows:
+        groups.setdefault(row.get("execution_id"), []).append(row)
+    from modules.telemetry.rootline_command_acceptance import command_execution, command_confirmed, terminal_matches_rows
+    for history in groups.values():
+        if any(row.get("manual_off_active") is True or row.get("manual_isolation_active") is True for row in history):
+            return True
+        obligations = [row for row in history if row.get("action") in {
+            "claim_auxiliary_before_on", "claim_auxiliary_dispatch", "mark_auxiliary_active",
+            "record_auxiliary_on_outcome", "claim_auxiliary_off_attempt", "record_auxiliary_off_outcome"}]
+        if any(_verified_not_dispatched(row, history)
+                or _verified_auxiliary_startup_abort(row, history)
+                or _verified_unstarted_auxiliary_reconciliation(row, history) for row in history):
+            continue
+        held = [row for row in history if row.get("action") == "contain_auxiliary_device"]
+        if held:
+            if any(command_execution(row) for row in history):
+                # Command-mode holds still require their existing explicit
+                # abort/reconciliation; physical compatibility cannot clear them.
+                return True
+            from modules.telemetry.rootline_irrigation_lifecycle import auxiliary_shutdown_unverified
+            evidence_ids = {row.get("shutdown_evidence", {}).get("evidence_id")
+                for row in history if isinstance(row.get("shutdown_evidence"), dict)}
+            conflicts = [row for row in rows if row not in history
+                and isinstance(row.get("shutdown_evidence"), dict)
+                and row["shutdown_evidence"].get("evidence_id") in evidence_ids]
+            if auxiliary_shutdown_unverified(history+conflicts, evidence_cutoff=datetime.now(timezone.utc)):
+                return True
+            continue
+        if not obligations:
+            continue
+        claims = [row for row in history if row.get("action") == "claim_auxiliary_before_on"]
+        if len(claims) != 1:
+            return True
+        last_obligation = max(index for index, row in enumerate(history) if row in obligations)
+        def closes(row):
+            if (history.index(row) <= last_obligation or not _terminal_closes_active(row, auxiliary=True)
+                    or not _managed_claim_matches(history, row, _managed_family(borehole=False))):
+                return False
+            if command_execution(row):
+                return terminal_matches_rows(row, history) and command_confirmed(row.get("command_off_receipt"), row, "OFF")
+            from modules.telemetry.rootline_irrigation_lifecycle import controller_readback_time
+            from modules.telemetry.rootline_command_acceptance import moment
+            stopped = controller_readback_time(row, "shutdown_evidence", "OFF")
+            claimed = moment(claims[0].get("claimed_at"))
+            return row.get("shutdown_verified") is True and stopped is not None and claimed is not None and stopped >= claimed
+        closed = any(closes(row) for row in history)
+        if not closed and identity == "FERTILIZER-MIXER-CH2":
+            # Previously validated mixer receipts retain their original closure
+            # contract; adopting the interlock must not reopen historical duties.
+            from modules.telemetry.rootline_mixer_reservations import (
+                closed_command_session, closed_recovered_command_session,
+                closed_legacy_provider_session, closed_interrupted_command_session)
+            at = datetime.now(timezone.utc)
+            proof = (closed_command_session(history, now=at)
+                or closed_recovered_command_session(history, now=at)
+                or closed_legacy_provider_session(history, now=at)
+                or closed_interrupted_command_session(history, now=at))
+            closed = (proof is not None and history.index(proof["terminal"]) > last_obligation
+                and proof["terminal"].get("controller_acceptance_required") is not True)
+        if not closed:
+            return True
+    if containment.get("contained") is True and not any(
+            row.get("action") == "contain_auxiliary_device" for row in rows):
+        return True  # A missing held history is not proof that the pump is free.
+    return False
+
+
 def _claim_single_auxiliary(body):
     """Atomically consume one auxiliary artifact without blocking its B/C zone."""
     from modules.oom_sakkie.bounded_postgres_read import connect_bounded_rootline_postgres
@@ -1889,6 +1991,8 @@ def _claim_single_auxiliary(body):
         with connection.cursor() as cursor:
             cursor.execute("select pg_advisory_xact_lock(%s)",(1874320911,))
             cursor.execute("select pg_advisory_xact_lock(%s)",(1874320912,))
+            if _shared_fertilizer_pump_busy(cursor, body):
+                return {"success": True, "created": False, "status": "shared_fertilizer_pump_busy"}
             retired_no_send = _not_dispatched_ids(cursor)
             cursor.execute("""select review_json->'rootline_execution'
                 from public.sam_live_stock_conversation_review_events
@@ -2787,6 +2891,9 @@ def _dispatch_managed_on_edge(body, *, borehole, irrigation=False):
         with connection.cursor() as cursor:
             cursor.execute("select pg_advisory_xact_lock(%s)",(1874320911,))
             cursor.execute("select pg_advisory_xact_lock(%s)",(1874320912,))
+            if not borehole and not irrigation and _shared_fertilizer_pump_busy(cursor, body):
+                return {"accepted_unambiguous": False, "provider_command_attempted": False,
+                    "status": "shared_fertilizer_pump_busy"}
             if not owner_start_allowed(cursor, identity, execution=body):
                 return {"accepted_unambiguous":False,"status":"owner_automatic_start_paused"}
             rows=_managed_edge_rows(cursor,body.get("execution_id"))
@@ -2800,6 +2907,9 @@ def _dispatch_managed_on_edge(body, *, borehole, irrigation=False):
         with connection.cursor() as cursor:
             cursor.execute("select pg_advisory_xact_lock(%s)",(1874320911,))
             cursor.execute("select pg_advisory_xact_lock(%s)",(1874320912,))
+            if not borehole and not irrigation and _shared_fertilizer_pump_busy(cursor, body):
+                return {"accepted_unambiguous": False, "provider_command_attempted": False,
+                    "status": "shared_fertilizer_pump_busy"}
             if not owner_start_allowed(cursor, identity, execution=body):
                 return {"accepted_unambiguous":False,"status":"owner_automatic_start_paused"}
             rows=_managed_edge_rows(cursor,body["execution_id"])

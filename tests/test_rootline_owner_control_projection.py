@@ -224,3 +224,79 @@ def test_later_recovery_or_unbound_terminal_never_leaves_older_running_status():
         assert project_plan_run(task, active["operating_date"], [("z", NOW, later), ("a", NOW, active)])["run_status"] == "unknown"
     malformed = {**completed, "job_sha256": "unbound"}
     assert project_plan_run(task, active["operating_date"], [("z", NOW, malformed), ("a", NOW, active)])["run_status"] == "unknown"
+
+
+def _reported_plan_fixture():
+    from modules.telemetry import rootline_command_acceptance as ca
+    from modules.telemetry.rootline_camp_confirmation import confirmation
+    from tests.test_rootline_ha_reported_confirmation import reported_receipt
+    from datetime import timedelta
+    task, active, completed = _command_plan_fixture()
+    started = ca.moment(active["claimed_at"])
+    active["command_on_receipt"] = reported_receipt(active, "ON", started)
+    active["controller_confirmation"] = confirmation(active, {}, now=started+timedelta(seconds=5))
+    completed["command_on_receipt"] = active["command_on_receipt"]
+    completed["controller_confirmation"] = active["controller_confirmation"]
+    completed["command_off_receipt"] = reported_receipt(completed, "OFF", ca.moment(completed["primary_stop_deadline"]))
+    return task, active, completed
+
+
+def test_reported_plan_status_names_ha_report_and_command_completion():
+    from modules.telemetry.rootline_owner_control_projection import project_plan_run
+    task, active, completed = _reported_plan_fixture()
+    result = project_plan_run(task, active["operating_date"], [("a", NOW, active)])
+    assert result["run_status_label"] == "ON reported"
+    assert result["run_reason"] == "Home Assistant reported ON."
+    result = project_plan_run(task, active["operating_date"], [("c", NOW, completed)])
+    assert result["run_status"] == "completed"
+    assert result["run_status_label"] == "Command programme completed"
+    assert "controller" not in result["run_reason"].lower()
+
+
+def test_reported_plan_invalid_or_unconfirmed_report_never_claims_running():
+    from copy import deepcopy
+    from modules.telemetry.rootline_owner_control_projection import project_plan_run
+    from tests.test_rootline_ha_reported_confirmation import seal
+    task, active, _ = _reported_plan_fixture()
+    for fault in ("retained", "missing_confirmation"):
+        row = deepcopy(active)
+        if fault == "retained":
+            row["command_on_receipt"]["reported_confirmation"]["mqtt_retained"] = True
+            seal(row["command_on_receipt"])
+        else:
+            row.pop("controller_confirmation")
+        result = project_plan_run(task, row["operating_date"], [("a", NOW, row)])
+        assert result["run_status"] == "pending"
+        assert result["run_status_label"] == "Requested"
+        assert "Controller accepted" not in result["run_reason"]
+
+
+def test_selected_report_route_preserves_tiles_when_native_link_is_offline(monkeypatch):
+    from modules.telemetry.rootline_owner_controls import project_owner_controls
+    controls = project_owner_controls([], now=NOW)
+    event = {"id":"report-on", "at":NOW.isoformat(), "device_id":"camp_a",
+        "status":"on_command_accepted", "summary":"Home Assistant reported ON", "kind":"run_started"}
+    monkeypatch.setenv("ROOTLINE_SONOFF_TRANSPORT", "home_assistant")
+    monkeypatch.setenv("ROOTLINE_HOME_ASSISTANT_ACCEPTANCE_MODE", "command_accepted")
+    with patch("modules.telemetry.rootline_owner_control_projection.read_execution_projection", return_value={"events":[event],"plan":{},"truncated":False}), patch("modules.telemetry.rootline_controller_availability.read_controller_availability", return_value={"100204e9bc":{"state":"offline","output_state":"Unknown"}}):
+        monkeypatch.setenv("ROOTLINE_HOME_ASSISTANT_COMMAND_PATH", "mqtt_reported")
+        result = build_owner_control_projection("devices", control_state=controls, now=NOW)
+        tile = next(d for d in result["devices"] if d["id"]=="camp_a")
+        assert tile["state"] == "on_command_accepted"
+        assert tile["summary"] == "Home Assistant reported ON"
+        assert tile["native_controller_availability"]["state"] == "offline"
+        assert tile["controller_availability"]["state"] == "unknown"
+        assert tile["local_link_status"] == "Local link unconfirmed"
+        monkeypatch.delenv("ROOTLINE_HOME_ASSISTANT_COMMAND_PATH")
+        native = build_owner_control_projection("devices", control_state=controls, now=NOW)
+        tile = next(d for d in native["devices"] if d["id"]=="camp_a")
+        assert tile["state"] == "controller_offline"
+
+
+def test_typed_report_event_summary_never_claims_controller_minutes():
+    task, active, completed = _reported_plan_fixture()
+    for row in (active, completed):
+        result = project_execution_event("report", NOW, row)
+        assert result["summary"].startswith("Home Assistant reported")
+        assert "controller" not in result["summary"].lower()
+        assert "Home Assistant report" in result["state_basis"]

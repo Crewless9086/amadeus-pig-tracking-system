@@ -351,7 +351,8 @@ def test_explicit_manual_stop_preempts_target_wait(monkeypatch,reports,manual):
 
 
 @pytest.mark.parametrize("phase",[0,15,45])
-def test_real_ha_sender_and_canonical_fences_across_two_cycles(monkeypatch,reports,phase):
+@pytest.mark.parametrize("command_path",["native","mqtt_reported"])
+def test_real_ha_sender_and_canonical_fences_across_two_cycles(monkeypatch,reports,phase,command_path):
     # Keep the real coordinator, bound adapter, locked ON/OFF sender and HA
     # request guards. Only database wire I/O and authenticated client I/O are fake.
     from modules.telemetry import rootline_home_assistant as ha
@@ -361,6 +362,8 @@ def test_real_ha_sender_and_canonical_fences_across_two_cycles(monkeypatch,repor
     from tests.test_rootline_home_assistant import fixture as ha_fixture
     import datetime as datetime_module
     rig=Rig(monkeypatch,phase=phase)
+    rig.env["ROOTLINE_HOME_ASSISTANT_COMMAND_PATH"]=command_path
+    endpoint="rootline_observer/reported_command" if command_path=="mqtt_reported" else "rootline_observer/command"
     d=Database(monkeypatch);d.rows=rig.store.rows
     parent=deepcopy(rig.store.active)
     d.parents=[{**parent,"action":"claim_before_on"},
@@ -393,20 +396,35 @@ def test_real_ha_sender_and_canonical_fences_across_two_cycles(monkeypatch,repor
         def __exit__(self,*args): pass
         def request(self,kind,**fields):
             calls.append((kind,deepcopy(fields)))
-            if kind!="rootline_observer/command": rig.advance(1)
+            if kind not in {"rootline_observer/command","rootline_observer/reported_command"}: rig.advance(1)
             if kind=="config/device_registry/list": return deepcopy(devices)
             if kind=="config/entity_registry/list": return deepcopy(entities)
             if kind=="mqtt/device/debug_info": return deepcopy(debug)
-            if kind=="rootline_observer/command":
+            if kind=="rootline_observer/snapshot" and command_path=="mqtt_reported":
+                return {"contract_version":"rootline_sonoff_observation.v1","device_id":fields["device_id"],
+                    "generated_at":rig.now.isoformat(),"controller_availability":{"state":"offline",
+                        "source":"controller_query_unanswered","checked_at":rig.now.isoformat()},
+                    "reported_command_capability":{"contract_version":"rootline_ha_reported_command.v1",
+                        "available":True,"physical_state_proof":False}}
+            if kind==endpoint:
                 rig.commands.append({"state":fields["state"],
                     "attempted_at":rig.now.isoformat(),"entity_id":f"switch.{fields['device_id']}_{fields['channel']}"})
                 rig.advance(2)
+                if command_path=="mqtt_reported":
+                    return {**fields,"version":"rootline_ha_reported_command.v1","accepted":True,
+                        "status":"ha_report_confirmed","service_command_attempted":True,
+                        "consumed_at":fields["issued_at"],"service_started_at":fields["issued_at"],
+                        "service_completed_at":rig.now.isoformat(),"reported_at":rig.now.isoformat(),
+                        "report_digest":"a"*64,"mqtt_retained":False,"physical_state_proof":False,
+                        "entity_id":f"switch.{fields['device_id']}_{fields['channel']}",
+                        "topic":f"cube2ha/switch/{fields['device_id']}/toggle_{fields['channel']}/state",
+                        "confirmation_scope":"ha_service_and_addon_report"}
                 return {**fields,"version":"rootline_controller_command.v1","accepted":True,
                     "controller_command_attempted":True,"status":"controller_accepted","availability":"online",
                     "consumed_at":fields["issued_at"],"responded_at":rig.now.isoformat(),"response_digest":"a"*64}
             raise AssertionError(kind)
     read=ha.read_registered_device;send=ha.send_state
-    monkeypatch.setattr(ha,"read_registered_device",lambda *a,**k:read(*a,**k,now=rig.now,client_factory=Client))
+    monkeypatch.setattr(ha,"read_registered_device",lambda *a,**k:read(*a,**k,client_factory=Client))
     monkeypatch.setattr(ha,"send_state",lambda **k:send(**k,client_factory=Client))
     rig.transport=adapter.RootlineIFTTTTransport(token_store=None,environ=rig.env)
     original=type(rig.store).__call__
@@ -420,6 +438,17 @@ def test_real_ha_sender_and_canonical_fences_across_two_cycles(monkeypatch,repor
         if statement.lstrip().startswith("select 1 from public.sam_live_stock_conversation_review_events claim"):
             assert args[1]==parent["execution_id"]
             d.result=[(1,)];return d
+        if "'contain_auxiliary_device','reconcile_unstarted_auxiliary','record_auxiliary_startup_aborted'" in statement:
+            d.result=[(deepcopy(r),) for r in d.rows if r.get("auxiliary_device_id")==args[1]
+                and r.get("action") in {"contain_auxiliary_device","reconcile_unstarted_auxiliary","record_auxiliary_startup_aborted"}]
+            return d
+        if "from public.sam_live_stock_conversation_review_events event" in statement:
+            identities={r.get("execution_id") for r in d.rows
+                if r.get("auxiliary_device_id")==args[2] or
+                (r.get("device_id")=="100204d497" and str(r.get("channel"))==args[3])}
+            d.result=[(deepcopy(r),) for r in d.rows if r.get("execution_id") in identities
+                or not isinstance(r.get("action"),str)]
+            return d
         return execute(statement,args)
     d.execute=sql
     def store(self,action,body):
@@ -453,7 +482,27 @@ def test_real_ha_sender_and_canonical_fences_across_two_cycles(monkeypatch,repor
     assert terminal["command_on_receipt"]["entity_id"]=="switch.100204d497_1"
     assert terminal["command_off_receipt"]["entity_id"]=="switch.100204d497_1"
     assert injector_target_timing(terminal)["off_delivery_delay_seconds"]==2
-    assert len([kind for kind,fields in calls if kind=="rootline_observer/command"])==2
+    assert len([kind for kind,fields in calls if kind==endpoint])==2
+    if command_path=="mqtt_reported":
+        from modules.telemetry.rootline_command_acceptance import reported_confirmed, controller_accepted
+        assert reported_confirmed(terminal["command_off_receipt"],terminal,"OFF")
+        assert not controller_accepted(terminal["command_off_receipt"],terminal,"OFF")
+        assert "rootline_observer/query" not in [kind for kind,fields in calls]
+        assert terminal["physical_outcome_verified"] is False
+        first_identity=terminal["execution_id"]
+        rig.advance(15*60)
+        second,_=rig.cycle()
+        assert second.get("short_auxiliary_duty_owned") is True, second
+        assert [row["state"] for row in rig.commands]==["ON","OFF","ON"]
+        tick=rig.now.replace(second=0,microsecond=0)+timedelta(minutes=1)
+        rig.advance((tick-rig.now).total_seconds());rig.cycle()
+        assert [row["state"] for row in rig.commands]==["ON","OFF","ON","OFF"]
+        terminals=[r for r in d.rows if r["action"]=="record_auxiliary_completed"
+            and r.get("auxiliary_device_id")=="FERTILIZER-INJECTION-CH1"]
+        assert len(terminals)==2 and terminals[-1]["execution_id"]!=first_identity
+        assert all(program_completed(row) and reported_confirmed(row["command_off_receipt"],row,"OFF")
+            and not controller_accepted(row["command_off_receipt"],row,"OFF") for row in terminals)
+        assert "rootline_observer/query" not in [kind for kind,fields in calls]
 
 
 def test_offline_fertilizer_controller_pauses_only_its_work_then_resumes_eligible_pulse(monkeypatch, reports):

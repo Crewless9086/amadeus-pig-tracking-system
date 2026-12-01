@@ -99,7 +99,9 @@ def accepted(receipt, execution, state):
 def duty_closed(value):
     return (command_execution(value) and value.get("command_duty_closed") is True
         and value.get("shutdown_verified") is False
-        and accepted(value.get("command_off_receipt"), value, "OFF"))
+        and accepted(value.get("command_off_receipt"), value, "OFF")
+        and ("reported_confirmation" not in (value.get("command_off_receipt") or {})
+            or reported_confirmed(value["command_off_receipt"], value, "OFF")))
 
 
 def controller_accepted(receipt, execution, state):
@@ -124,6 +126,45 @@ def controller_accepted(receipt, execution, state):
         and bool(proof.get("response_digest")))
 
 
+
+def reported_confirmed(receipt, execution, state):
+    """HA service completion plus a fresh add-on report, not device ACK/physical proof."""
+    if not accepted(receipt, execution, state) or receipt.get("controller_acceptance") is not None:
+        return False
+    proof = receipt.get("reported_confirmation")
+    if not isinstance(proof, dict):
+        return False
+    issued, expires = moment(proof.get("issued_at")), moment(proof.get("expires_at"))
+    consumed = moment(proof.get("consumed_at"))
+    started, completed = moment(proof.get("service_started_at")), moment(proof.get("service_completed_at"))
+    reported, acknowledged = moment(proof.get("reported_at")), moment(receipt.get("accepted_at"))
+    device, channel = execution.get("device_id"), execution.get("channel")
+    suffix = "power" if device == "1002851416" else f"toggle_{channel}"
+    return (proof.get("version") == "rootline_ha_reported_command.v1"
+        and proof.get("accepted") is True and proof.get("status") == "ha_report_confirmed"
+        and proof.get("service_command_attempted") is True
+        and proof.get("confirmation_scope") == receipt.get("confirmation_scope") == "ha_service_and_addon_report"
+        and proof.get("physical_state_proof") is False and proof.get("mqtt_retained") is False
+        and device in {"1002851416", "100204e9bc", "100204d497"}
+        and type(channel) is int and channel in ({1} if device == "1002851416" else {1, 2, 3, 4})
+        and proof.get("device_id") == device and type(proof.get("channel")) is int and proof["channel"] == channel
+        and proof.get("state") == state and proof.get("attempt_id") == receipt.get("idempotency_key")
+        and proof.get("entity_id") == receipt.get("entity_id")
+        and re.fullmatch(r"switch\.[a-z0-9_]+", str(proof.get("entity_id") or "")) is not None
+        and proof.get("topic") == f"cube2ha/switch/{device}/{suffix}/state"
+        and re.fullmatch(r"[0-9a-f]{64}", str(proof.get("report_digest") or "")) is not None
+        and all(x is not None for x in (issued, expires, consumed, started, completed, reported, acknowledged))
+        and issued == moment(receipt.get("command_attempted_at"))
+        and timedelta(0) < expires-issued <= timedelta(seconds=60)
+        and issued <= consumed <= started <= completed <= expires
+        and started <= reported <= expires and completed <= acknowledged and reported <= acknowledged)
+
+
+def command_confirmed(receipt, execution, state):
+    """Explicit union of two proof types; neither implies observed physical operation."""
+    return controller_accepted(receipt, execution, state) or reported_confirmed(receipt, execution, state)
+
+
 def active_command(value, *, now=None):
     if not command_execution(value) or value.get("state") != "Active":
         return False
@@ -143,6 +184,8 @@ def active_command(value, *, now=None):
     if not adopted and (value.get("on_attempts") != 1
             or not accepted(value.get("command_on_receipt"), value, "ON")):
         return False
+    if not adopted and "reported_confirmation" in (value.get("command_on_receipt") or {}) and not reported_confirmed(value["command_on_receipt"], value, "ON"):
+        return False
     deadline = command_stop_deadline(value)
     return value.get("stop_mode") == "conditions" or (deadline is not None and (now or datetime.now(timezone.utc)) < deadline)
 
@@ -150,7 +193,7 @@ def active_command(value, *, now=None):
 def command_seconds(value):
     if not duty_closed(value) or not accepted(value.get("command_on_receipt"), value, "ON"):
         return 0
-    if value.get("controller_acceptance_required") is True and not controller_accepted(value.get("command_on_receipt"), value, "ON"):
+    if (value.get("controller_acceptance_required") is True or "reported_confirmation" in (value.get("command_on_receipt") or {})) and not command_confirmed(value.get("command_on_receipt"), value, "ON"):
         return 0
     from modules.telemetry.rootline_camp_confirmation import camp_command, confirmed
     if camp_command(value) and (not confirmed(value) or value.get("controller_contradiction")):
@@ -164,12 +207,13 @@ def command_seconds(value):
 
 
 def terminal(execution, off, *, now=None, reason=None):
-    if not command_execution(execution) or not controller_accepted(off, execution, "OFF"):
+    if not command_execution(execution) or not command_confirmed(off, execution, "OFF"):
         raise ValueError("command_off_acceptance_missing")
     value = {**execution, "state": "Completed", "completed_at": (now or datetime.now(timezone.utc)).isoformat(),
         "controller_acceptance_required": True,
         "command_off_receipt": off, "command_duty_closed": True, "shutdown_verified": False,
         "physical_state": "Unverified", "completion_scope": "accepted_commands",
+        "confirmation_scope": off.get("confirmation_scope", "controller_command_response"),
         "objective_satisfied": False, "verified_runtime_seconds": 0,
         "physical_outcome_verified": False, "delivered_volume": "Unavailable"}
     if reason:
@@ -494,8 +538,8 @@ def injector_target_timing(value, off=None):
 
 
 def program_completed(value):
-    if isinstance(value, dict) and value.get("controller_acceptance_required") is True and (not controller_accepted(value.get("command_on_receipt"), value, "ON")
-            or not controller_accepted(value.get("command_off_receipt"), value, "OFF")):
+    if isinstance(value, dict) and value.get("controller_acceptance_required") is True and (not command_confirmed(value.get("command_on_receipt"), value, "ON")
+            or not command_confirmed(value.get("command_off_receipt"), value, "OFF")):
         return False
     from modules.telemetry.rootline_camp_confirmation import camp_command, confirmed
     if camp_command(value) and (not confirmed(value) or value.get("controller_contradiction")):

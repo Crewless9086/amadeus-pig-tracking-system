@@ -52,6 +52,9 @@ jobs:
         run: >-
           python -B -m pytest -q -p no:cacheprovider --confcutdir=tests
           tests/test_rootline_ha_command_adapter.py
+          tests/test_rootline_ha_reported_command.py
+          tests/test_rootline_ha_reported_confirmation.py
+          tests/test_rootline_shared_pump.py
           tests/test_rootline_ha_observer.py
           tests/test_rootline_home_assistant.py
           tests/test_rootline_controller_shutdown_postgres.py

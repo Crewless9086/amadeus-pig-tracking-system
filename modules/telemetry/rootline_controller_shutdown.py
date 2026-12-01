@@ -2,7 +2,7 @@
 import os
 from datetime import timedelta
 
-from modules.telemetry.rootline_command_acceptance import command_execution, controller_accepted, duty_closed
+from modules.telemetry.rootline_command_acceptance import command_execution, command_confirmed, duty_closed
 
 
 def dispatch_owned_off(body):
@@ -35,7 +35,7 @@ def dispatch_owned_off(body):
                 execution["execution_id"], execution["claimed_at"]))
         valid = valid and not cursor.fetchone()[0]
         receipt = next((row.get("outcome") for row in rows if row.get("action") == outcome_action
-            and controller_accepted(row.get("outcome"), execution, "OFF")), None)
+            and command_confirmed(row.get("outcome"), execution, "OFF")), None)
         return rows, valid, receipt
     def connect():
         return connect_bounded_rootline_postgres(database_url=os.environ.get("DATABASE_URL"), read_only=False, read_committed=True)
@@ -105,6 +105,6 @@ def bounded_off(execution, store, transport):
             break
         outcomes.append(outcome)
         commands += int(outcome.get("provider_command_attempted") is True)
-        if controller_accepted(outcome, execution, "OFF") or outcome.get("provider_command_attempted") is not True:
+        if command_confirmed(outcome, execution, "OFF") or outcome.get("provider_command_attempted") is not True:
             break
     return {"commands": commands, "outcomes": outcomes}

@@ -385,6 +385,16 @@ def test_actual_managed_borehole_minutes(monkeypatch,hours):
 
 def test_actual_combined_normal_four_pulses_complete(monkeypatch):
     journey=MinuteJourney(monkeypatch)
+    # A mixer reservation must not consume an injector preparation admission.
+    # Otherwise its five-minute retry delay can outlive the remaining phase.
+    original_optional = budget.optional_observation
+    preparation_times = []
+    def observe_preparation(purpose, **kwargs):
+        if purpose == "pulse_preparation":
+            assert "FERTILIZER-MIXER-CH2" not in journey.aux
+            preparation_times.append(journey.now())
+        return original_optional(purpose, **kwargs)
+    monkeypatch.setattr(budget, "optional_observation", observe_preparation)
     journey.tick(0,parent=False,allow_borehole=True)
     for minute in range(1,243):
         for worker in range(2):journey.tick(minute)
@@ -393,6 +403,17 @@ def test_actual_combined_normal_four_pulses_complete(monkeypatch):
     counts=Counter((row["device"],row["channel"],row["state"]) for row in journey.commands)
     assert counts[("100204e9bc",1,"on")]==counts[("100204e9bc",1,"off")]==1
     assert counts[("100204d497",1,"on")]==counts[("100204d497",1,"off")]==4
+    assert preparation_times
+    pump_on = set()
+    for command in journey.commands:
+        if command["device"] != "100204d497":
+            continue
+        if command["state"] == "on":
+            assert not pump_on, "Mixer and injector must never overlap"
+            pump_on.add(command["channel"])
+        else:
+            pump_on.discard(command["channel"])
+    assert not pump_on
     assert not any(row.get("action")=="contain_auxiliary_device" for row in journey.rows)
     pulses=[row for row in journey.rows if row.get("action")=="record_auxiliary_completed"
         and row.get("auxiliary_device_id")=="FERTILIZER-INJECTION-CH1"]

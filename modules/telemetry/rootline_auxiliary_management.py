@@ -136,7 +136,7 @@ def build_fertilized_irrigation_sequence(*, zone_id, irrigation_runtime_seconds=
     return {"contract_version":"rootline_fertilized_irrigation_sequence.v1",
         "collection":"irrigation_auxiliary_tasks","zone_id":zone_id,
         "irrigation_runtime_seconds":int(irrigation_runtime_seconds),"stages":stages,
-        "mixing_and_injection_simultaneous":True,"max_injection_pulses":pulse_limit,
+        "mixing_and_injection_simultaneous":False,"max_injection_pulses":pulse_limit,
         "irrigation_may_complete_if_fertilizer_fails":True,
         "fertilizer_debt_recorded_separately":True,"nutrient_dose":"Unknown",
         "concentration":"Unknown","delivered_volume":"Unavailable",
@@ -390,7 +390,7 @@ def build_auxiliary_eligibility(*, task, safety, context, flags=None, now=None,
         "plan_generation":generation,"controller_safety_generation":
         (safety["scheduled_generation"] if scheduled else safety["controller_safety_generation"]),"provider_output_state":safety["output_state"],
         "decision_at":now.isoformat(),"expires_at":(now+timedelta(minutes=5)).isoformat(),
-        "single_use":True,"simultaneous_with_other_auxiliary":True}
+        "single_use":True,"simultaneous_with_other_auxiliary":False}
     if device_type == "fertilizer_mixer":
         material["batch_generation"] = context.get("batch_generation")
         if context.get("owner_energy_policy_sha256") is not None:
@@ -486,7 +486,7 @@ def validate_auxiliary_eligibility(value, *, now=None):
             or value.get("command_authority") is not True
             or value.get("hardware_control") is not True
             or value.get("single_use") is not True
-            or value.get("simultaneous_with_other_auxiliary") is not True
+            or value.get("simultaneous_with_other_auxiliary") is not False
             or value.get("consumption_key")!=expected_consumption
             or value.get("device_contract_sha256")!=contract.get("contract_sha256")
             or value.get("device_id")!=contract.get("device_id")

@@ -51,7 +51,7 @@ def report_after_command(value, observation, *, now):
 
 
 def confirmation(value, observation, *, now):
-    from modules.telemetry.rootline_command_acceptance import controller_accepted
+    from modules.telemetry.rootline_command_acceptance import controller_accepted, reported_confirmed
     receipt = value.get("command_on_receipt")
     if not camp_command(value):
         return None
@@ -59,6 +59,13 @@ def confirmation(value, observation, *, now):
         result = {"contract_version": CONTRACT, "execution_id": value["execution_id"],
             "on_receipt_sha256": receipt["receipt_sha256"], "confirmation_source": "controller_command_response",
             "controller_acceptance": receipt["controller_acceptance"], "confirmed_at": now.isoformat()}
+    elif reported_confirmed(receipt, value, "ON"):
+        if moment(receipt["accepted_at"]) > now:
+            return None
+        result = {"contract_version": CONTRACT, "execution_id": value["execution_id"],
+            "on_receipt_sha256": receipt["receipt_sha256"], "confirmation_source": "ha_service_and_addon_report",
+            "reported_confirmation": receipt["reported_confirmation"], "physical_state_proof": False,
+            "confirmed_at": now.isoformat()}
     else:
         report = report_after_command(value, observation, now=now)
         if not report or report.get("source") != "home_assistant_native_observer" or report.get("state") != "ON":

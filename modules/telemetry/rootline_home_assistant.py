@@ -29,6 +29,13 @@ def selected(environ=None):
     return value == TRANSPORT
 
 
+def command_path(environ):
+    value = str(environ.get("ROOTLINE_HOME_ASSISTANT_COMMAND_PATH") or "native").strip()
+    if value not in {"native", "mqtt_reported"}:
+        raise HomeAssistantUnavailable("home_assistant_command_path_invalid")
+    return value
+
+
 def configuration(environ):
     raw = str(environ.get("ROOTLINE_HOME_ASSISTANT_URL") or "").strip().rstrip("/")
     token = str(environ.get("ROOTLINE_HOME_ASSISTANT_TOKEN") or "").strip()
@@ -394,10 +401,10 @@ class HomeAssistantClient:
             raise HomeAssistantUnavailable("home_assistant_authentication_failed")
 
     def request(self, kind, **fields):
-        if kind not in {"config/device_registry/list", "config/entity_registry/list", "mqtt/device/debug_info", "rootline_observer/snapshot", "rootline_observer/query", "rootline_observer/command", "call_service"}:
+        if kind not in {"config/device_registry/list", "config/entity_registry/list", "mqtt/device/debug_info", "rootline_observer/snapshot", "rootline_observer/query", "rootline_observer/command", "rootline_observer/reported_command", "call_service"}:
             raise HomeAssistantUnavailable("home_assistant_operation_invalid")
         async def exchange():
-            if (kind in {"call_service", "rootline_observer/command"} and self.command_deadline is not None
+            if (kind in {"call_service", "rootline_observer/command", "rootline_observer/reported_command"} and self.command_deadline is not None
                     and time.monotonic() >= self.command_deadline):
                 raise HomeAssistantUnavailable("home_assistant_on_deadline_reached")
             self.counter += 1
@@ -503,7 +510,7 @@ def read_controller_connection(device_id, *, environ, now=None, client_factory=H
         return {key: observation[key] for key in ("state", "checked_at", "source", "output_state")}
     with client_factory(environ) as client:
         value = checked(client.request("rootline_observer/snapshot", device_id=device_id))
-        if value is None:
+        if value is None and command_path(environ) == "native":
             value = checked(client.request("rootline_observer/query", device_id=device_id))
     return value or {"state": "unknown"}
 
@@ -511,6 +518,7 @@ def read_controller_connection(device_id, *, environ, now=None, client_factory=H
 def read_command_route(device_id, *, environ, now=None, client_factory=HomeAssistantClient):
     """Authenticate exact existing MQTT bindings without asserting output state."""
     from modules.telemetry.rootline_command_acceptance import ROUTE, MODE, digest
+    path = command_path(environ)
     with client_factory(environ) as client:
         devices = client.request("config/device_registry/list")
         entities = client.request("config/entity_registry/list")
@@ -528,7 +536,7 @@ def read_command_route(device_id, *, environ, now=None, client_factory=HomeAssis
             observation = client.request("rootline_observer/snapshot", device_id=device_id)
             availability = observation.get("controller_availability") or {}
             last_check = _time(availability.get("checked_at"))
-            if last_check is None or (now or datetime.now(timezone.utc))-last_check >= timedelta(seconds=60):
+            if path == "native" and (last_check is None or (now or datetime.now(timezone.utc))-last_check >= timedelta(seconds=60)):
                 observation = client.request("rootline_observer/query", device_id=device_id)
         except Exception:
             observation = {}
@@ -546,10 +554,22 @@ def read_command_route(device_id, *, environ, now=None, client_factory=HomeAssis
             for channel, entity_id in bound.items()]}
     result["controller_availability"] = observation.get("controller_availability") or {"state": "unknown"}
     availability_at = _time(result["controller_availability"].get("checked_at"))
-    if (result["controller_availability"].get("state") == "offline"
+    if (path == "native" and result["controller_availability"].get("state") == "offline"
             and result["controller_availability"].get("source") == "controller_query_unanswered"
             and availability_at is not None and timedelta(0) <= _time(checked)-availability_at <= timedelta(seconds=60)):
         result["command_route_ready"] = False
+    if path == "mqtt_reported":
+        capability = observation.get("reported_command_capability") or {}
+        generated = _time(observation.get("generated_at"))
+        result["command_path"] = path
+        result["confirmation_scope"] = "ha_service_and_addon_report"
+        result["command_route_ready"] = (observation.get("contract_version") == "rootline_sonoff_observation.v1"
+            and observation.get("device_id") == device_id and generated is not None
+            and timedelta(0) <= _time(checked)-generated <= timedelta(seconds=15)
+            and capability.get("contract_version") == "rootline_ha_reported_command.v1"
+            and capability.get("available") is True and capability.get("physical_state_proof") is False)
+        # Native LAN reachability says nothing about this separately selected HA/add-on route.
+        # Preserve the native observation as evidence without blocking this route on its result.
     try:
         result["controller_observation"] = observer_snapshot(device_id, devices, entities, observation,
             now=_time(checked), environ=environ)
@@ -633,6 +653,7 @@ def send_state(*, environ, device_id, channel, state, before_send=None,
     attempted = False
     attempted_at = None
     try:
+        path = command_path(environ)
         if not selected(environ) or type(channel) is not int or state not in {"ON", "OFF"}:
             raise HomeAssistantUnavailable("home_assistant_command_invalid")
         if state == "ON" and not callable(on_guard):
@@ -674,19 +695,24 @@ def send_state(*, environ, device_id, channel, state, before_send=None,
             from datetime import timedelta
             remaining = min(30, max(0, client.command_deadline-time.monotonic())) if state == "ON" else 30
             request_expires = (datetime.fromisoformat(attempted_at) + timedelta(seconds=remaining)).isoformat()
-            service_result = client.request("rootline_observer/command", device_id=device_id,
+            service_result = client.request("rootline_observer/reported_command" if path == "mqtt_reported"
+                else "rootline_observer/command", device_id=device_id,
                 channel=channel, state=state, attempt_id=idempotency_key,
                 issued_at=attempted_at, expires_at=request_expires)
             if (not isinstance(service_result, dict)
-                    or service_result.get("version") != "rootline_controller_command.v1"
+                    or service_result.get("version") != ("rootline_ha_reported_command.v1" if path == "mqtt_reported"
+                        else "rootline_controller_command.v1")
                     or any(service_result.get(key) != expected for key, expected in {
                         "device_id": device_id, "channel": channel, "state": state,
                         "attempt_id": idempotency_key, "issued_at": attempted_at,
                         "expires_at": request_expires}.items())):
                 raise HomeAssistantUnavailable("home_assistant_controller_response_unproven")
-            if service_result.get("accepted") is not True or service_result.get("status") != "controller_accepted":
-                no_send = (service_result.get("controller_command_attempted") is False
-                    and service_result.get("status") == "controller_not_sent")
+            expected_status = "ha_report_confirmed" if path == "mqtt_reported" else "controller_accepted"
+            if service_result.get("accepted") is not True or service_result.get("status") != expected_status:
+                no_send = ((service_result.get("service_command_attempted") is False
+                    and service_result.get("status") == "ha_report_unproven") if path == "mqtt_reported"
+                    else (service_result.get("controller_command_attempted") is False
+                        and service_result.get("status") == "controller_not_sent"))
                 return {"accepted_unambiguous": False, "provider_command_attempted": not no_send,
                     "status": "controller_not_sent" if no_send else "provider_outcome_ambiguous",
                     "provider": TRANSPORT, "command_attempted_at": attempted_at,
@@ -697,8 +723,16 @@ def send_state(*, environ, device_id, channel, state, before_send=None,
             "device_id": device_id, "channel": channel, "entity_id": entity_id,
             "requested_state": state, "idempotency_key": idempotency_key,
             "command_attempted_at": attempted_at, "accepted_at": datetime.now(timezone.utc).isoformat(),
-            "controller_acceptance": service_result}
+            **({"reported_confirmation": service_result, "confirmation_scope": "ha_service_and_addon_report"}
+                if path == "mqtt_reported" else {"controller_acceptance": service_result})}
         receipt["receipt_sha256"] = digest(receipt)
+        if path == "mqtt_reported":
+            from modules.telemetry.rootline_command_acceptance import reported_confirmed
+            identity = str(idempotency_key or "").rsplit(":ON", 1)[0] if state == "ON" else str(idempotency_key or "").rsplit(":OFF:", 1)[0]
+            execution = {"execution_id": identity, "device_id": device_id, "channel": channel,
+                "claimed_at": attempted_at}
+            if not reported_confirmed(receipt, execution, state):
+                raise HomeAssistantUnavailable("home_assistant_reported_response_unproven")
         return receipt
     except Exception:
         return {"accepted_unambiguous": False,

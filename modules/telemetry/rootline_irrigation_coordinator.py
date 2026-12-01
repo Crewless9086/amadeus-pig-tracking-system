@@ -340,7 +340,7 @@ def advance_auxiliary_execution(*, eligibility, store, transport, revalidate=Non
         reason = claim.get("status") if isinstance(claim,dict) else None
         return _aux_result("auxiliary_claim_conflict", claim_status=reason if reason in {
             "eligibility_already_consumed", "mixer_session_history_changed", "daily_mixing_budget_unavailable",
-            "auxiliary_active", "auxiliary_contained", "canonical_auxiliary_claim_unproven",
+            "auxiliary_active", "auxiliary_contained", "shared_fertilizer_pump_busy", "canonical_auxiliary_claim_unproven",
             "eligible_irrigation_segment_not_active", "pulse_already_claimed"} else "claim_not_created")
     def dispatch():
         # The snapshot may change after claim; recheck inside the existing
@@ -1245,9 +1245,9 @@ def _bounded_off(execution, store, transport):
 
 
 def _finish_command_auxiliary(active, store, transport, *, now, reason):
-    from modules.telemetry.rootline_command_acceptance import accepted, terminal, controller_accepted
+    from modules.telemetry.rootline_command_acceptance import accepted, terminal, command_confirmed
     recovery = _bounded_auxiliary_off(active, store, transport)
-    off = next((row for row in recovery["outcomes"] if controller_accepted(row, active, "OFF")), None)
+    off = next((row for row in recovery["outcomes"] if command_confirmed(row, active, "OFF")), None)
     if off is None:
         store("contain_auxiliary_device", {**active, "reason": "off_command_failed_or_unknown",
             "shutdown_verified": False, "command_duty_closed": False})
@@ -1257,7 +1257,7 @@ def _finish_command_auxiliary(active, store, transport, *, now, reason):
     from modules.telemetry.rootline_command_acceptance import injector_target_binding, injector_target_timing
     target = injector_target_binding(active)
     deadline = _timestamp(target["target_off_at"] if target else active.get("primary_stop_deadline"))
-    complete = (controller_accepted(active.get("command_on_receipt"), active, "ON")
+    complete = (command_confirmed(active.get("command_on_receipt"), active, "ON")
         and deadline is not None and reason == "primary_deadline_reached"
         and (target is not None if active.get("injector_timing_contract") else True)
         and _timestamp(off.get("command_attempted_at") if target else off.get("accepted_at")) >= deadline)
@@ -1307,6 +1307,7 @@ def _recover_command_irrigation(active, store, transport, notify, now, *, clock=
         report = report_after_command(active, observation, now=now)
         prior_confirmation = active.get("controller_confirmation") or {}
         confirmation_at = _timestamp(prior_confirmation.get("controller_acceptance", {}).get("responded_at")
+            or prior_confirmation.get("reported_confirmation", {}).get("reported_at")
             or prior_confirmation.get("report", {}).get("reported_at"))
         if report and report["state"] == "OFF" and (confirmation_at is None or _timestamp(report["reported_at"]) > confirmation_at):
             active = {**active, "controller_contradiction": report}

@@ -193,7 +193,7 @@ def sanitize_no_send(value):
     return {"no_send_stage": stage, "no_send_reason": reason,
         "error_type": "no_send_" + stage + "_" + reason}
 _AUXILIARY_ADMISSION_REASONS = frozenset({
-    "task_not_ready", "eligibility_unproven", "canonical_device_not_standing_active",
+    "shared_fertilizer_pump_busy", "task_not_ready", "eligibility_unproven", "canonical_device_not_standing_active",
     "canonical_timed_authority_unproven", "auxiliary_context_incomplete", "auxiliary_device_not_registered",
     "auxiliary_authority_disabled", "fertilizer_exception_or_shutdown_unverified", "plan_generation_missing",
     "provider_read_required", "auxiliary_safety_unproven", "active_parent_command_unproven",

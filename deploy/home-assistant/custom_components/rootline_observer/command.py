@@ -98,6 +98,8 @@ class CommandAdapter:
             need(not self.failed and not self.receiver.closed, "command_adapter_unavailable")
             binding = digest(request)
             async with self.storage_lock:
+                alternate = getattr(self, "reported_adapter", None)
+                need(alternate is None or not alternate.blocks_direct(request), "command_cross_mode_attempt_retired")
                 candidate = deepcopy(self.ledger)
                 for other in candidate["devices"].values():
                     duplicate = other["attempts"].get(request["attempt_id"])

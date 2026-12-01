@@ -158,15 +158,19 @@ def test_command_mode_owner_text_is_informational_and_legacy_wording_retained(la
 
 
 @pytest.mark.parametrize("identity",["FERTILIZER-MIXER-CH2","FERTILIZER-INJECTION-CH1","BOREHOLE-1-MINI-R4-CH1"])
-def test_actual_managed_off_failure_remains_visible_without_ewelink_incident(identity):
+@pytest.mark.parametrize("command_path", ["native", "mqtt_reported"])
+def test_actual_managed_off_failure_remains_visible_without_ewelink_incident(identity, command_path, monkeypatch):
+    monkeypatch.setitem(ENV, "ROOTLINE_HOME_ASSISTANT_COMMAND_PATH", command_path)
     from modules.telemetry.rootline_irrigation_coordinator import _finish_command_auxiliary
     from modules.telemetry.rootline_borehole_commissioning import _finish_command_borehole
     row=duty(identity);memory=CommandMemory([row]);original=memory.store;sent=[];contained=[]
     def store(action,payload):
-        if action in {"dispatch_auxiliary_off_edge","dispatch_borehole_off_edge"}:
-            outcome=payload["dispatch"]()
-            memory.off.setdefault(payload["execution_id"],[]).append({"execution_id":payload["execution_id"],
-                "attempt":payload["attempt"],"outcome":outcome})
+        if action == "dispatch_controller_off":
+            execution_id = payload["execution"]["execution_id"]
+            attempts = memory.off.setdefault(execution_id, [])
+            attempt = len(attempts) + 1
+            outcome = payload["dispatch"](attempt)
+            attempts.append({"execution_id": execution_id, "attempt": attempt, "outcome": outcome})
             return outcome
         if action in {"contain_auxiliary_device","contain_borehole"}:
             contained.append(payload);return {"success":True}
