@@ -530,3 +530,96 @@ def test_off_retry_gaps_conflicts_and_unknown_final_never_release_duty(defect):
         rows[index] = event(action,body)
     assert mixer.closed_recovered_command_session(rows,now=NOW) is None
     assert mixer.project_mixer_sessions(rows,now=NOW)['mixer_session'] is None
+
+
+def interrupted_chain(*, at=NOW, elapsed_us=60_000_000):
+    rows = chain(at=at, elapsed_us=elapsed_us)
+    claim = rows[0]
+    terminal = ca.terminal(claim, rows[-2]['outcome'], now=at+timedelta(seconds=30),
+        reason='interrupted_start_or_invalid_deadline')
+    terminal.update(command_program_completed=False, command_accounted_mixing_seconds=0,
+        accounted_mixing_seconds=0, control_completed=False)
+    # The historical writer hashes the inherited claim action/event_id.
+    return rows[:3]+rows[4:-1]+[event('record_auxiliary_completed', terminal)]
+
+
+def test_interrupted_start_closes_without_credit_refund_or_historical_poison():
+    rows = interrupted_chain()
+    original = deepcopy(rows)
+    result = mixer.project_mixer_sessions(rows, now=NOW+timedelta(minutes=11))
+    assert result['session_history_valid']
+    assert result['session_reserved_microseconds'] == 600_000_000
+    assert result['command_accounted_microseconds'] == result['known_residual_microseconds'] == 0
+    assert result['mixer_session']['kind'] == 'reservation'
+    assert result['mixer_session']['remaining_microseconds'] == 1_200_000_000
+    tomorrow = mixer.project_mixer_sessions(rows, now=NOW+timedelta(days=1))
+    assert tomorrow['session_history_valid']
+    assert tomorrow['session_reserved_microseconds'] == 0
+    assert tomorrow['mixer_session'] == mixer.initial_session(NOW+timedelta(days=1))
+    assert rows == original
+    assert mixer.closed_command_session(rows, now=NOW+timedelta(days=1)) is None
+
+
+def test_interrupted_start_crossing_midnight_charges_without_credit():
+    at = NOW.replace(hour=21, minute=59, second=0, microsecond=0)
+    rows = interrupted_chain(at=at, elapsed_us=900_000_000)
+    result = mixer.project_mixer_sessions(rows, now=at+timedelta(minutes=16))
+    assert result['session_history_valid']
+    assert result['session_reserved_microseconds'] == 840_000_000
+    assert result['command_accounted_microseconds'] == result['known_residual_microseconds'] == 0
+
+
+@pytest.mark.parametrize('defect', ['missing_off', 'duplicate_dispatch', 'active', 'reordered',
+    'hash', 'unknown_off', 'receipt_hash', 'other_entity', 'wrong_attempt', 'future_off',
+    'manual', 'unknown_action', 'credit', 'completed_program', 'identity', 'conflicting_off'])
+def test_interrupted_start_rejects_uncertain_or_conflicting_closure(defect):
+    rows = interrupted_chain()
+    if defect == 'missing_off': rows.pop(4)
+    elif defect == 'duplicate_dispatch': rows.insert(2, deepcopy(rows[1]))
+    elif defect == 'active': rows.insert(3, chain()[3])
+    elif defect == 'reordered': rows[2], rows[3] = rows[3], rows[2]
+    elif defect == 'hash': rows[0]['event_id'] = 'invalid'
+    elif defect == 'unknown_off': rows[4]['outcome']['accepted_unambiguous'] = False
+    elif defect == 'receipt_hash': rows[4]['outcome']['receipt_sha256'] = 'invalid'
+    elif defect == 'other_entity': rows[4]['outcome']['entity_id'] = 'switch.other'
+    elif defect == 'wrong_attempt': rows[3]['attempt'] = 2
+    elif defect == 'future_off': rows = interrupted_chain(elapsed_us=800_000_000)
+    elif defect == 'manual': rows[-1]['manual_off_active'] = True
+    elif defect == 'unknown_action': rows.append(event('unknown', {'execution_id':rows[0]['execution_id']}))
+    elif defect == 'credit': rows[-1]['command_accounted_mixing_seconds'] = 60
+    elif defect == 'completed_program': rows[-1]['command_program_completed'] = True
+    elif defect == 'identity': rows[1]['device_id'] = 'other'
+    elif defect == 'conflicting_off': rows[1]['command_off_receipt'] = {'different':True}
+    if defect != 'hash':
+        rows = [event(row['action'], mixer._body(row)) for row in rows]
+    result = mixer.project_mixer_sessions(rows, now=NOW+timedelta(seconds=700))
+    assert not result['session_history_valid']
+    assert result['mixer_session'] is None
+
+
+@pytest.mark.parametrize('state', ['ON', 'OFF'])
+@pytest.mark.parametrize('defect', ['missing', 'other_attempt', 'other_channel', 'offline', 'unaccepted'])
+def test_interrupted_start_requires_correlated_controller_proof(state, defect):
+    rows = interrupted_chain()
+    receipt = rows[2]['on_outcome'] if state == 'ON' else rows[4]['outcome']
+    proof = receipt['controller_acceptance']
+    if defect == 'missing': receipt.pop('controller_acceptance')
+    elif defect == 'other_attempt': proof['attempt_id'] = 'OTHER:OFF:1'
+    elif defect == 'other_channel': proof['channel'] = 4
+    elif defect == 'offline': proof['availability'] = 'offline'
+    elif defect == 'unaccepted': proof['accepted'] = False
+    receipt['receipt_sha256'] = ca.digest({k:v for k,v in receipt.items() if k != 'receipt_sha256'})
+    if state == 'OFF': rows[-1]['command_off_receipt'] = deepcopy(receipt)
+    rows = [event(row['action'], mixer._body(row)) for row in rows]
+    assert mixer.closed_interrupted_command_session(rows, now=NOW+timedelta(seconds=700)) is None
+
+
+@pytest.mark.parametrize('field,value', [('controller_acceptance_required', False),
+    ('control_completed', True), ('objective_satisfied', True), ('physical_outcome_verified', True),
+    ('physical_state', 'OFF'), ('commanded_runtime_seconds', 60),
+    ('accounted_mixing_seconds', 60), ('verified_runtime_seconds', 60)])
+def test_interrupted_start_cannot_claim_completed_work(field, value):
+    rows = interrupted_chain()
+    rows[-1][field] = value
+    rows[-1] = event(rows[-1]['action'], mixer._body(rows[-1]))
+    assert mixer.closed_interrupted_command_session(rows, now=NOW+timedelta(seconds=700)) is None

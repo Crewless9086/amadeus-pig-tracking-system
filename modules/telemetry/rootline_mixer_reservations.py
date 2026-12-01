@@ -180,6 +180,83 @@ def closed_recovered_command_session(rows, *, now):
     return {key: proven[key] for key in ("terminal", "started_at", "stopped_at")}
 
 
+def closed_interrupted_command_session(rows, *, now):
+    """Resolve interrupted startup without activation credit or a refund.
+
+    The recovery writer resumes the claim, retaining its inherited hash identity
+    and possibly zero ON attempts. Receipt chronology proves closure only.
+    """
+    from modules.telemetry.rootline_irrigation_execution_store import _event_id
+    from modules.telemetry.rootline_command_acceptance import controller_accepted
+    required = tuple(a for a in _REQUIRED if a != "mark_auxiliary_active")
+    selected = {}
+    for action in required:
+        matches = [row for row in rows if row.get("action") == action]
+        if len(matches) != 1:
+            return None
+        selected[action] = matches[0]
+    claim, terminal = selected[_CLAIM], selected["record_auxiliary_completed"]
+    for action, row in selected.items():
+        if not _canonical(row) and (action != "record_auxiliary_completed"
+                or row.get("event_id") != _event_id(action, {**_body(row),
+                    "action": claim["action"], "event_id": claim["event_id"]})):
+            return None
+    duration = claim.get("maximum_duration_seconds")
+    claimed, deadline = moment(claim.get("claimed_at")), moment(claim.get("primary_stop_deadline"))
+    if (claim.get("auxiliary_device_id") != DEVICE or claim.get("device_type") != "fertilizer_mixer"
+            or claim.get("device_id") != "100204d497" or type(claim.get("channel")) is not int
+            or claim["channel"] != 2 or claim.get("acceptance_mode") != MODE
+            or claim.get("stop_mode") != "scheduled" or claim.get("state") != "claimed"
+            or type(claim.get("on_attempts")) is not int or claim["on_attempts"] != 0
+            or type(duration) is not int or not 0 < duration <= 1800
+            or claimed is None or deadline != claimed+timedelta(seconds=duration)
+            or terminal.get("state") != "Completed"
+            or terminal.get("reason") != "interrupted_start_or_invalid_deadline"
+            or terminal.get("command_on_receipt") is not None
+            or terminal.get("command_program_completed") is not False
+            or terminal.get("controller_acceptance_required") is not True
+            or terminal.get("control_completed") is not False
+            or terminal.get("objective_satisfied") is not False
+            or terminal.get("physical_outcome_verified") is not False
+            or terminal.get("physical_state") != "Unverified"
+            or any(type(terminal.get(key)) is not int or terminal[key] != 0 for key in
+                ("commanded_runtime_seconds", "accounted_mixing_seconds", "verified_runtime_seconds"))
+            or type(terminal.get("command_accounted_mixing_seconds")) is not int
+            or terminal["command_accounted_mixing_seconds"] != 0
+            or not duty_closed(terminal) or not terminal_matches_rows(terminal, rows)):
+        return None
+    for action in (_CLAIM, "claim_auxiliary_dispatch", "record_auxiliary_on_outcome", "record_auxiliary_completed"):
+        if any(selected[action].get(key) != claim.get(key) for key in _IMMUTABLE):
+            return None
+    positions = [rows.index(selected[action]) for action in required]
+    if positions != sorted(positions):
+        return None
+    on = selected["record_auxiliary_on_outcome"].get("on_outcome")
+    off_row = selected["record_auxiliary_off_outcome"]
+    off, barrier = off_row.get("outcome"), selected["claim_auxiliary_off_attempt"]
+    if (not controller_accepted(on, claim, "ON") or not controller_accepted(off, claim, "OFF")
+            or off != terminal.get("command_off_receipt") or on["entity_id"] != off["entity_id"]
+            or type(barrier.get("attempt")) is not int or barrier["attempt"] != 1
+            or type(off_row.get("attempt")) is not int or off_row["attempt"] != 1
+            or off["idempotency_key"] != claim["execution_id"]+":OFF:1"
+            or selected["record_auxiliary_on_outcome"].get("on_attempts") != 1
+            or type(terminal.get("on_attempts")) is not int or terminal["on_attempts"] not in {0, 1}):
+        return None
+    start, stop = moment(on["accepted_at"]), moment(off["accepted_at"])
+    if not claimed <= moment(on["command_attempted_at"]) <= start < deadline:
+        return None
+    if not start <= moment(off["command_attempted_at"]) <= stop <= now:
+        return None
+    allowed = set(required) | {"record_auxiliary_eligibility", "record_notification_delivery"}
+    for row in rows:
+        if (row.get("execution_id") != claim["execution_id"] or row.get("action") not in allowed
+                or row.get("manual_isolation_active") is True or row.get("manual_off_active") is True
+                or row.get("command_on_receipt") is not None
+                or (row.get("command_off_receipt") is not None and row["command_off_receipt"] != off)):
+            return None
+    return {"terminal": terminal, "started_at": start, "stopped_at": stop}
+
+
 def closed_legacy_provider_session(rows, *, now):
     """Resolve a verified old controller duty without command credit/refund."""
     selected = _canonical_closed_chain(rows)
@@ -343,7 +420,8 @@ def project_mixer_sessions(executions, *, now):
         session = claim.get("mixer_session")
         closed = closed_command_session(history, now=now)
         legacy = (closed_recovered_command_session(history, now=now)
-            or closed_legacy_provider_session(history, now=now)) if closed is None else None
+            or closed_legacy_provider_session(history, now=now)
+            or closed_interrupted_command_session(history, now=now)) if closed is None else None
         legacy_overlap = (max(0, _micros(min(legacy["stopped_at"], day_end)-max(legacy["started_at"], day_start)))
             if legacy else 0)
         actual_overlap = (max(0, _micros(min(closed["stopped_at"], day_end)-max(closed["started_at"], day_start)))
