@@ -1924,11 +1924,10 @@ def _shared_fertilizer_pump_busy(cursor, body):
                 or _verified_unstarted_auxiliary_reconciliation(row, history) for row in history):
             continue
         held = [row for row in history if row.get("action") == "contain_auxiliary_device"]
-        if held:
-            if any(command_execution(row) for row in history):
-                # Command-mode holds still require their existing explicit
-                # abort/reconciliation; physical compatibility cannot clear them.
-                return True
+        command_hold = bool(held) and any(command_execution(row) for row in history)
+        # A later strict command OFF terminal may close an earlier automatic
+        # hold. Physical compatibility cannot clear a command-mode hold.
+        if held and not command_hold:
             from modules.telemetry.rootline_irrigation_lifecycle import auxiliary_shutdown_unverified
             evidence_ids = {row.get("shutdown_evidence", {}).get("evidence_id")
                 for row in history if isinstance(row.get("shutdown_evidence"), dict)}
@@ -1939,24 +1938,41 @@ def _shared_fertilizer_pump_busy(cursor, body):
                 return True
             continue
         if not obligations:
+            if command_hold:
+                return True
             continue
         claims = [row for row in history if row.get("action") == "claim_auxiliary_before_on"]
         if len(claims) != 1:
             return True
-        last_obligation = max(index for index, row in enumerate(history) if row in obligations)
+        last_obligation = max(index for index, row in enumerate(history) if row in obligations or row in held)
         def closes(row):
             if (history.index(row) <= last_obligation or not _terminal_closes_active(row, auxiliary=True)
                     or not _managed_claim_matches(history, row, _managed_family(borehole=False))):
                 return False
             if command_execution(row):
+                if command_hold:
+                    outcome = history[last_obligation]
+                    last_hold = max(index for index, value in enumerate(history) if value in held)
+                    if not (outcome.get("action") == "record_auxiliary_off_outcome"
+                            and type(outcome.get("attempt")) is int and outcome["attempt"] > 0
+                            and (row.get("command_off_receipt") or {}).get("idempotency_key")
+                                == str(row.get("execution_id")) + ":OFF:" + str(outcome["attempt"])
+                            and outcome.get("outcome") == row.get("command_off_receipt")
+                            and any(value.get("action") == "claim_auxiliary_off_attempt"
+                                and type(value.get("attempt")) is int
+                                and value["attempt"] == outcome.get("attempt")
+                                for value in history[last_hold+1:last_obligation])):
+                        return False
                 return terminal_matches_rows(row, history) and command_confirmed(row.get("command_off_receipt"), row, "OFF")
+            if command_hold:
+                return False
             from modules.telemetry.rootline_irrigation_lifecycle import controller_readback_time
             from modules.telemetry.rootline_command_acceptance import moment
             stopped = controller_readback_time(row, "shutdown_evidence", "OFF")
             claimed = moment(claims[0].get("claimed_at"))
             return row.get("shutdown_verified") is True and stopped is not None and claimed is not None and stopped >= claimed
         closed = any(closes(row) for row in history)
-        if not closed and identity == "FERTILIZER-MIXER-CH2":
+        if not closed and not command_hold and identity == "FERTILIZER-MIXER-CH2":
             # Previously validated mixer receipts retain their original closure
             # contract; adopting the interlock must not reopen historical duties.
             from modules.telemetry.rootline_mixer_reservations import (
