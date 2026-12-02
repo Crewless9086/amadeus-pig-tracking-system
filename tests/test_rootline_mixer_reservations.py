@@ -183,7 +183,9 @@ def test_midnight_cannot_move_residual_to_another_day():
     assert proposal['maximum_duration_seconds'] == 600
     history = chain(at=at, duration=30, elapsed_us=1_000_000, session=proposal)
     same = mixer.project_mixer_sessions(history, now=at+timedelta(seconds=2))
-    assert same['mixer_session']['maximum_duration_seconds'] == 29
+    assert same['known_residual_microseconds'] == 29_000_000
+    assert same['mixer_session']['kind'] == 'reservation'
+    assert same['mixer_session']['maximum_duration_seconds'] == 600
     later_same_slot = mixer.project_mixer_sessions(history, now=at+timedelta(seconds=20))
     assert same['mixer_session'] == later_same_slot['mixer_session']
     after = mixer.project_mixer_sessions(history, now=at+timedelta(seconds=31))
@@ -253,8 +255,8 @@ def test_task_planning_uses_child_within_full_daily_reservation():
 
 
 def test_short_explicit_task_is_not_expanded():
-    value, _, _ = artifact(CAPTURE['history'], duration=17)
-    assert value['eligible'] and value['maximum_duration_seconds'] == 17
+    value, _, _ = artifact(CAPTURE['history'], duration=31)
+    assert value['eligible'] and value['maximum_duration_seconds'] == 31
 
 
 def test_child_metadata_is_bound_to_eligibility_and_claim():
@@ -728,3 +730,11 @@ def test_no_send_hold_may_carry_its_actual_earlier_confirmed_off():
     result=mixer.project_mixer_sessions(rows,now=NOW)
     assert result['session_history_valid'] and result['known_residual_microseconds']==600_000_000
     assert result['command_accounted_microseconds']==0
+
+
+@pytest.mark.parametrize('seconds',[1,29,30,31])
+def test_future_mixer_runtime_must_outlast_existing_dispatch_window(seconds):
+    value,_,_=artifact([],now=NOW,duration=seconds)
+    assert value['eligible'] is (seconds>30)
+    if seconds<=30:
+        assert value['status']=='mixing_runtime_below_dispatch_window'

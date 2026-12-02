@@ -427,7 +427,7 @@ def owner_device_settings(device_id, control_state, plan, now):
         fixed("solar_proxy_w", "Sunshine threshold", energy["borehole_solar_proxy_w"], "W", "Standing backup-supply policy")
     elif device_id == "eskom":
         fixed("on_soc_pct", "Connect grid at battery", energy["eskom_on_soc_pct"], "%", "Commissioned grid policy")
-        fixed("off_soc_pct", "Disconnect after solar recovery", energy["eskom_off_soc_pct"], "%", "Commissioned grid policy")
+        fixed("off_soc_pct", "Disconnect grid at battery", energy["eskom_off_soc_pct"], "%", "Commissioned grid policy")
     values = effective_energy_settings(control_state, now=now)
     values.setdefault(device_id, {}).update(effective_auxiliary_settings(control_state, now=now).get(device_id, {}))
     editable = {**ENERGY_CONTROL_FIELDS.get(device_id, {}), **AUXILIARY_CONTROL_FIELDS.get(device_id, {})}

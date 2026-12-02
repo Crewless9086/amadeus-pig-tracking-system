@@ -394,15 +394,21 @@ def closed_legacy_provider_session(rows, *, now):
     return {"terminal": terminal, "started_at": start, "stopped_at": stop}
 
 
-def _candidate(*, day, now, reserved, sessions, roots, predecessor):
+def _candidate(*, day, now, reserved, sessions, roots, predecessor, minimum_seconds=None):
     if sessions >= SESSION_CAP:
         return None
-    root = next((root for root in roots if root["remaining_microseconds"] >= SECOND), None)
+    if minimum_seconds is None:
+        from modules.telemetry.rootline_cycle_budget import ON_START_WINDOW_SECONDS
+        minimum_seconds = int(ON_START_WINDOW_SECONDS) + 1
+    # Future starts must outlast the existing30-second managed dispatch window.
+    # Smaller residual stays recorded, never credited or refunded. Historical
+    # session verification explicitly retains the former1-second admission.
+    root = next((root for root in roots if root["remaining_microseconds"] >= minimum_seconds * SECOND), None)
     remaining = root["remaining_microseconds"] if root else max(0, DAY_CAP-reserved)
     # Slot identity must not vary as the clock approaches midnight. Callers
     # shorten the requested runtime; the locked claim checks its actual day.
     maximum = min(600, remaining // SECOND)
-    if maximum < 1:
+    if maximum < minimum_seconds:
         return None
     prior = ({"predecessor_execution_id": predecessor["execution_id"],
         "predecessor_terminal_event_id": predecessor["event_id"],
@@ -536,8 +542,10 @@ def project_mixer_sessions(executions, *, now):
         root = None
         if session is not None:
             expected = _candidate(day=day, now=at, reserved=reserved, sessions=sessions,
+                roots=roots, predecessor=predecessor, minimum_seconds=1)
+            current_expected = _candidate(day=day, now=at, reserved=reserved, sessions=sessions,
                 roots=roots, predecessor=predecessor)
-            if (not session_shape(session, now=at, duration=duration) or session != expected
+            if (not session_shape(session, now=at, duration=duration) or session not in (expected, current_expected)
                     or at < day_start or at+timedelta(seconds=duration) > day_end
                     or not _canonical(claim)):
                 valid = False

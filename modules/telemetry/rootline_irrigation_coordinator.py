@@ -484,6 +484,11 @@ def emergency_off_auxiliary_execution(*, store, transport,
 def _recover_auxiliary(active,store,transport,now,*,stop_for_energy=False,clock=None,stop_for_deadline=None):
     from modules.telemetry.rootline_command_acceptance import command_execution, command_stop_deadline
     if command_execution(active):
+        if active.get("on_not_dispatched") is True:
+            retired = store("retire_controller_not_sent", active)
+            if isinstance(retired, dict) and retired.get("success") is True:
+                return _aux_result("execution_not_dispatched", execution=retired["execution"],
+                    writes_farm_data=retired.get("created") is True, automatic_on_retry=False)
         deadline = command_stop_deadline(active)
         reason = stop_for_deadline or ("energy_stop" if stop_for_energy else None)
         owner_stop = _owner_stop_context(store, active) if deadline and now + timedelta(seconds=5) < deadline else None

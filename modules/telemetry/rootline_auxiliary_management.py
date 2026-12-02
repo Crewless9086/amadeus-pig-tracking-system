@@ -160,6 +160,9 @@ def build_auxiliary_tasks(*, batch, power=None, verified_mixing=None,
     if command_sessions:
         midnight = now.astimezone(SAST).replace(hour=0, minute=0, second=0, microsecond=0)+timedelta(days=1)
         available_seconds = min(available_seconds, max(0, int((midnight-now).total_seconds())))
+        from modules.telemetry.rootline_cycle_budget import ON_START_WINDOW_SECONDS
+        if available_seconds <= ON_START_WINDOW_SECONDS:
+            available_seconds = 0
     complete_at=_time(mixing_history_complete_through)
     history_complete=(accounting["history_valid"] and (not command_sessions or accounting["session_history_valid"]) and complete_at is not None
         and timedelta(0)<=now-complete_at<=timedelta(minutes=5))
@@ -652,6 +655,9 @@ def _mixing_gate(context,now,*,runtime):
     from modules.telemetry.rootline_command_acceptance import enabled as command_mode_enabled
     if command_mode_enabled() and timed_control_enabled():
         from modules.telemetry.rootline_mixer_reservations import session_for_context, session_shape
+        from modules.telemetry.rootline_cycle_budget import ON_START_WINDOW_SECONDS
+        if runtime <= ON_START_WINDOW_SECONDS:
+            return "mixing_runtime_below_dispatch_window"
         session = session_for_context(context, now=now)
         if not session_shape(session, now=now, duration=runtime):
             return "mixing_session_unavailable"

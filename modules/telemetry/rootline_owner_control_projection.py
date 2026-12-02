@@ -178,7 +178,7 @@ def project_next_action(device, identity, control_state, plan, now):
         if decision:
             return "Saved plan: " + str(decision).replace("_", " ")
     if device == "eskom":
-        return "Respond to battery level and solar recovery"
+        return "Respond to battery level"
     if device == "injection":
         from modules.telemetry.rootline_owner_auxiliary_policy import owner_injection_policy
         selected = owner_injection_policy(control_state, now=now)

@@ -62,14 +62,14 @@ def run(store,switch,**kwargs):
         observation_cache=kwargs.pop("observation_cache",EskomObservationCache()),
         dispatch=switch.send,**kwargs)
 
-def test_actual_claim_command_readback_replay_and_solar_recovery():
+def test_actual_claim_command_readback_replay_and_soc_recovery():
     store,switch=Store(),Switch()
     assert run(store,switch)["status"]=="eskom_state_verified"
     assert run(store,switch)["status"]=="eskom_current_state_retained"
     grid_only=power(battery_soc_pct=36,grid_power_w=2000,battery_power_w=-1000,battery_state="charging")
-    assert run(store,switch,power=grid_only)["hardware_commands"]==0
+    assert run(store,switch,power=grid_only)["hardware_commands"]==1
     solar=power(battery_soc_pct=35,solar_power_w=3000,battery_power_w=-2000,battery_state="charging")
-    assert run(store,switch,power=solar)["status"]=="eskom_state_verified"
+    assert run(store,switch,power=solar)["status"]=="eskom_current_state_retained"
     assert [state for state,_ in switch.calls]==["ON","OFF"]
 
 def test_ambiguous_dispatch_is_never_replayed_and_later_readback_reconciles():

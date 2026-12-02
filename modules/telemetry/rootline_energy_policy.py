@@ -16,7 +16,7 @@ ENERGY_CONTROL_FIELDS = {
     },
     "eskom": {
         "on_soc_pct": {"label": "Grid ON at battery level", "unit": "%", "min": 0, "max": 99, "default": 30},
-        "off_soc_pct": {"label": "Grid OFF after solar recovery", "unit": "%", "min": 1, "max": 100, "default": 35},
+        "off_soc_pct": {"label": "Grid OFF at battery level", "unit": "%", "min": 1, "max": 100, "default": 35},
     },
     "mixer": {
         "reserve_soc_pct": {"label": "Battery reserve for mixing", "unit": "%", "min": 50, "max": 100, "default": 70},
@@ -85,14 +85,17 @@ def managed_energy_decision(power, *, now, reserve_pct=70, owner_controls=None, 
         and 0 <= soc <= 100 and solar >= 0 and load >= 0)
     charging = (battery is not None and battery < -50
         and str(power.get("battery_state") or "").casefold() == "charging")
-    # Require net solar beyond current load, and more charging than grid import
-    # can explain. Grid-only charging never asks to disconnect grid supply.
+    # Retain solar-recovery context for reporting; Eskom no longer depends on it.
+    # Other input energy gates below keep their existing evidence requirements.
     solar_recovery = (usable and charging and solar > load
         and -battery > max(0, grid))
-    grid_request = ("ON" if usable and soc <= grid_on else
-        "OFF" if usable and soc >= grid_off and solar_recovery else "UNCHANGED")
+    # Owner-approved2 December SOC-only hysteresis; other inputs retain their
+    # existing solar/load/grid evidence requirements.
+    eskom_fresh = fresh and power.get("conflicting") is not True and not isinstance(power.get("battery_soc_pct"), bool) and soc is not None and 0 <= soc <= 100
+    grid_request = ("ON" if eskom_fresh and soc <= grid_on else
+        "OFF" if eskom_fresh and soc >= grid_off else "UNCHANGED")
     # A separately confirmed one-off grid request uses the same fresh evidence.
-    # OFF keeps the existing solar-recovery rule; an ineligible request waits.
+    # OFF uses the same SOC threshold; an ineligible request waits.
     manual_grid_request = None
     if owner_request is not None:
         grid_request = "UNCHANGED"
@@ -102,8 +105,8 @@ def managed_energy_decision(power, *, now, reserve_pct=70, owner_controls=None, 
         if (change.get("device_id") == "eskom" and change.get("kind") in {"run", "stop"}
                 and owner_request.get("request_id") and starts <= now < expires):
             manual_grid_request = owner_request["request_id"]
-            grid_request = ("ON" if usable and change["kind"] == "run" else
-                "OFF" if usable and change["kind"] == "stop" and soc >= grid_off and solar_recovery else "UNCHANGED")
+            grid_request = ("ON" if eskom_fresh and change["kind"] == "run" else
+                "OFF" if eskom_fresh and change["kind"] == "stop" and soc >= grid_off else "UNCHANGED")
     power_fresh = fresh and power.get("conflicting") is not True
     sunshine = bool(power_fresh and solar is not None and solar >= solar_proxy)
     backup_known = bool(power_fresh and soc is not None and 0 <= soc <= 100
@@ -111,7 +114,8 @@ def managed_energy_decision(power, *, now, reserve_pct=70, owner_controls=None, 
     borehole_known = sunshine or backup_known
     # This switch supplies AC backup; the pump has an independent solar supply.
     borehole_ok = not sunshine and backup_known and (soc > battery_floor or grid > 0)
-    return {"fresh": usable, "borehole_fresh": bool(sunshine or usable),
+    return {"fresh": usable, "eskom_fresh": bool(eskom_fresh),
+        "eskom_effective_policy": "owner_soc_only_hysteresis_v2", "borehole_fresh": bool(sunshine or usable),
         "continuous_borehole_fresh": borehole_known,
         "continuous_borehole_eligible": bool(borehole_ok),
         "continuous_borehole_reason": ("sunshine_ac_backup_not_required" if sunshine else

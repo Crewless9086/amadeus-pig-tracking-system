@@ -1238,7 +1238,101 @@ def _bounded_claim(action, claim, body):
         raise
 
 
+def _local_mixer_no_dispatch_preimage(rows, identity):
+    """Local callback absence, never a fabricated provider/controller response."""
+    from modules.telemetry.rootline_mixer_reservations import _canonical, _body, _IMMUTABLE
+    from modules.telemetry.rootline_command_acceptance import command_execution
+    if any(not isinstance(r, dict) for r in rows):
+        return None
+    matching = [r for r in rows if r.get("execution_id") == identity]
+    claims = [r for r in matching if r.get("action") == "claim_auxiliary_before_on"]
+    outcomes = [r for r in matching if r.get("action") == "record_auxiliary_on_outcome"]
+    if len(claims) != 1 or len(outcomes) != 1:
+        return None
+    claim, outcome = claims[0], outcomes[0]
+    on = outcome.get("on_outcome")
+    if not isinstance(on, dict):
+        return None
+    if (not command_execution(claim) or claim.get("auxiliary_device_id") != "FERTILIZER-MIXER-CH2"
+            or claim.get("device_id") != "100204d497" or type(claim.get("channel")) is not int
+            or claim["channel"] != 2 or claim.get("device_type") != "fertilizer_mixer"
+            or claim.get("state") != "claimed" or type(claim.get("on_attempts")) is not int or claim.get("on_attempts") != 0
+            or not claim.get("provider_capacity_permit")
+            or on.get("status") != "managed_start_ownership_retired"
+            or on.get("accepted_unambiguous") is not False
+            or (on.get("provider_command_attempted") is not None and on.get("provider_command_attempted") is not False)
+            or set(on) - {"status", "accepted_unambiguous", "provider_command_attempted"}):
+        return None
+    allowed = {"claim_auxiliary_before_on", "record_auxiliary_on_outcome",
+        "record_auxiliary_eligibility", "claim_auxiliary_off_attempt", "record_auxiliary_off_outcome",
+        "contain_auxiliary_device", "record_notification_delivery", "record_execution_not_dispatched"}
+    for row in matching:
+        if (row.get("action") not in allowed
+                or row.get("manual_off_active") is True or row.get("manual_isolation_active") is True
+                or row.get("command_on_receipt") is not None
+                or any(k in row and row[k] != claim.get(k) for k in _IMMUTABLE)
+                or (not _canonical(row) and (row.get("action") != "contain_auxiliary_device"
+                    or row.get("event_id") != _event_id(row["action"],
+                        {**_body(row), "action":claim["action"], "event_id":claim["event_id"]})))):
+            return None
+    off_claims = [r for r in matching if r.get("action") == "claim_auxiliary_off_attempt"]
+    attempts = [r.get("attempt") for r in off_claims]
+    if any(type(n) is not int or n < 1 for n in attempts) or len(set(attempts)) != len(attempts):
+        return None
+    for row in matching:
+        if row.get("action") == "record_auxiliary_off_outcome":
+            if type(row.get("attempt")) is not int or row["attempt"] not in attempts:
+                return None
+    # Late results of already claimed OFF attempts cannot cause an ON. Their
+    # exact canonical binding remains checked above; new OFF claims/holds do
+    # change the retirement preimage and retain ownership.
+    # Every provider callback requires a committed claim_auxiliary_dispatch.
+    # That action is deliberately absent from the allowlist, including replay.
+    return claim, outcome
+
+
+def _verified_local_mixer_no_dispatch(item, rows):
+    from modules.telemetry.rootline_command_acceptance import command_confirmed, digest, moment
+    proof = _local_mixer_no_dispatch_preimage(rows, item.get("execution_id"))
+    if proof is None:
+        return False
+    claim, outcome = proof
+    prior = item.get("prior_confirmed_terminal") or {}
+    session = claim.get("mixer_session") or {}
+    if not isinstance(prior, dict) or not isinstance(session, dict):
+        return False
+    at = moment(item.get("retired_at")); claimed = moment(claim.get("claimed_at"))
+    prior_receipt = prior.get("command_off_receipt")
+    if not isinstance(prior_receipt, dict):
+        return False
+    stopped = moment(prior_receipt.get("accepted_at"))
+    related = [r for r in rows if r.get("execution_id") == claim["execution_id"]]
+    return (item.get("action") == "record_execution_not_dispatched"
+        and item.get("event_id") == _event_id("record_execution_not_dispatched", item)
+        and item.get("not_dispatched_verified") is True and item.get("shutdown_verified") is False
+        and item.get("objective_satisfied") is False and type(item.get("accounted_mixing_seconds")) is int and item.get("accounted_mixing_seconds") == 0
+        and item.get("claim_sha256") == _event_digest(claim)
+        and item.get("outcome_sha256") == _event_digest(outcome)
+        and item.get("claim_event_id") == claim.get("event_id")
+        and item.get("outcome_event_id") == outcome.get("event_id")
+        and prior.get("execution_id") == session.get("predecessor_execution_id")
+        and prior.get("event_id") == session.get("predecessor_terminal_event_id")
+        and digest(prior) == session.get("predecessor_terminal_sha256")
+        and prior.get("device_id") == claim.get("device_id") and prior.get("channel") == claim.get("channel")
+        and _terminal_closes_active(prior, auxiliary=True)
+        and command_confirmed(prior.get("command_off_receipt"), prior, "OFF")
+        and all(t is not None for t in (stopped, claimed, at)) and stopped <= claimed <= at
+        and item in related
+        and item.get("retired_history_sha256") == _event_digest(sorted(
+            [r for r in related if r.get("action") not in {"record_notification_delivery", "record_auxiliary_eligibility", "record_auxiliary_off_outcome", "record_execution_not_dispatched"}],
+            key=lambda r:r["event_id"]))
+        and len([r for r in related if r.get("action") == "record_execution_not_dispatched"]) == 1)
+
+
 def _no_send_preimage(rows, execution_id):
+    local = _local_mixer_no_dispatch_preimage(rows, execution_id)
+    if local is not None:
+        return local
     matching = [row for row in rows if row.get("execution_id") == execution_id]
     claims = [row for row in matching if row.get("action") in {
         "claim_before_on", "claim_auxiliary_before_on", "claim_borehole_before_on"}]
@@ -1258,6 +1352,8 @@ def _no_send_preimage(rows, execution_id):
 
 def _verified_not_dispatched(item, rows):
     from datetime import timedelta
+    if isinstance(item, dict) and item.get("terminal_contract") == "rootline_local_mixer_no_dispatch.v1":
+        return _verified_local_mixer_no_dispatch(item, rows)
     if isinstance(item, dict) and item.get("terminal_contract") == "rootline_controller_no_send.v1":
         proof = _controller_no_send_preimage(rows, item.get("execution_id"))
         if proof is None:
@@ -1340,6 +1436,33 @@ def _retire_controller_not_sent(body):
         if existing:
             return {"success": True, "created": False, "execution": existing}
         preimage = _controller_no_send_preimage(rows, body.get("execution_id"))
+        local = _local_mixer_no_dispatch_preimage(rows, body.get("execution_id")) if preimage is None else None
+        if local is not None:
+            from modules.telemetry.rootline_mixer_reservations import closed_command_session, closed_recovered_command_session
+            claim, outcome = local
+            session = claim.get("mixer_session")
+            if not isinstance(session, dict):
+                return {"success":False,"created":False,"status":"local_no_dispatch_session_unproven"}
+            prior_rows = _managed_edge_rows(cursor, session.get("predecessor_execution_id"))
+            cursor.execute("select clock_timestamp()")
+            now = cursor.fetchone()[0]
+            closed = closed_command_session(prior_rows, now=now) or closed_recovered_command_session(prior_rows, now=now)
+            if closed is None:
+                return {"success":False,"created":False,"status":"local_no_dispatch_prior_off_unproven"}
+            retired = {**claim, **_no_send_binding(claim, outcome), "state":"NotDispatched",
+                "terminal_contract":"rootline_local_mixer_no_dispatch.v1", "not_dispatched_verified":True,
+                "shutdown_verified":False,"physical_state":"Unverified","objective_satisfied":False,
+                "accounted_mixing_seconds":0,"retired_at":now.isoformat(),
+                "prior_confirmed_terminal":closed["terminal"],
+                "retired_history_sha256":_event_digest(sorted(
+                    [r for r in rows if r.get("action") not in {"record_notification_delivery", "record_auxiliary_eligibility", "record_auxiliary_off_outcome"}],
+                    key=lambda r:r["event_id"]))}
+            retired["event_id"] = _event_id("record_execution_not_dispatched", retired)
+            retired["action"] = "record_execution_not_dispatched"
+            if not _verified_local_mixer_no_dispatch(retired, rows+[retired]):
+                return {"success":False,"created":False,"status":"local_no_dispatch_binding_unproven"}
+            saved = _insert_managed_event(cursor, "record_execution_not_dispatched", retired)
+            return {**saved,"execution":_stored_event_body("record_execution_not_dispatched",retired,saved["event_id"])}
         if preimage is None:
             return {"success": False, "created": False, "status": "controller_no_send_unproven"}
         claim, outcome = preimage
@@ -1503,7 +1626,7 @@ def _claim_eskom_command(body):
     decision=body.get("decision") or {}; previous=body.get("previous_readback") or {}
     if (key != "ifttt_smartlife:smartlife_owner_account:"+device+":1"
             or not device or body.get("desired_state") not in {"ON","OFF"}
-            or decision.get("fresh") is not True
+            or decision.get("eskom_fresh") is not True
             or decision.get("eskom_requested_state") != body.get("desired_state")
             or previous.get("authoritative") is not True or previous.get("device_id") != device
             or previous.get("state") == body.get("desired_state")):
@@ -1608,7 +1731,7 @@ def _dispatch_eskom_command_edge(body):
             observed=datetime.fromisoformat(body["previous_readback"]["retrieved_at"].replace("Z","+00:00"))
             fresh=timedelta(0)<=current-observed<=timedelta(minutes=2)
         except (KeyError,TypeError,ValueError): fresh=False
-        if not fresh or not decision["fresh"] or decision["eskom_requested_state"]!=body.get("desired_state"):
+        if not fresh or not decision["eskom_fresh"] or decision["eskom_requested_state"]!=body.get("desired_state"):
             return {"success":False,"dispatched":False,"status":"eskom_edge_evidence_stale"}
         authority=connection.execute("""select 1 from app_private.rootline_device_registry r
             where r.device_key=%s and r.evidence_digest=%s
@@ -2489,7 +2612,9 @@ def _auxiliary_containment_state(cursor, auxiliary_id):
                 continue
             if execution_id not in histories:
                 rows = _managed_edge_rows(cursor, execution_id)
-                histories[execution_id] = (rows, closed_no_send_command_session(rows, now=now))
+                closed = closed_no_send_command_session(rows, now=now)
+                local = next((r for r in rows if r.get("terminal_contract") == "rootline_local_mixer_no_dispatch.v1" and _verified_not_dispatched(r, rows)), None)
+                histories[execution_id] = (rows, closed or ({"terminal":local} if local else None))
             rows, closed = histories[execution_id]
             if closed is not None and held in rows:
                 del pending[identity]
@@ -2643,6 +2768,10 @@ def _guarded_managed_transition(action, body):
             cursor.execute("select pg_advisory_xact_lock(%s)",(1874320911,))
             cursor.execute("select pg_advisory_xact_lock(%s)",(1874320912,))
             rows=_managed_edge_rows(cursor,body["execution_id"])
+            if (not borehole and body.get("manual_off_active") is not True
+                    and body.get("manual_isolation_active") is not True
+                    and any(_verified_not_dispatched(row, rows) for row in rows)):
+                return {"success":False,"created":False,"status":"auxiliary_execution_retired"}
             if not borehole and action == family["off"] and _auxiliary_startup_off_fenced(rows):
                 return {"success": False, "created": False, "status": "startup_recovery_off_fenced"}
             if not borehole and action == family["off"] and body.get("startup_recovery") is not None:
@@ -2884,7 +3013,7 @@ def _dispatch_managed_on_edge(body, *, borehole, irrigation=False):
             or (not borehole and (body.get("device_id")!=contract.get("device_id")
                 or body.get("channel")!=contract.get("channel")
                 or (not irrigation and body.get("device_type")!=contract.get("device_type"))))) :
-        return {"accepted_unambiguous":False,"status":"atomic_on_edge_invalid"}
+        return {"accepted_unambiguous":False,"provider_command_attempted":False,"status":"atomic_on_edge_invalid"}
     def permitted(rows):
         now=datetime.now(timezone.utc);claimed=_time(body.get("claimed_at"));deadline=_time(body.get("primary_stop_deadline"))
         from modules.telemetry.rootline_borehole_conditions import continuous_borehole
@@ -2906,11 +3035,11 @@ def _dispatch_managed_on_edge(body, *, borehole, irrigation=False):
                 return {"accepted_unambiguous": False, "provider_command_attempted": False,
                     "status": "shared_fertilizer_pump_busy"}
             if not owner_start_allowed(cursor, identity, execution=body):
-                return {"accepted_unambiguous":False,"status":"owner_automatic_start_paused"}
+                return {"accepted_unambiguous":False,"provider_command_attempted":False,"status":"owner_automatic_start_paused"}
             rows=_managed_edge_rows(cursor,body.get("execution_id"))
             if (not permitted(rows) or (body.get("contract_version") == "rootline_borehole_runtime_eligibility.v5"
                     and not _current_borehole_conditions_match(cursor, body, datetime.now(timezone.utc)))):
-                return {"accepted_unambiguous":False,"status":"managed_start_ownership_retired"}
+                return {"accepted_unambiguous":False,"provider_command_attempted":False,"status":"managed_start_ownership_retired"}
             if not _insert_managed_event(cursor,family["dispatch"],body)["created"]:
                 return {"accepted_unambiguous":False,"status":"managed_dispatch_already_consumed"}
     with connect_bounded_rootline_postgres(database_url=os.environ.get("DATABASE_URL"),read_only=False,
@@ -2922,11 +3051,11 @@ def _dispatch_managed_on_edge(body, *, borehole, irrigation=False):
                 return {"accepted_unambiguous": False, "provider_command_attempted": False,
                     "status": "shared_fertilizer_pump_busy"}
             if not owner_start_allowed(cursor, identity, execution=body):
-                return {"accepted_unambiguous":False,"status":"owner_automatic_start_paused"}
+                return {"accepted_unambiguous":False,"provider_command_attempted":False,"status":"owner_automatic_start_paused"}
             rows=_managed_edge_rows(cursor,body["execution_id"])
             if (not permitted(rows) or (body.get("contract_version") == "rootline_borehole_runtime_eligibility.v5"
                     and not _current_borehole_conditions_match(cursor, body, datetime.now(timezone.utc)))):
-                return {"accepted_unambiguous":False,"status":"managed_start_ownership_retired"}
+                return {"accepted_unambiguous":False,"provider_command_attempted":False,"status":"managed_start_ownership_retired"}
             if not borehole and not irrigation and body["device_type"]=="fertilizer_injection_valve":
                 cursor.execute("""select 1 from public.sam_live_stock_conversation_review_events claim
                     where claim.event_source=%s
@@ -2946,7 +3075,7 @@ def _dispatch_managed_on_edge(body, *, borehole, irrigation=False):
                      body.get("job_sha256"),body.get("segment_identity"),body.get("zone_id"),
                      EVENT_SOURCE,body.get("zone_execution_id")))
                 if not cursor.fetchone():
-                    return {"accepted_unambiguous":False,
+                    return {"accepted_unambiguous":False,"provider_command_attempted":False,
                         "status":"parent_edge_authority_revoked"}
             try:
                 from modules.telemetry.rootline_command_acceptance import command_execution
@@ -4283,7 +4412,7 @@ def _dispatch_auxiliary_off_edge(body):
                 return {"accepted_unambiguous": False, "provider_command_attempted": False,
                     "status": "startup_recovery_sender_retired"}
         from modules.telemetry.rootline_command_acceptance import terminal_matches_rows
-        if any(row.get("action") == _AUXILIARY_STARTUP_ABORT_ACTION or (
+        if any(_verified_not_dispatched(row, rows) or row.get("action") == _AUXILIARY_STARTUP_ABORT_ACTION or (
                 row.get("action") in {"record_auxiliary_completed", "record_auxiliary_control_pulse_stopped"}
                 and terminal_matches_rows(row, rows)) for row in rows):
             return {"accepted_unambiguous": False, "provider_command_attempted": False,
