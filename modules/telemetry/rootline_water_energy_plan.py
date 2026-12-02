@@ -1038,6 +1038,7 @@ def _read_managed_live_evidence(operating_date, database_url, now, *, pending_de
         "saved_daily_plan": loaded.get("saved_daily_plan", ({}, 200))[0],
         "fertilizer_batch_observations": managed.get("fertilizer_batch_observations") or [],
         "fertilizer_executions": managed.get("fertilizer_executions") or [],
+        "fertilizer_sequence_history": managed.get("fertilizer_sequence_history") or [],
         "fertilizer_history_complete_through": managed.get("fertilizer_history_complete_through"),
         "active_irrigation_context": managed.get("active_irrigation_context"),
         "irrigation_schedule_context": managed.get("irrigation_schedule_context"),
@@ -1684,6 +1685,13 @@ def _read_managed_device_evidence(database_url, now, *, evidence_cutoff=None, _e
     except Exception as exc:
         return {"status": UNAVAILABLE, "error_type": exc.__class__.__name__,
             "irrigation_schedule_context": {"status": "Unknown"}}
+    # Summary discovery reuses this complete ordered read before no-send filtering.
+    # Failure defers accounting only; it must not affect the active-control projection.
+    from modules.telemetry.rootline_auxiliary_management import closed_fertilizer_history
+    try:
+        sequence_history = closed_fertilizer_history(executions, operating_date=_as_za(now).date().isoformat())
+    except Exception:
+        sequence_history = []
     executions = [row for row in executions if isinstance(row, dict)]
     from modules.telemetry.rootline_irrigation_execution_store import _verified_not_dispatched
     not_dispatched = {row.get("execution_id") for row in executions
@@ -1739,6 +1747,7 @@ def _read_managed_device_evidence(database_url, now, *, evidence_cutoff=None, _e
             and batch_allowed)
     return {"status": "Available", "fertilizer_batch_observations": batch_observations,
         "fertilizer_executions": auxiliary,
+        "fertilizer_sequence_history": sequence_history,
         "fertilizer_history_complete_through": history_complete_through,
         "active_irrigation_context": context,
         "irrigation_schedule_context": _irrigation_schedule_context(executions, now=_as_za(now)),

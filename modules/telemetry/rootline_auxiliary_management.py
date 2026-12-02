@@ -342,6 +342,147 @@ def fertilizer_control_progress(context, *, now):
         "delivered_volume":"Unavailable", "nutrient_dose":"Unknown", "physical_flow_verified":False}
 
 
+
+def closed_fertilizer_history(rows, *, operating_date):
+    """Select current operating-day parent chains from an already complete read.
+
+    No discovery query or historical catch-up is introduced. Unsupported dates
+    remain unaccounted; this projection grants no equipment authority.
+    """
+    from modules.telemetry.rootline_device_registry import IRRIGATION_ZONE_IDS
+    if not isinstance(rows, list) or any(not isinstance(r, dict) or not isinstance(r.get("execution_id"), str)
+            or not isinstance(r.get("action"), str) for r in rows):
+        return []
+    parents = {r.get("execution_id") for r in rows
+        if r.get("action") == "claim_before_on" and r.get("operating_date") == operating_date
+        and r.get("zone_id") in IRRIGATION_ZONE_IDS and isinstance(r.get("execution_id"), str)}
+    children = {r.get("execution_id") for r in rows
+        if r.get("zone_execution_id") in parents and isinstance(r.get("execution_id"), str)}
+    return [r for r in rows if r.get("execution_id") in parents | children
+        or r.get("action") == "record_fertilizer_sequence_completed" and r.get("zone_execution_id") in parents]
+
+
+def closed_fertilizer_control_progress(rows, *, operating_date, zone_ids, now):
+    """Receipt-derived terminal accounting; never fresh control/flow evidence."""
+    from modules.telemetry.rootline_command_acceptance import (
+        command_confirmed, terminal_matches_rows, program_completed, moment, INJECTOR_TARGET_V2)
+    from modules.telemetry.rootline_owner_auxiliary_policy import valid_injection_policy
+    from modules.telemetry.rootline_device_registry import commissioned_irrigation_contract
+    if not isinstance(rows, list) or any(not isinstance(r, dict) or not isinstance(r.get("execution_id"), str) for r in rows):
+        return []
+    groups = {}
+    for row in rows:
+        groups.setdefault(row["execution_id"], []).append(row)
+    ignored = {"record_eligibility", "record_auxiliary_eligibility", "claim_notification", "record_notification_delivery", "record_notification_failure",
+        "record_notification_ambiguous", "record_notification_projection_rejected", "claim_notification_recovery_epoch"}
+    binding = ("device_id", "channel", "claimed_at", "primary_stop_deadline", "job_id", "job_sha256",
+        "segment_identity", "zone_id", "zone_execution_id", "auxiliary_device_id", "batch_generation",
+        "pulse_number", "phase_number", "injection_policy", "injector_target", "acceptance_mode")
+    def closed(chain, parent=False):
+        terminal_action = "record_completed" if parent else "record_auxiliary_completed"
+        claim_action = "claim_before_on" if parent else "claim_auxiliary_before_on"
+        terminals = [r for r in chain if r.get("action") == terminal_action]
+        claims = [r for r in chain if r.get("action") == claim_action]
+        if len(terminals) != 1 or len(claims) != 1:
+            return None
+        terminal = terminals[0]
+        if (not terminal_matches_rows(terminal, chain) or not program_completed(terminal)
+                or not all(command_confirmed(terminal.get("command_"+state.lower()+"_receipt"), terminal, state) for state in ("ON", "OFF"))):
+            return None
+        if any(any(r.get(k) is not None and r[k] != terminal.get(k) for k in binding) for r in chain):
+            return None
+        if any(r.get("controller_contradiction") or r.get("manual_intervention") for r in chain):
+            return None
+        allowed = ({"claim_before_on", "claim_irrigation_dispatch", "record_on_outcome", "mark_active",
+            "mark_stopping", "claim_off_attempt", "record_off_outcome", "record_completed"} if parent else
+            {"claim_auxiliary_before_on", "claim_auxiliary_dispatch", "record_auxiliary_on_outcome",
+             "mark_auxiliary_active", "claim_auxiliary_off_attempt", "record_auxiliary_off_outcome",
+             "record_auxiliary_control_pulse_stopped", "record_auxiliary_completed"})
+        if any(r.get("action") not in allowed | ignored for r in chain):
+            return None
+        index = chain.index(terminal)
+        if any(r.get("action") not in ignored for r in chain[index+1:]):
+            return None
+        on = terminal["command_on_receipt"]; off = terminal["command_off_receipt"]
+        for r in chain:
+            if (r.get("on_outcome") is not None and r["on_outcome"] != on
+                    or r.get("command_on_receipt") is not None and r["command_on_receipt"] != on
+                    or r.get("command_off_receipt") is not None and r["command_off_receipt"] != off):
+                return None
+        on_action = "record_on_outcome" if parent else "record_auxiliary_on_outcome"
+        off_action = "record_off_outcome" if parent else "record_auxiliary_off_outcome"
+        off_claim_action = "claim_off_attempt" if parent else "claim_auxiliary_off_attempt"
+        on_positions = [i for i, r in enumerate(chain) if r.get("action") == on_action and r.get("on_outcome") == on]
+        off_positions = [i for i, r in enumerate(chain) if r.get("action") == off_action and r.get("outcome") == off]
+        off_claims = [(i, r) for i, r in enumerate(chain) if r.get("action") == off_claim_action]
+        if (len(on_positions) != 1 or len(off_positions) != 1 or not off_claims
+                or not chain.index(claims[0]) < on_positions[0] < off_claims[-1][0] < off_positions[0] < index):
+            return None
+        attempt = off_claims[-1][1].get("attempt")
+        if type(attempt) is not int or attempt < 1 or off.get("idempotency_key") != terminal["execution_id"]+":OFF:"+str(attempt):
+            return None
+        start, stop, claimed = moment(on.get("accepted_at")), moment(off.get("accepted_at")), moment(terminal.get("claimed_at"))
+        return terminal if all(t is not None for t in (claimed, start, stop)) and claimed <= start < stop <= now else None
+    from modules.telemetry.rootline_irrigation_execution_store import _verified_not_dispatched
+    result = []
+    for identity, chain in groups.items():
+        claims = [r for r in chain if r.get("action") == "claim_before_on"]
+        if len(claims) != 1 or claims[0].get("operating_date") != operating_date or claims[0].get("zone_id") not in zone_ids:
+            continue
+        parent = closed(chain, True)
+        if parent is None or not all(isinstance(parent.get(k), str) and parent[k] for k in ("job_id", "job_sha256", "segment_identity")):
+            continue
+        contract = commissioned_irrigation_contract(parent["zone_id"])
+        if any(parent.get(k) != contract[k] for k in ("device_id", "channel")):
+            continue
+        child_groups = [g for g in groups.values() if any(r.get("zone_execution_id") == identity
+            and r.get("action") != "record_fertilizer_sequence_completed" for r in g)]
+        child_groups = [g for g in child_groups if not any(_verified_not_dispatched(r, rows) for r in g)]
+        children = [closed(g) for g in child_groups]
+        if not children or any(c is None for c in children):
+            continue
+        policy = children[0].get("injection_policy")
+        if not valid_injection_policy(policy) or parent["zone_id"] not in policy["zone_ids"]:
+            continue
+        count = _pulse_limit({"injection_policy": policy, "planned_runtime_seconds": parent.get("planned_runtime_seconds")})
+        if len(children) != count or any(type(c.get("pulse_number")) is not int for c in children):
+            continue
+        children.sort(key=lambda c: c["pulse_number"])
+        batch = children[0].get("batch_generation")
+        if not isinstance(batch, str) or not batch or [c["pulse_number"] for c in children] != list(range(1, count+1)):
+            continue
+        if any(c.get("injector_timing_contract") != INJECTOR_TARGET_V2
+                or c.get("auxiliary_device_id") != "FERTILIZER-INJECTION-CH1" or c.get("injection_policy") != policy
+                or c.get("batch_generation") != batch or c.get("zone_execution_id") != identity
+                or any(c.get(k) != parent.get(k) for k in ("job_id", "job_sha256", "segment_identity", "zone_id")) for c in children):
+            continue
+        parent_start = moment(parent["command_on_receipt"]["accepted_at"])
+        previous = None
+        valid = True
+        for c in children:
+            start = moment(c["command_on_receipt"]["accepted_at"])
+            stop = moment(c["command_off_receipt"]["accepted_at"])
+            phase_start = parent_start + timedelta(seconds=((c["pulse_number"]-1)//policy["pulses_per_60_minutes"])*3600)
+            if (start-phase_start < timedelta(seconds=MIN_PREFLOW_SECONDS)
+                    or previous is not None and start-previous < timedelta(seconds=MIN_PULSE_SPACING_SECONDS)):
+                valid = False
+            previous = stop
+        parent_stop = moment(parent["command_off_receipt"]["accepted_at"])
+        if not valid or parent_stop-previous < timedelta(seconds=MIN_FLUSH_SECONDS):
+            continue
+        material = {"zone_execution_id": identity, **{k: parent[k] for k in ("job_id", "job_sha256", "segment_identity")}, "batch_generation": batch}
+        summary = {**material, "execution_id": "ROOTLINE-FERTILIZER-SEQUENCE-"+_digest(material)[:24].upper(),
+            "completed": True, "status": "command_sequence_completed", "acceptance_mode": "command_accepted",
+            "completion_contract": "rootline_closed_fertilizer_sequence.v1", "pulse_count": count,
+            "command_parent_execution": parent, "completed_injection_executions": children,
+            "final_injector_off_evidence": {"observed_at": previous.isoformat(), "zone_execution_id": identity,
+                "command_execution": children[-1], "shutdown_verified": False},
+            "physical_flow_verified": False, "delivered_volume": "Unavailable", "nutrient_dose": "Unknown"}
+        if not any(r.get("action") == "record_fertilizer_sequence_completed"
+                and {k: v for k, v in r.items() if k not in {"action", "event_id"}} == summary for r in rows):
+            result.append(summary)
+    return result
+
 def auxiliary_notification_projection(*, fertilizer_included=False, batch=None,
                                       previous_batch_work_item_key=None):
     batch=batch if isinstance(batch,dict) else {}

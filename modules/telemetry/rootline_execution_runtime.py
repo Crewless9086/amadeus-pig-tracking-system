@@ -289,6 +289,16 @@ def run_rootline_managed_device_reassessment(*, environ=None, now=None,
                 {**_safe("managed_device_evidence_unavailable"), "blocks_bc": False}) from exc
         packet = {"irrigation_auxiliary_tasks": plan.get("irrigation_auxiliary_tasks") or [],
             "auxiliary_safety": {}, "auxiliary_contexts": {}}
+        from modules.telemetry.rootline_auxiliary_management import closed_fertilizer_control_progress
+        try:
+            packet["closed_fertilizer_sequences"] = closed_fertilizer_control_progress(
+                evidence.get("fertilizer_sequence_history") or [],
+                operating_date=plan.get("operating_date"),
+                zone_ids=[str(t.get("task_id") or "").removeprefix("irrigation_")
+                    for t in (plan.get("daily_program") or {}).get("base_tasks", [])], now=decision_at)
+        except Exception as exc:
+            packet["fertilizer_summary_status"] = "terminal_summary_unproven"
+            packet["fertilizer_summary_error_type"] = type(exc).__name__
         # Safety reads can consume time too. Assess the unchanged evidence at
         # the current clock; its observed timestamps and read cutoff stay intact.
         decision_at = current_decision_time(selected)

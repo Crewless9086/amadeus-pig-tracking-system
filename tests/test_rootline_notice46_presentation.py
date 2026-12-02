@@ -189,3 +189,23 @@ def test_recovered_stop_does_not_claim_ordinary_programme_completion():
     assert "first stop attempt was unconfirmed" in text
     assert "Programme completed" not in text and "scheduled run time was reached" not in text
     assert "Controller OFF confirmed" not in text
+
+
+@pytest.mark.parametrize("language,label,order", [("en", "Planned", "Planned order:"), ("af", "Beplan", "Beplande volgorde:")])
+def test_completed_results_identify_saved_times_as_planned(language, label, order):
+    value = plan()
+    value["irrigation_lifecycle"] = {row["subject"]: {
+        "contract_version": "rootline_zone_lifecycle.v1", "zone_id": row["subject"],
+        "state": "Completed", "next_action_owner": "ROOTLINE",
+        "completion_evidence": {"command_job_completed": True}}
+        for row in value["recommendations"]}
+    text = compose_daily_rootline_plan(value, language=language)
+    assert order in text
+    assert f"{label} 13h00–14h00 · 60 min" in text
+    assert ("Today's camp results" if language == "en" else "Vandag se kampresultate") in text
+    assert ("Programme completed" if language == "en" else "Program voltooi") in text
+    # A missing window must not turn its remaining planned duration into actual runtime.
+    value["recommendations"][3].pop("planned_end_at")
+    text = compose_daily_rootline_plan(value, language=language)
+    assert f"{label} 60 min" in text
+    assert "13h00–14h00" not in text

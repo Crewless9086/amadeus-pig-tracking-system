@@ -146,7 +146,9 @@ def rootline_irrigation_execution_store(action, payload):
             raise
         return connection
     result, status = record_sam_live_stock_review_event(event,
-        connect_factory=connect_for_event)
+        connect_factory=connect_for_event,
+        **({"durable_receipt": True} if action == "record_fertilizer_sequence_completed"
+            and body.get("completion_contract") == "rootline_closed_fertilizer_sequence.v1" else {}))
     if status >= 500 and str(result.get("error_type") or "") in {
             "OperationalError", "ConnectionTimeout", "PoolTimeout",
             "QueryCanceled", "QueryCanceledError", "LockNotAvailable"}:
