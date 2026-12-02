@@ -24,8 +24,8 @@ def power(**changes):
 @pytest.mark.parametrize("soc,grid,solar,battery,state", [
     (29,0,0,500,"ON"),(30,0,0,500,"ON"),(31,0,0,500,"UNCHANGED"),
     (34,0,3000,-1800,"UNCHANGED"),(35,0,3000,-1800,"OFF"),
-    (35,1800,0,-1800,"UNCHANGED"),(40,1800,500,-1800,"UNCHANGED")])
-def test_owner_grid_hysteresis_requires_actual_solar_charging(soc,grid,solar,battery,state):
+    (35,1800,0,-1800,"OFF"),(40,1800,500,-1800,"OFF")])
+def test_owner_grid_hysteresis_uses_soc_independent_of_solar_charging(soc,grid,solar,battery,state):
     result=managed_energy_decision(power(battery_soc_pct=soc,grid_power_w=grid,
         solar_power_w=solar,battery_power_w=battery),now=NOW)
     assert result["eskom_requested_state"]==state
