@@ -463,7 +463,7 @@ def test_grid_final_edge_rechecks_energy_after_waiting_for_lock(grid_store):
     g=grid_store;body=g.body(age_seconds=901)
     # Simulate the previously fresh decision retained while provider calls took
     # it beyond the 15-minute boundary. Production SQL reevaluates raw evidence.
-    body["decision"]={**body["decision"],"fresh":True,"eskom_requested_state":"ON"}
+    body["decision"]={**body["decision"],"fresh":True,"eskom_fresh":True,"eskom_requested_state":"ON"}
     assert g.store("claim_eskom_before_command",body)["created"]
     result=g.store("dispatch_eskom_command_edge",{**body,"dispatch":lambda:pytest.fail("stale edge cannot send")})
     assert not result["dispatched"] and result["status"]=="eskom_edge_evidence_stale"

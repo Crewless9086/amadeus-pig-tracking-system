@@ -301,14 +301,14 @@ def test_sunshine_does_not_enable_ac_backup_in_legacy_or_continuous_mode():
     assert result['continuous_borehole_eligible'] is False
 
 
-def test_direction_materially_controls_integrated_eskom_strategy_without_weakening_floor():
+def test_direction_context_preserved_with_soc_only_eskom_without_weakening_floor():
     power={'observed_at':NOW.isoformat(),'solar_power_w':1000,'battery_soc_pct':35,
         'grid_power_w':0,'load_power_w':500}
     charging=managed_energy_decision({**power,'battery_power_w':-300,'battery_state':'charging'},now=NOW)
     discharging=managed_energy_decision({**power,'battery_power_w':300,'battery_state':'discharging'},now=NOW)
     assert charging['continuous_borehole_eligible'] and discharging['continuous_borehole_eligible']
     assert charging['borehole_energy_context']['eskom_requested_state']=='OFF'
-    assert discharging['borehole_energy_context']['eskom_requested_state']=='UNCHANGED'
+    assert discharging['borehole_energy_context']['eskom_requested_state']=='OFF'
     assert charging['borehole_energy_context']['backup_strategy']=='battery_charging_above_floor'
     assert discharging['borehole_energy_context']['backup_strategy']=='battery_discharging_above_floor'
     floor=managed_energy_decision({**power,'battery_soc_pct':30,'battery_power_w':-300,'battery_state':'charging'},now=NOW)

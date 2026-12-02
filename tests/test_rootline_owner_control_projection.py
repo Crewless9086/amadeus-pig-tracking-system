@@ -300,3 +300,8 @@ def test_typed_report_event_summary_never_claims_controller_minutes():
         assert result["summary"].startswith("Home Assistant reported")
         assert "controller" not in result["summary"].lower()
         assert "Home Assistant report" in result["state_basis"]
+
+
+def test_eskom_next_action_describes_soc_only_owner_policy():
+    from modules.telemetry.rootline_owner_control_projection import project_next_action
+    assert project_next_action('eskom','eskom',{}, {}, NOW)=='Respond to battery level'

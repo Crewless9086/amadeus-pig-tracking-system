@@ -1133,3 +1133,21 @@ threshold, schedule, duration, IFTTT or controller firmware change.
 When the reported path is selected, retain native local-link incidents in history
 without sending them as controller-offline alerts. Actual selected-path command
 failures and uncertain shutdown notifications remain active.
+
+
+## Owner-approved SOC-only Eskom policy — 2 December 2026
+
+Charl explicitly removes the solar-recovery condition. Request grid ON at or
+below30% battery SOC and OFF at or above35%; retain state between the thresholds.
+These remain owner-editable through the existing irrigation controls. Both the
+automatic policy and an owner OFF request use fresh, nonconflicting valid SOC;
+solar, load, grid power and battery charging direction are not prerequisites.
+Stale or invalid SOC still holds a new transition. Existing explicit owner ON,
+commissioned device/switch identity, replay and authoritative switch confirmation
+remain unchanged. The legacy commissioned policy tag is retained as historical
+identity evidence; it does not reinstate the superseded solar condition. No new
+device commissioning or database rewrite is required by this policy successor.
+
+This supersedes the earlier solar-dependent Eskom OFF descriptions in this file.
+It does not alter borehole energy rules, mixer reserve, irrigation schedules or
+injector timing. Existing equipment shutdown duties remain owned.

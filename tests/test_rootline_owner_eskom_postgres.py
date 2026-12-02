@@ -67,3 +67,19 @@ def test_already_on_grid_request_consumed_only_for_fresh_readback(grid,age,accep
         assert result['hardware_commands']==0
         assert controls.satisfy_owner_eskom_request(payload,database_url=url)['success'] is False
         assert len(controls.load_runtime_owner_controls(url)['consumed'])==1
+
+
+@pytest.mark.parametrize('kind,soc,desired,previous', [('run',30,'ON','OFF'),('stop',35,'OFF','ON')])
+def test_soc_only_real_claim_and_dispatch_without_ancillary_power(grid,kind,soc,desired,previous):
+    url,_,_=grid
+    request,claim=queued(grid,kind)
+    claim['power_evidence']={'observed_at':datetime.now(timezone.utc).isoformat(),'battery_soc_pct':soc}
+    claim['desired_state']=desired
+    claim['previous_readback']['state']=previous
+    assert store._claim_eskom_command(claim)['created']
+    sent=[]
+    result=store._dispatch_eskom_command_edge({**claim,'dispatch':lambda:sent.append(desired) or {'accepted_unambiguous':True}})
+    assert result['dispatched'],result
+    assert sent==[desired]
+    assert not store._dispatch_eskom_command_edge({**claim,'dispatch':lambda:sent.append(desired)})['dispatched']
+    assert sent==[desired]

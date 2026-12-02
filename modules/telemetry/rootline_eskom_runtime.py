@@ -84,6 +84,8 @@ def run_eskom_cycle(*, power, configuration, canonical, store, now=None,
         and (owner_configured or (record.get("independent_physical_identity_proven") is True
             and record.get("independent_electrical_protection_proven") is True))
         and bool(str(record.get("manual_isolation") or "").strip())
+        # Preserve the commissioned identity tag; effective switching policy is
+        # the owner-approved SOC-only successor, not this historical label.
         and envelope.get("eskom_policy")=="owner_30_on_35_solar_recovery_off"
         and envelope.get("switch_code")==config.get("ROOTLINE_ESKOM_SWITCH_CODE"))
     if not configured or not bound:
@@ -177,7 +179,7 @@ def run_eskom_cycle(*, power, configuration, canonical, store, now=None,
             # Recheck after provider latency and lock acquisition, not against
             # the clock captured at the beginning of this worker cycle.
             edge=managed_energy_decision(power,now=clock(),owner_controls=owner_controls,owner_request=owner_request)
-            if not edge["fresh"] or edge["eskom_requested_state"]!=desired:
+            if not edge["eskom_fresh"] or edge["eskom_requested_state"]!=desired:
                 return {"accepted_unambiguous":False,"command_not_sent":True}
             commands=1
             try: return sender(desired,identity)

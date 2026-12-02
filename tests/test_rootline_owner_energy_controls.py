@@ -26,13 +26,13 @@ def test_borehole_thresholds_reach_actual_energy_decision():
     assert not managed_energy_decision(packet, now=NOW, owner_controls=controls("borehole", solar_proxy_w=1800, battery_floor_pct=45))["continuous_borehole_eligible"]
 
 
-def test_eskom_thresholds_reach_actual_decision_and_keep_solar_recovery():
+def test_eskom_thresholds_reach_actual_soc_only_decision():
     packet = power(battery_soc_pct=40)
-    assert managed_energy_decision(packet, now=NOW)["eskom_requested_state"] == "UNCHANGED"
+    assert managed_energy_decision(packet, now=NOW)["eskom_requested_state"] == "OFF"
     changed = controls("eskom", on_soc_pct=45, off_soc_pct=50)
     assert managed_energy_decision(packet, now=NOW, owner_controls=changed)["eskom_requested_state"] == "ON"
     grid_only = power(battery_soc_pct=60, grid_power_w=2000, battery_power_w=-1000, battery_state="charging")
-    assert managed_energy_decision(grid_only, now=NOW, owner_controls=changed)["eskom_requested_state"] == "UNCHANGED"
+    assert managed_energy_decision(grid_only, now=NOW, owner_controls=changed)["eskom_requested_state"] == "OFF"
     solar = power(battery_soc_pct=50, solar_power_w=3000, battery_power_w=-2000, battery_state="charging")
     assert managed_energy_decision(solar, now=NOW, owner_controls=changed)["eskom_requested_state"] == "OFF"
 
@@ -119,3 +119,19 @@ def test_already_on_manual_grid_request_is_satisfied_without_send():
     assert result["status"] == "eskom_owner_request_satisfied"
     assert satisfied[0]["owner_request_id"] == "owner-request-44"
     assert switch.calls == []
+
+
+@pytest.mark.parametrize('soc,expected', [(0,'ON'),(30,'ON'),(30.1,'UNCHANGED'),(34.9,'UNCHANGED'),(35,'OFF'),(100,'OFF')])
+def test_eskom_soc_only_hysteresis_with_missing_ancillary_power(soc,expected):
+    from modules.telemetry.rootline_energy_policy import managed_energy_decision
+    result=managed_energy_decision({'observed_at':NOW.isoformat(),'battery_soc_pct':soc},now=NOW)
+    assert result['eskom_fresh'] is True
+    assert result['fresh'] is False
+    assert result['eskom_requested_state']==expected
+
+@pytest.mark.parametrize('extra', [{'conflicting':True},{'battery_soc_pct':101},{'battery_soc_pct':None},{'battery_soc_pct':True},{'battery_soc_pct':False},{'observed_at':'2000-01-01T00:00:00+00:00'}])
+def test_eskom_soc_only_still_rejects_invalid_or_stale_evidence(extra):
+    from modules.telemetry.rootline_energy_policy import managed_energy_decision
+    result=managed_energy_decision({'observed_at':NOW.isoformat(),'battery_soc_pct':35,**extra},now=NOW)
+    assert result['eskom_fresh'] is False
+    assert result['eskom_requested_state']=='UNCHANGED'

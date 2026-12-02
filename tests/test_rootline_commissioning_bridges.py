@@ -336,10 +336,10 @@ def test_actual_spine_profile_drives_grid_hysteresis_without_timer_or_physical_f
         "grid_power_w": 0, "load_power_w": 1000, "battery_power_w": 1000, "battery_state": "discharging"}
     assert run(power)["status"] == "eskom_state_verified"
     assert run({**power, "battery_soc_pct": 35, "grid_power_w": 3000,
-        "battery_power_w": -2000, "battery_state": "charging"})["hardware_commands"] == 0
-    assert state[0] == "ON"
+        "battery_power_w": -2000, "battery_state": "charging"})["hardware_commands"] == 1
+    assert state[0] == "OFF"
     assert run({**power, "battery_soc_pct": 35, "solar_power_w": 3000,
-        "battery_power_w": -2000, "battery_state": "charging"})["status"] == "eskom_state_verified"
+        "battery_power_w": -2000, "battery_state": "charging"})["status"] == "eskom_current_state_retained"
     assert commands == ["ON", "OFF"]
 
 
