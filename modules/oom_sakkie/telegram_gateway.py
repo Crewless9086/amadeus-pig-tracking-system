@@ -2159,13 +2159,37 @@ def handle_rootline_reassessment_trigger(payload, headers=None, environ=None, *,
                     "next_action_owner": "ROOTLINE", "next_trigger": "next_authenticated_minute"}
             return None
 
+        def short_duty_transition_reports(supervision):
+            # Report current canonical edges only when the entire existing work
+            # allowance fits before the owned stop. Never spend its OFF reserve.
+            from modules.telemetry.rootline_command_acceptance import command_stop_deadline
+            from modules.telemetry.rootline_cycle_budget import REPORT_MINIMUM_SECONDS
+            try:
+                raw = supervision.get("short_auxiliary_stop_deadline")
+                execution = (supervision.get("short_auxiliary_result") or {}).get("execution")
+                deadline = (datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+                    if raw else command_stop_deadline(execution) if isinstance(execution, dict) else None)
+                if deadline is None or deadline.tzinfo is None:
+                    return supervision
+                allowance = remaining_seconds(minimum=REPORT_MINIMUM_SECONDS)
+                if (deadline-parent_clock()).total_seconds() <= allowance:
+                    return supervision
+                with parent_optional_budget():
+                    return transition_reports(supervision)
+            except RootlineCycleDeadlineExceeded:
+                return supervision
+            except (ValueError, TypeError, AttributeError):
+                return supervision
+
         def invoke_safety_only():
             supervision = supervise()
             if supervision.get("short_auxiliary_duty_owned") is True:
+                supervision = short_duty_transition_reports(supervision)
                 return {**supervision, "status": "scheduled_rootline_short_duty_owned",
                     "report_work_due": False, "next_action_owner": "ROOTLINE",
                     "next_trigger": "next_authenticated_minute"}
             if supervision.get("short_auxiliary_optional_deferred") is True:
+                supervision = short_duty_transition_reports(supervision)
                 return {**supervision, "status": "scheduled_rootline_short_duty_supervised",
                     "report_work_due": False, "plan_delivery_status": "short_duty_reporting_deferred",
                     "report_effects_unknown": False, "next_action_owner": "ROOTLINE",
@@ -2199,11 +2223,13 @@ def handle_rootline_reassessment_trigger(payload, headers=None, environ=None, *,
             nonlocal current_plan_result
             supervision = supervise(report_recovery=report_recovery)
             if supervision.get("short_auxiliary_duty_owned") is True:
+                supervision = short_duty_transition_reports(supervision)
                 return {**supervision, "status": "scheduled_rootline_short_duty_owned",
                     "report_work_due": True, "plan_delivery_status": "owned_short_duty_reporting_deferred",
                     "report_effects_unknown": False, "next_action_owner": "ROOTLINE",
                     "next_trigger": "next_authenticated_minute"}
             if supervision.get("short_auxiliary_optional_deferred") is True:
+                supervision = short_duty_transition_reports(supervision)
                 return {**supervision, "status": "scheduled_rootline_short_duty_supervised",
                     "report_work_due": True, "plan_delivery_status": "short_duty_reporting_deferred",
                     "report_effects_unknown": False, "next_action_owner": "ROOTLINE",

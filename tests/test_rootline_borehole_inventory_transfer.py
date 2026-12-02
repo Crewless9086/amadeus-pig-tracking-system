@@ -64,7 +64,7 @@ def test_closed_newest_falls_back_to_older_unresolved(db):
     add(db,[event('old'),event('new'),completion('new')])
     original,_=run(db,False); candidate,calls=run(db,True)
     assert candidate==original and candidate[1]['execution_id']=='old'
-    assert len(calls)==2
+    assert len(calls)==3
 
 
 @pytest.mark.parametrize('body',[None,[],False,2,'bad',
@@ -160,3 +160,110 @@ def test_wide_history_transfer_and_plan_measurement(db,tmp_path):
         'full_rows':len(full),'selected_rows':len(selected),'full_json_bytes':full_bytes,
         'selected_json_bytes':narrow_bytes,'full_client_seconds':old_seconds,
         'selected_client_seconds':new_seconds,'candidate_explain':plan},indent=2))
+
+@pytest.mark.parametrize('special', [
+    {'action':'record_borehole_aborted'},
+    {'action':'record_execution_not_dispatched'},
+    {'terminal_contract':'unknown'},
+])
+def test_compact_keeps_entire_complex_group(db,special):
+    add(db,[event('complex',details={'preserve':'whole'}),
+            event('complex',**special),event('closed'),completion('closed')])
+    with connection() as c:
+        compact=c.execute(db.query(es._BOREHOLE_IDLE_SQL),
+            (es.EVENT_SOURCE,sorted(es._BOREHOLE_STATE_ACTIONS))).fetchall()
+    assert any(row[1].get('details')=={'preserve':'whole'} for row in compact)
+    assert run(db,True)[0]==run(db,False)[0]
+
+
+@pytest.mark.parametrize('bad', [[], 'invalid', 7, True])
+def test_malformed_completion_before_valid_keeps_exception(db,bad):
+    invalid=completion('older'); invalid['canonical_completion_evidence']=bad
+    add(db,[event('older'),completion('older'),invalid,event('closed'),completion('closed')])
+    assert run(db,True)[0]==run(db,False)[0]
+
+
+def test_all_closed_wide_history_compact_idle_equivalence(db):
+    ballast='x'*18000
+    rows=[]
+    for n in range(581):
+        identity='closed-'+str(n)
+        rows.extend([event(identity,details=ballast),{**completion(identity),'details':ballast}])
+    add(db,rows)
+    assert run(db,True)[0]==run(db,False)[0]==('value',None)
+    with connection() as c:
+        compact=c.execute(db.query(es._BOREHOLE_IDLE_SQL),
+            (es.EVENT_SOURCE,sorted(es._BOREHOLE_STATE_ACTIONS))).fetchall()
+    assert len(compact)==1162
+    assert len(json.dumps(compact).encode()) < len(json.dumps(rows).encode())/20
+    assert all('details' not in row[1] for row in compact)
+
+
+def test_concurrent_new_open_before_compact_is_not_lost(db):
+    add(db,[event('closed'),completion('closed')])
+    class Cursor:
+        def __init__(self,c): self.c=c; self.count=0
+        def execute(self,q,p):
+            self.count+=1
+            if self.count==2:
+                db.add([('new-open',NOW+timedelta(days=1),{'rootline_execution':event('new-open',details='full')})])
+            self.c.execute(db.query(q),p)
+        def fetchall(self): return self.c.fetchall()
+    with connection() as c:
+        result=es._load_active_borehole(Cursor(c.cursor()))
+    assert result['execution_id']=='new-open' and result['details']=='full'
+
+
+def command_completion(identity):
+    from tests.test_rootline_ha_reported_confirmation import borehole_receipt
+    value=event(identity,'record_borehole_completed',acceptance_mode='command_accepted',
+        device_id='1002851416',channel=1,claimed_at=NOW.isoformat(),
+        command_duty_closed=True,shutdown_verified=False)
+    value['command_off_receipt']=borehole_receipt(value,'OFF',at=NOW+timedelta(seconds=600))
+    assert es._verified_borehole_completion(value)
+    return value
+
+
+def test_wide_command_history_compact_idle_equivalence(db):
+    rows=[]
+    for n in range(600):
+        identity='command-'+str(n)
+        rows.extend([event(identity,acceptance_mode='command_accepted',details='x'*18000),
+            {**command_completion(identity),'details':'x'*18000}])
+    add(db,rows)
+    assert run(db,True)[0]==run(db,False)[0]==('value',None)
+    with connection() as c:
+        compact=c.execute(db.query(es._BOREHOLE_IDLE_SQL),
+            (es.EVENT_SOURCE,sorted(es._BOREHOLE_STATE_ACTIONS))).fetchall()
+    assert len(compact)==1200
+    assert len(json.dumps(compact).encode()) < len(json.dumps(rows).encode())/10
+    completions=[r[1] for r in compact if r[1]['action']=='record_borehole_completed']
+    assert all(es._verified_borehole_completion(r) for r in completions)
+    assert completions[0]['command_off_receipt']==rows[-1]['command_off_receipt']
+
+
+@pytest.mark.parametrize('field,value',[
+    ('channel',True),('device_id','wrong'),('claimed_at','invalid'),
+    ('command_duty_closed',1),('shutdown_verified',True),
+    ('acceptance_mode','invalid'),('command_off_receipt',[]),
+])
+def test_command_completion_mutation_preserves_full_reducer(db,field,value):
+    broken=command_completion('older');broken[field]=value
+    add(db,[event('older'),broken,event('newest'),command_completion('newest')])
+    assert run(db,True)[0]==run(db,False)[0]
+
+
+
+@pytest.mark.parametrize('mutation',['digest','retained','attempt','unknown_receipt_key'])
+def test_corrupt_full_off_receipt_cannot_be_hidden_by_compaction(db,mutation):
+    from tests.test_rootline_ha_reported_confirmation import seal
+    broken=command_completion('older');receipt=broken['command_off_receipt']
+    if mutation=='digest': receipt['receipt_sha256']='0'*64
+    elif mutation=='retained':
+        receipt['reported_confirmation']['mqtt_retained']=True;seal(receipt)
+    elif mutation=='attempt':
+        receipt['reported_confirmation']['attempt_id']='other:OFF:1';seal(receipt)
+    else: receipt['extra_field']='changes canonical hash'
+    add(db,[event('older'),broken,event('newest'),command_completion('newest')])
+    actual,_=run(db,True);expected,_=run(db,False)
+    assert actual==expected and actual[1]['execution_id']=='older'
