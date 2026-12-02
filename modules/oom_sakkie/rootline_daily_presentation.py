@@ -194,7 +194,7 @@ def compose_daily_rootline_plan(result: Mapping[str, Any], *, language="en") -> 
             return None
     if planned and all(planned_time(row) is not None for row in planned):
         planned.sort(key=planned_time)
-        lines.append(("Volgorde: " if af else "Order: ")+" → ".join(html.escape(row["subject"][0]) for row in planned))
+        lines.append(("Beplande volgorde: " if af else "Planned order: ")+" → ".join(html.escape(row["subject"][0]) for row in planned))
     ordered_zones = [row["subject"] for row in sorted(planned, key=lambda row: (planned_time(row) is None, planned_time(row) or datetime.max.replace(tzinfo=timezone.utc)))]
     ordered_zones += [zone for zone in IRRIGATION_ZONE_IDS if zone not in ordered_zones]
     for zone in ordered_zones:
@@ -203,10 +203,11 @@ def compose_daily_rootline_plan(result: Mapping[str, Any], *, language="en") -> 
         decision = decisions[zone]
         icon = "✅" if decision in {"Programme completed", "Program voltooi"} else "•"
         window = _planned_window(row)
-        suffix = f" · {html.escape(window)}" if window else ""
+        planned_label = "Beplan" if af else "Planned"
+        suffix = f" · {planned_label} {html.escape(window)}" if window else ""
         minutes = row.get("planned_duration_minutes")
         if isinstance(minutes, (int, float)) and not isinstance(minutes, bool) and minutes > 0:
-            suffix += f" · {minutes:g} min"
+            suffix += f" · {minutes:g} min" if window else f" · {planned_label} {minutes:g} min"
         lines.append(f"{icon} <b>{label}:</b> {html.escape(decision)}{suffix}")
     for identity, label in (("fertilizer_mixing", "Menger" if af else "Mixer"),
             ("fertilizer_injection", "Inspuiting" if af else "Injection"), ("borehole", "Borehole")):

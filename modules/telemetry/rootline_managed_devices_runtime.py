@@ -392,6 +392,22 @@ def _run_rootline_managed_device_cycle(*, evidence, transport, environ=None,
             refresh_safety()
     if planning_failure is not None:
         return _combined(outcomes + [planning_failure], "managed_device_evidence_unavailable")
+    # Accounting only: consume an already loaded packet after mandatory safety.
+    # No evidence refresh or device read is introduced when admission is deferred.
+    packet = evidence if isinstance(evidence, dict) else {}
+    for progress in packet.get("closed_fertilizer_sequences") or []:
+        try:
+            remaining_seconds()
+            saved = store("record_fertilizer_sequence_completed", progress)
+            if not isinstance(saved, dict) or saved.get("success") is not True:
+                raise ValueError("fertilizer_sequence_persistence_unproven")
+            if saved.get("created") is True:
+                outcomes.append({**_safe("fertilizer_controller_sequence_completed", blocks_bc=False),
+                    "writes_farm_data": True, "fertilizer_control_progress": progress})
+        except Exception as exc:
+            outcomes.append({**_safe("fertilizer_sequence_persistence_unproven", blocks_bc=False),
+                "success": False, "error_type": type(exc).__name__})
+            break
     if not allow_new_starts and not allow_borehole_starts:
         return _combined(outcomes, "no_active_managed_device")
     if (not pending and not needs_evidence

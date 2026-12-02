@@ -199,3 +199,23 @@ def test_empty_pending_but_evidence_needed_keeps_expired_planning_hold(monkeypat
     assert result["success"] is False and "managed_device_cycle_deadline_deferred" in statuses(result)
     assert s.evidence_reads == 0
     assert len([name for name, _ in s.events if name == "load_active_borehole"]) == 2
+
+
+@pytest.mark.parametrize("failure", [False, True])
+def test_closed_summary_uses_loaded_packet_when_new_starts_disabled(monkeypatch, failure):
+    s = Scenario(monkeypatch); s.expire = False
+    original = s.store
+    def store(action, body):
+        if action == "record_fertilizer_sequence_completed" and failure:
+            s.events.append((action, s.clock.elapsed))
+            raise RuntimeError("synthetic persistence failure")
+        return original(action, body)
+    s.store = store
+    result = s.run({"closed_fertilizer_sequences": [{"completed": True, "execution_id": "SEQUENCE"}]},
+        factory=False, allow_new=False, allow_borehole=False)
+    assert s.evidence_reads == 0
+    names = [name for name, _ in s.events]
+    assert names.count("record_fertilizer_sequence_completed") == 1
+    assert names.index("recover") < names.index("record_fertilizer_sequence_completed")
+    assert not result.get("blocks_bc")
+    assert ("fertilizer_sequence_persistence_unproven" if failure else "fertilizer_controller_sequence_completed") in statuses(result)
