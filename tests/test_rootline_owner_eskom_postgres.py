@@ -83,3 +83,32 @@ def test_soc_only_real_claim_and_dispatch_without_ancillary_power(grid,kind,soc,
     assert sent==[desired]
     assert not store._dispatch_eskom_command_edge({**claim,'dispatch':lambda:sent.append(desired)})['dispatched']
     assert sent==[desired]
+
+
+@pytest.mark.parametrize("pause_at",["claim","first_sender","final_sender",None])
+def test_off_only_lane_rechecks_own_mode_under_canonical_locks(grid,monkeypatch,pause_at):
+    url,device,key=grid;now=datetime.now(timezone.utc)
+    power={"observed_at":now.isoformat(),"battery_soc_pct":90}
+    claim={"execution_id":"isolated-off-only-"+uuid.uuid4().hex,"device_id":device,"device_key":key,
+        "baseline_sha256":"a"*64,"desired_state":"OFF","automatic_off_only":True,
+        "decision":managed_energy_decision(power,now=now),"power_evidence":power,
+        "previous_readback":{"authoritative":True,"device_id":device,"state":"ON","retrieved_at":now.isoformat()},
+        "expected_transition_id":None,"owner_request_id":None,"claimed_at":now.isoformat()}
+    def pause():
+        preview_apply(url,settings_request(url,device="eskom",mode="paused",scope="today",fields={"on_soc_pct":30,"off_soc_pct":35},key="preview-off-pause"),key="apply-off-pause")
+    if pause_at=="claim":
+        pause();assert not store._claim_eskom_command(claim)["created"];return
+    assert store._claim_eskom_command(claim)["created"]
+    if pause_at=="first_sender":pause()
+    if pause_at=="final_sender":
+        original=store._eskom_locked_events
+        calls=[]
+        def reservation(connection,body):
+            calls.append(True)
+            if len(calls)==2:pause()
+            return original(connection,body)
+        monkeypatch.setattr(store,"_eskom_locked_events",reservation)
+    sent=[]
+    result=store._dispatch_eskom_command_edge({**claim,"dispatch":lambda:sent.append("OFF") or {"accepted_unambiguous":True}})
+    assert result["dispatched"] is (pause_at is None)
+    assert sent==(["OFF"] if pause_at is None else [])

@@ -213,6 +213,8 @@ class HomeAssistantTests(unittest.TestCase):
         self.assertTrue(result["provider_command_attempted"])
         self.assertEqual(len([c for c in calls if c[0] == "rootline_observer/command"]), 1)
         self.assertNotIn("secret", repr(result))
+        self.assertEqual(result["diagnostic"]["phase"], "command_request")
+        self.assertEqual(result["diagnostic"]["category"], "timeout")
         self.assertEqual((calls[-1][1]["device_id"], calls[-1][1]["channel"], calls[-1][1]["state"]), ("100204e9bc", 1, "OFF"))
 
 if __name__ == "__main__": unittest.main()
@@ -494,3 +496,16 @@ class CanonicalTimerTests(unittest.TestCase):
                     self.assertIs(result["observation_fresh"], False)
                     self.assertEqual(result["channels"][0]["output_state"], "Unknown")
                     self.assertEqual(snapshot["channels"][0]["native_auto_off_enabled"], "Unknown")
+
+
+def test_precommand_diagnostic_is_bounded_and_does_not_expose_exception():
+    class Client:
+        def __init__(self,_): raise RuntimeError("secret credential and device details")
+    value=ha.send_state(environ=ENV,device_id="100204e9bc",channel=1,state="OFF",client_factory=Client)
+    assert value["status"]=="home_assistant_command_not_sent"
+    assert value["provider_command_attempted"] is False
+    assert value["diagnostic"]["phase"]=="connection"
+    assert value["diagnostic"]["reason"]=="unclassified"
+    assert "secret" not in repr(value) and "credential" not in repr(value)
+    assert 0<=value["diagnostic"]["elapsed_ms"]<=120000
+    assert "command_attempted_at" not in value

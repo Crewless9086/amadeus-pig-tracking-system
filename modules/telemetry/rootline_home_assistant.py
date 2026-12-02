@@ -650,6 +650,8 @@ def read_registered_device(device_id, *, environ=None, now=None, not_before=None
 
 def send_state(*, environ, device_id, channel, state, before_send=None,
                network_attempt=None, on_guard=None, idempotency_key=None, client_factory=HomeAssistantClient):
+    started = phase_started = time.monotonic()
+    phase = "configuration"
     attempted = False
     attempted_at = None
     try:
@@ -658,19 +660,26 @@ def send_state(*, environ, device_id, channel, state, before_send=None,
             raise HomeAssistantUnavailable("home_assistant_command_invalid")
         if state == "ON" and not callable(on_guard):
             raise HomeAssistantUnavailable("home_assistant_on_guard_required")
+        phase = "connection"; phase_started = time.monotonic()
         with client_factory(environ) as client:
+            phase = "device_registry"; phase_started = time.monotonic()
             devices = client.request("config/device_registry/list")
+            phase = "entity_registry"; phase_started = time.monotonic()
             entities = client.request("config/entity_registry/list")
+            phase = "entity_binding"; phase_started = time.monotonic()
             device, bound = bind_entities(device_id, devices, entities)
             entity_id = bound[channel]
+            phase = "mqtt_discovery"; phase_started = time.monotonic()
             debug = client.request("mqtt/device/debug_info", device_id=device["id"])
             matches = [row for row in debug.get("entities") or []
                 if isinstance(row, dict) and row.get("entity_id") == entity_id]
             if len(matches) != 1:
                 raise HomeAssistantUnavailable("home_assistant_mqtt_binding_invalid")
             validate_discovery(device_id, channel, matches[0])
+            phase = "before_send"; phase_started = time.monotonic()
             if before_send is not None:
                 before_send()
+            phase = "on_guard"; phase_started = time.monotonic()
             if state == "ON":
                 # Registry/debug preparation may consume the remaining claim
                 # window. Recheck both the wall/ownership closure and the
@@ -679,8 +688,10 @@ def send_state(*, environ, device_id, channel, state, before_send=None,
                 if (type(deadline) not in (int, float) or not math.isfinite(deadline)
                         or time.monotonic() >= deadline):
                     raise HomeAssistantUnavailable("home_assistant_on_deadline_reached")
+            phase = "attempt_callback"; phase_started = time.monotonic()
             if network_attempt is not None:
                 network_attempt()
+            phase = "final_on_guard"; phase_started = time.monotonic()
             if state == "ON":
                 # A caller's durable-attempt callback may itself block. Neither
                 # it nor event-loop scheduling may extend the admitted edge.
@@ -690,6 +701,7 @@ def send_state(*, environ, device_id, channel, state, before_send=None,
                     raise HomeAssistantUnavailable("home_assistant_on_deadline_reached")
                 client.command_deadline = min(deadline, final_deadline)
                 client.deadline = min(getattr(client, "deadline", client.command_deadline), client.command_deadline)
+            phase = "command_request"; phase_started = time.monotonic()
             attempted_at = datetime.now(timezone.utc).isoformat()
             attempted = True
             from datetime import timedelta
@@ -734,8 +746,20 @@ def send_state(*, environ, device_id, channel, state, before_send=None,
             if not reported_confirmed(receipt, execution, state):
                 raise HomeAssistantUnavailable("home_assistant_reported_response_unproven")
         return receipt
-    except Exception:
-        return {"accepted_unambiguous": False,
+    except Exception as exc:
+        allowed = {"home_assistant_command_invalid", "home_assistant_on_guard_required",
+            "home_assistant_connection_failed", "home_assistant_mqtt_binding_invalid",
+            "home_assistant_on_deadline_reached", "home_assistant_command_edge_expired",
+            "home_assistant_command_claim_missing", "home_assistant_command_conditions_changed",
+            "home_assistant_operation_unproven", "home_assistant_controller_response_unproven",
+            "home_assistant_reported_response_unproven"}
+        reason = str(exc) if isinstance(exc, (HomeAssistantUnavailable, ValueError)) and str(exc) in allowed else "unclassified"
+        category = ("timeout" if isinstance(exc, TimeoutError) else "validation" if isinstance(exc, ValueError)
+            else "home_assistant_unavailable" if isinstance(exc, HomeAssistantUnavailable) else "other")
+        diagnostic = {"phase":phase,"reason":reason,"category":category,
+            "elapsed_ms":min(120000,max(0,int((time.monotonic()-started)*1000))),
+            "phase_elapsed_ms":min(120000,max(0,int((time.monotonic()-phase_started)*1000)))}
+        return {"accepted_unambiguous": False, "diagnostic":diagnostic,
             "status": "provider_outcome_ambiguous" if attempted else "home_assistant_command_not_sent",
             "provider_command_attempted": attempted, "provider": TRANSPORT,
             **({"command_attempted_at": attempted_at} if attempted else {})}

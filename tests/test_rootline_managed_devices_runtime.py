@@ -692,3 +692,43 @@ def test_final_canonical_parent_read_past_midnight_refuses_prior_day_premix(monk
     assert outcome["status"] == "auxiliary_edge_revalidation_failed"
     assert result["automatic_on_retry"] is False
     assert datetime.fromisoformat(plans[0]["evidence"]["fertilizer_history_complete_through"]) == start
+
+
+def test_short_auxiliary_ownership_survives_bounded_off_only_grid_lane(monkeypatch):
+    from modules.telemetry import rootline_managed_devices_runtime as managed
+    from modules.telemetry import rootline_eskom_runtime as eskom
+    from tests import test_rootline_eskom_runtime as fixture
+    order=[]
+    def managed_cycle(**kwargs):
+        order.append("mandatory_supervision")
+        return {"status":"owned","short_auxiliary_duty_owned":True,"short_auxiliary_stop_deadline":(NOW+timedelta(seconds=600)).isoformat(),"hardware_commands":0,"execution_id":"CURRENT-PULSE"}
+    monkeypatch.setattr(managed,"run_rootline_managed_device_cycle",managed_cycle)
+    monkeypatch.setattr("modules.telemetry.power_service.get_current_power_state",lambda **_:({"success":True,
+        "current":{"battery_soc_pct":90},"source":{"last_reading_at":NOW.isoformat()}},200))
+    monkeypatch.setattr("modules.telemetry.rootline_device_spine.load_device_record",lambda *a,**k:fixture.canonical())
+    def grid(**kwargs):
+        order.append("grid_off_only")
+        assert kwargs["allow_new_commands"] is False and kwargs["allow_automatic_off"] is True
+        return {"status":"eskom_state_verified","hardware_commands":1}
+    monkeypatch.setattr(eskom,"run_eskom_cycle",grid)
+    monkeypatch.setattr("modules.telemetry.rootline_execution_runtime._refresh_one_controller_availability",
+        lambda *a,**k:pytest.fail("short auxiliary must not gain connectivity reads"))
+    result=_managed_reassessment(environ=fixture.CONFIG,database_url="synthetic",store=fixture.Store(),
+        token_store=object(),transport=Transport(),now=NOW,clock=lambda:NOW,allow_eskom_off=True,allow_new_starts=False)
+    assert order==["mandatory_supervision","grid_off_only"]
+    assert result["short_auxiliary_duty_owned"] is True and result["execution_id"]=="CURRENT-PULSE"
+    assert result["hardware_commands"]==1
+
+
+def test_near_owned_injector_stop_defers_grid_before_any_optional_reads(monkeypatch):
+    from modules.telemetry import rootline_managed_devices_runtime as managed
+    from tests import test_rootline_eskom_runtime as fixture
+    monkeypatch.setattr(managed,"run_rootline_managed_device_cycle",lambda **_: {
+        "status":"owned","short_auxiliary_duty_owned":True,
+        "short_auxiliary_stop_deadline":(NOW+timedelta(seconds=30)).isoformat(),"hardware_commands":0})
+    monkeypatch.setattr("modules.telemetry.power_service.get_current_power_state",lambda **_:pytest.fail("owned OFF takes priority"))
+    result=_managed_reassessment(environ=fixture.CONFIG,database_url="synthetic",store=fixture.Store(),
+        token_store=object(),transport=Transport(),now=NOW,clock=lambda:NOW,allow_eskom_off=True)
+    assert result["short_auxiliary_duty_owned"] is True
+    assert result["eskom"]["status"]=="eskom_owned_shutdown_prioritized"
+    assert result["hardware_commands"]==0

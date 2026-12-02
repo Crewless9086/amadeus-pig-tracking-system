@@ -241,3 +241,26 @@ def test_concurrent_same_decision_cannot_duplicate_read_or_use_cached_evidence()
     switch.read=read
     assert run(store,switch,observation_cache=cache)["status"]=="eskom_state_verified"
     assert len(switch.calls)==1
+
+
+@pytest.mark.parametrize("soc,state,mode,expected", [
+    (90,"ON","automatic",["OFF"]), (20,"OFF","automatic",[]),
+    (90,"ON","paused",[]), (90,"ON","manual",[]),
+])
+def test_unrelated_admission_deferral_permits_only_automatic_grid_off(soc,state,mode,expected):
+    store,switch=Store(),Switch(); switch.state=state
+    result=run(store,switch,power=power(battery_soc_pct=soc),allow_new_commands=False,
+        allow_automatic_off=True,owner_controls={"devices":{"eskom":{"mode":mode}},"requests":[],"consumed":[]})
+    assert [value for value,_ in switch.calls]==expected
+    if expected:
+        assert result["status"]=="eskom_state_verified"
+        assert store.rows[0]["automatic_off_only"] is True
+    else:
+        assert store.rows==[]
+
+
+def test_off_only_deferral_still_refuses_stale_soc():
+    store,switch=Store(),Switch();switch.state="ON"
+    result=run(store,switch,power=power(battery_soc_pct=90,observed_at=(NOW-timedelta(hours=1)).isoformat()),
+        allow_new_commands=False,allow_automatic_off=True)
+    assert not switch.calls and not store.rows

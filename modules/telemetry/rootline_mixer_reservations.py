@@ -263,24 +263,25 @@ def closed_no_send_command_session(rows, *, now):
     This is closure and zero consumption, not physical proof or permission to
     replay the consumed ON. A future child uses the existing continuation key.
     """
-    from modules.telemetry.rootline_irrigation_execution_store import _no_send_preimage, _event_id
+    from modules.telemetry.rootline_irrigation_execution_store import _no_send_preimage, _event_id, _local_mixer_no_dispatch_preimage
     from modules.telemetry.rootline_command_acceptance import command_confirmed
     claims = [row for row in rows if row.get("action") == _CLAIM]
     if len(claims) != 1:
         return None
     claim = claims[0]
-    preimage = _no_send_preimage(rows, claim.get("execution_id"))
+    local = _local_mixer_no_dispatch_preimage([r for r in rows if r.get("action") != "record_auxiliary_completed"], claim.get("execution_id"))
+    preimage = local or _no_send_preimage(rows, claim.get("execution_id"))
     if preimage is None:
         return None
     _, on_row = preimage
     on = on_row.get("on_outcome") or {}
-    if on.get("status") != "home_assistant_command_not_sent":
+    if local is None and on.get("status") != "home_assistant_command_not_sent":
         return None
     terminals = [row for row in rows if row.get("action") == "record_auxiliary_completed"]
     dispatches = [row for row in rows if row.get("action") == "claim_auxiliary_dispatch"]
     barriers = [row for row in rows if row.get("action") == "claim_auxiliary_off_attempt"]
     outcomes = [row for row in rows if row.get("action") == "record_auxiliary_off_outcome"]
-    if len(terminals) != 1 or len(dispatches) != 1 or not barriers or not outcomes:
+    if len(terminals) != 1 or len(dispatches) != (0 if local is not None else 1) or not barriers or not outcomes:
         return None
     terminal, barrier, outcome = terminals[0], barriers[-1], outcomes[-1]
     off = outcome.get("outcome") or {}
@@ -297,7 +298,7 @@ def closed_no_send_command_session(rows, *, now):
             or not command_confirmed(off, claim, "OFF") or not terminal_matches_rows(terminal, rows)
             or terminal.get("command_off_receipt") != off or terminal.get("command_on_receipt") is not None
             or terminal.get("reason") != "interrupted_start_or_invalid_deadline"
-            or terminal.get("on_not_dispatched") is not True
+            or (local is None and terminal.get("on_not_dispatched") is not True)
             or any(terminal.get(key) is not False for key in
                 ("command_program_completed", "control_completed", "objective_satisfied", "physical_outcome_verified"))
             or any(type(terminal.get(key)) is not int or terminal[key] != 0 for key in
@@ -307,6 +308,8 @@ def closed_no_send_command_session(rows, *, now):
         "claim_auxiliary_off_attempt", "record_auxiliary_off_outcome", "contain_auxiliary_device",
         "record_auxiliary_completed", "record_auxiliary_eligibility", "record_notification_delivery"}
     for index, row in enumerate(rows):
+        if row.get("action") == "record_notification_delivery" and row.get("manual_off_active") is not True and row.get("manual_isolation_active") is not True:
+            continue
         if (row.get("execution_id") != claim["execution_id"] or row.get("action") not in allowed
                 or any(key in row and row[key] != claim.get(key) for key in _IMMUTABLE)
                 or row.get("manual_off_active") is True or row.get("manual_isolation_active") is True
@@ -324,14 +327,14 @@ def closed_no_send_command_session(rows, *, now):
                 for prior in rows[:index])):
             return None
     if any(any(row.get(key) != claim.get(key) for key in _IMMUTABLE)
-            for row in (dispatches[0], on_row, terminal)):
+            for row in (*dispatches, on_row, terminal)):
         return None
-    positions = [rows.index(row) for row in (claim, dispatches[0], on_row, barrier, outcome, terminal)]
+    positions = [rows.index(row) for row in (claim, *dispatches, on_row, barrier, outcome, terminal)]
     holds = [index for index, row in enumerate(rows) if row.get("action") == "contain_auxiliary_device"]
     obligations = [index for index, row in enumerate(rows)
         if row.get("action") in {"claim_auxiliary_off_attempt", "record_auxiliary_off_outcome"}]
-    if (positions != sorted(set(positions)) or (holds and max(holds) >= positions[3])
-            or max(obligations) != positions[4]
+    if (positions != sorted(set(positions)) or (holds and max(holds) >= rows.index(barrier))
+            or max(obligations) != rows.index(outcome)
             or not claimed <= moment(off.get("command_attempted_at")) <= moment(off.get("accepted_at")) <= now):
         return None
     return {"terminal":terminal, "stopped_at":moment(off["accepted_at"])}

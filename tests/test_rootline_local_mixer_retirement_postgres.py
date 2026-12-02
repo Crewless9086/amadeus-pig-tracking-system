@@ -138,3 +138,23 @@ def test_old_off_claim_cannot_dispatch_after_local_retirement(db,monkeypatch):
     assert not stale['created']
     with connect() as c,c.cursor() as cur:
         assert not store._auxiliary_containment_state(cur,mixer.DEVICE)['contained']
+
+
+def test_local_rejection_closed_by_real_off_terminal_preserves_remaining_mixing(db):
+    from tests.test_rootline_command_mode import receipt
+    prior,rows=failed_history();claim=rows[0];now=datetime.now(timezone.utc)
+    barrier=event("claim_auxiliary_off_attempt",{"execution_id":claim["execution_id"],"attempt":39})
+    off=receipt(claim,"OFF",at=now,attempt=39)
+    terminal=ca.terminal(claim,off,now=now,reason="interrupted_start_or_invalid_deadline")
+    terminal.update(command_program_completed=False,control_completed=False,accounted_mixing_seconds=0,command_accounted_mixing_seconds=0)
+    rows += [barrier,event("record_auxiliary_off_outcome",{"execution_id":claim["execution_id"],"attempt":39,"outcome":off}),event("record_auxiliary_completed",terminal)]
+    assert mixer.closed_no_send_command_session(rows,now=now)
+    seed(prior+rows)
+    projection=mixer.project_mixer_sessions(history(),now=now)
+    assert projection["session_history_valid"],projection
+    assert projection["command_accounted_microseconds"]==598751475
+    assert projection["known_residual_microseconds"]==1248525
+    assert projection["mixer_session"]["maximum_duration_seconds"]==600
+    assert not any(r.get("action")=="record_execution_not_dispatched" for r in history())
+    rows.append(event("contain_auxiliary_device",{**claim,"manual_isolation_active":True}))
+    assert mixer.closed_no_send_command_session(rows,now=now) is None
