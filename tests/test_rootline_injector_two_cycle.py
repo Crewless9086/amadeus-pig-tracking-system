@@ -109,7 +109,7 @@ class Rig:
                     "standing_authority": True, "device_id": "100204d497", "channel": 1,
                     "device_type": "flow_dependent_injection_valve"}})
 
-    def cycle(self, *, requested_at=None):
+    def cycle(self, *, requested_at=None, equipment_reporter=None):
         current = requested_at or self.now
         request = payload(due_at=current.isoformat(), evidence_cutoff=current.isoformat(),
             trigger_timestamp=current.isoformat())
@@ -134,7 +134,7 @@ class Rig:
             short_auxiliary_supervision_cycle=short, active_supervision_cycle=parent,
             managed_device_cycle=self.managed_cycle,
             specialist_loader=reports_unavailable, daily_plan_generator=reports_unavailable,
-            family_delivery=family_unavailable, equipment_notification_cycle=lambda **kwargs: {"success": True})
+            family_delivery=family_unavailable, equipment_notification_cycle=equipment_reporter or (lambda **kwargs: {"success": True}))
 
 
 @pytest.mark.parametrize("phase", [0, 1, 15, 30, 45, 59])
@@ -537,3 +537,27 @@ def test_offline_fertilizer_controller_pauses_only_its_work_then_resumes_eligibl
     assert rig.commands[0]["device_id"] == "100204d497" and rig.commands[0]["channel"] == 1
     assert rig.store.active["execution_id"] == parent["execution_id"]
     assert rig.store.active["primary_stop_deadline"] == parent["primary_stop_deadline"]
+
+
+@pytest.mark.parametrize('remaining', [600, 5, None])
+def test_short_duty_current_transition_reporting_respects_stop_budget(monkeypatch,reports,remaining):
+    rig=Rig(monkeypatch)
+    calls=[]
+    # Real gateway/scheduler entry; the owned-result seam models a newly started
+    # canonical duty, while the existing full journey above covers actuation.
+    def managed_cycle(**kwargs):
+        result={'success':True,'status':'auxiliary_on_command_accepted',
+            'short_auxiliary_duty_owned':True,'hardware_commands':1}
+        if remaining is not None:
+            result['short_auxiliary_stop_deadline']=(rig.now+timedelta(seconds=remaining)).isoformat()
+        return result
+    rig.managed_cycle=managed_cycle
+    def report(**kwargs):
+        calls.append(rig.now)
+        rig.advance(2)
+        return {'success':True,'status':'rootline_transition_notifications_observed','telegram_sends':1}
+    result,code=rig.cycle(equipment_reporter=report)
+    assert code==200 and result['short_auxiliary_duty_owned'] is True
+    assert len(calls)==(1 if remaining==600 else 0)
+    assert not any(name in {'optional_report','optional_evidence'} for name,_ in rig.trace)
+    assert result.get('telegram_sends',0)==(1 if remaining==600 else 0)

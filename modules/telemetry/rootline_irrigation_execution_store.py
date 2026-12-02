@@ -1103,6 +1103,35 @@ left join ledger l on g.supported and l.body->>'execution_id'=c.identity
 order by l.created_at desc,l.review_event_id"""
 
 
+# Idle proof only: compact rows retain exactly the reducer's proof inputs.
+# Complex groups stay whole. A compact active result never becomes execution state.
+_BOREHOLE_IDLE_SQL = """with ledger as materialized (
+    select review_json->'rootline_execution' as body, created_at, review_event_id
+    from public.sam_live_stock_conversation_review_events
+    where event_source=%s
+      and (jsonb_typeof(review_json->'rootline_execution') is distinct from 'object'
+        or jsonb_typeof(review_json->'rootline_execution'->'action') is distinct from 'string'
+        or review_json->'rootline_execution'->>'action'=any(%s))
+), guarded as (
+    select *, bool_and(jsonb_typeof(body) is not distinct from 'object'
+        and jsonb_typeof(body->'action') is not distinct from 'string'
+        and jsonb_typeof(body->'execution_id') is not distinct from 'string') over () as supported,
+        bool_or(body->>'action' in ('record_borehole_aborted','record_execution_not_dispatched')
+            or body->'terminal_contract' is not null and body->'terminal_contract'<>'null'::jsonb)
+            over (partition by body->>'execution_id') as whole_group
+    from ledger
+)
+select supported, case when supported is not true or whole_group is true then body
+    else (select coalesce(jsonb_object_agg(key,value),'{}'::jsonb)
+        from jsonb_each(body) where key=any(case when body->>'action'='record_borehole_completed'
+            then array['action','execution_id','acceptance_mode','device_id','channel',
+                'claimed_at','command_duty_closed','command_off_receipt','shutdown_verified','operational_proof',
+                'canonical_completion_evidence','provider_final_off_evidence',
+                'physical_completion_evidence','provider_start_evidence']
+            else array['action','execution_id','state'] end)) end
+from guarded order by created_at desc,review_event_id"""
+
+
 def _load_active_borehole(cursor):
     cursor.execute(_BOREHOLE_CANDIDATE_SQL,
                    (EVENT_SOURCE, sorted(_BOREHOLE_STATE_ACTIONS)))
@@ -1112,6 +1141,16 @@ def _load_active_borehole(cursor):
         active = _active_borehole([row[1] for row in selected])
         if active is not None:
             return active
+        cursor.execute(_BOREHOLE_IDLE_SQL,
+                       (EVENT_SOURCE, sorted(_BOREHOLE_STATE_ACTIONS)))
+        compact = cursor.fetchall()
+        if all(len(row) == 2 and row[0] is True and isinstance(row[1], dict)
+               for row in compact):
+            try:
+                if _active_borehole([row[1] for row in compact]) is None:
+                    return None
+            except Exception:
+                pass  # Preserve the original full reducer's malformed-history result.
     return _active_borehole(_borehole_state_rows(cursor))
 
 def _borehole_state_rows(cursor):

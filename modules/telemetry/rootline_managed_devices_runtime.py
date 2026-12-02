@@ -582,10 +582,14 @@ def _supervise_owned_devices_unbounded(*, store, transport, energy_reader,
     check_owned_deadline()
     try:
         active_borehole = _measured(stage_timings, "managed_owned_inventory", store, "load_active_borehole", None)
-    except Exception:
+    except Exception as exc:
+        from modules.telemetry.rootline_failure_diagnostics import exception_failure
         active_borehole = None
         borehole_inventory_proven = False
-        outcomes.append({**_safe("borehole_inventory_unproven", blocks_bc=False), "success": False})
+        failure = {**exception_failure(exc), "store_action": "load_active_borehole"}
+        outcomes.append({**_safe("borehole_inventory_unproven", blocks_bc=False),
+            "success": False, "error_type": failure.get("error_type", "UnknownError"),
+            "current_failure": failure})
     check_owned_deadline()
     # Capture every obligation first. Failure of one device never skips another
     # device's deadline or permits a new claim for the failed device.
