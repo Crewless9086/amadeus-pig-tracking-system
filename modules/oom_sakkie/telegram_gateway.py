@@ -1983,7 +1983,7 @@ def handle_rootline_reassessment_trigger(payload, headers=None, environ=None, *,
                     from modules.telemetry.rootline_execution_runtime import run_rootline_managed_device_reassessment
                     from functools import partial
                     managed = partial(run_rootline_managed_device_reassessment, stage_timings=stage_timings,
-                        defer_controller_connectivity=defer_controller_connectivity)
+                        defer_controller_connectivity=defer_controller_connectivity, allow_eskom_off=managed_enabled)
                 try:
                     # A short-duty pass may already have spent most of this
                     # minute. Keep owned auxiliary/borehole/grid recovery, but

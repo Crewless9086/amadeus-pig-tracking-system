@@ -47,7 +47,7 @@ _OBSERVATIONS = EskomObservationCache()
 
 def run_eskom_cycle(*, power, configuration, canonical, store, now=None,
         readback=None, dispatch=None, allow_new_commands=True, clock=None,
-        observation_cache=None, owner_controls=None):
+        observation_cache=None, owner_controls=None, allow_automatic_off=False):
     now=now or datetime.now(timezone.utc); config=configuration or {}
     clock=clock or ((lambda:now) if readback is not None else lambda:datetime.now(timezone.utc))
     # A confirmed owner restriction pauses new transitions; pending outcomes
@@ -57,6 +57,7 @@ def run_eskom_cycle(*, power, configuration, canonical, store, now=None,
     if owner_controls:
         from modules.telemetry.rootline_owner_controls import pending_owner_request
         owner_request = pending_owner_request(owner_controls, "eskom", now)
+    allow_automatic_off = allow_automatic_off is True and owner_mode == "automatic" and owner_request is None
     allow_new_commands = allow_new_commands and (owner_mode == "automatic" or owner_request is not None)
     device=str(config.get("ROOTLINE_ESKOM_DEVICE_ID") or "")
     decision=managed_energy_decision(power,now=now,owner_controls=owner_controls,owner_request=owner_request)
@@ -120,7 +121,7 @@ def run_eskom_cycle(*, power, configuration, canonical, store, now=None,
         if pending and (len(pending)!=1 or pending[0]["execution_id"] not in outcomes):
             return result("eskom_command_reconciliation_required",success=False)
         desired=decision["eskom_requested_state"]
-        if not pending and (desired=="UNCHANGED" or not allow_new_commands):
+        if not pending and (desired=="UNCHANGED" or not (allow_new_commands or (allow_automatic_off and desired=="OFF"))):
             return result("eskom_current_state_retained",readback_not_requested=True)
         cache=observation_cache if observation_cache is not None else _OBSERVATIONS
         cache_key=(key,config.get("ROOTLINE_ESKOM_SWITCH_CODE"),
@@ -162,11 +163,12 @@ def run_eskom_cycle(*, power, configuration, canonical, store, now=None,
             return result("eskom_owner_request_satisfied" if satisfied.get("success") else
                 "eskom_owner_request_reconciliation_required", success=satisfied.get("success") is True,
                 writes_farm_data=satisfied.get("created") is True)
-        if desired=="UNCHANGED" or desired==observed["state"] or not allow_new_commands:
+        if desired=="UNCHANGED" or desired==observed["state"] or not (allow_new_commands or (allow_automatic_off and desired=="OFF")):
             return result("eskom_current_state_retained")
         material={"device_key":key,"device_id":device,"desired_state":desired,
             "owner_request_id": owner_request.get("request_id") if owner_request else None,
             "decision":decision,"power_evidence":power,"previous_readback":observed,
+            "automatic_off_only": not allow_new_commands,
             "expected_transition_id":prior_transition,"baseline_sha256":canonical.get("evidence_digest")}
         identity="ROOTLINE-ESKOM-"+hashlib.sha256(json.dumps(material,sort_keys=True).encode()).hexdigest()[:24].upper()
         claim={**material,"execution_id":identity,"claimed_at":now.isoformat()}

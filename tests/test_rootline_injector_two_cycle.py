@@ -43,10 +43,12 @@ class Rig:
                 rig.trace.append((action, rig.now.isoformat()))
                 if action == "load_active_auxiliaries":
                     return deepcopy(list(self.auxiliary.values()))
-                if action == "claim_auxiliary_before_on" and any(
-                        row.get("action") == action and row.get("consumption_key") == body.get("consumption_key")
-                        for row in self.rows):
-                    return {"success": True, "created": False}
+                if action == "claim_auxiliary_before_on":
+                    from modules.telemetry.rootline_irrigation_execution_store import _verified_not_dispatched
+                    retired = {row.get("execution_id") for row in self.rows if _verified_not_dispatched(row,self.rows)}
+                    if any(row.get("action") == action and row.get("consumption_key") == body.get("consumption_key")
+                            and row.get("execution_id") not in retired for row in self.rows):
+                        return {"success": True, "created": False}
                 return super().__call__(action, body)
 
         class CostedTransport(Transport):
@@ -83,7 +85,10 @@ class Rig:
         self.trace.append(("optional_evidence", self.now.isoformat()))
         remaining_seconds(minimum=50)
         self.advance(50)
-        context = _active_irrigation_context(self.store.active, self.store.rows, True, "OFFLINE-BATCH", now=self.now)
+        from modules.telemetry.rootline_irrigation_execution_store import _verified_not_dispatched
+        retired = {r.get("execution_id") for r in self.store.rows if _verified_not_dispatched(r,self.store.rows)}
+        execution_rows = [r for r in self.store.rows if r.get("execution_id") not in retired]
+        context = _active_irrigation_context(self.store.active, execution_rows, True, "OFFLINE-BATCH", now=self.now)
         context.update(premix_command_accepted=True, fertilizer_history_complete_through=self.now.isoformat())
         context["zone_output_evidence"] = self.transport.read_output_state(device_id="100204e9bc", channel=1)
         return {"irrigation_auxiliary_tasks": [{"auxiliary_device_id": "FERTILIZER-INJECTION-CH1",

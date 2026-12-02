@@ -1245,6 +1245,9 @@ def _local_mixer_no_dispatch_preimage(rows, identity):
     if any(not isinstance(r, dict) for r in rows):
         return None
     matching = [r for r in rows if r.get("execution_id") == identity]
+    if any(r.get("manual_off_active") is True or r.get("manual_isolation_active") is True for r in matching):
+        return None
+    matching = [r for r in matching if r.get("action") != "record_notification_delivery"]
     claims = [r for r in matching if r.get("action") == "claim_auxiliary_before_on"]
     outcomes = [r for r in matching if r.get("action") == "record_auxiliary_on_outcome"]
     if len(claims) != 1 or len(outcomes) != 1:
@@ -1329,6 +1332,84 @@ def _verified_local_mixer_no_dispatch(item, rows):
         and len([r for r in related if r.get("action") == "record_execution_not_dispatched"]) == 1)
 
 
+def _backend_auxiliary_no_send_preimage(rows, identity):
+    """Validate the backend's pre-command failure, not controller/physical OFF."""
+    from modules.telemetry.rootline_mixer_reservations import _canonical, _body, _IMMUTABLE
+    from modules.telemetry.rootline_command_acceptance import command_execution
+    from modules.telemetry.rootline_device_registry import get_device_contract
+    if any(not isinstance(r, dict) for r in rows):
+        return None
+    matching = [r for r in rows if r.get("execution_id") == identity]
+    if any(r.get("manual_off_active") is True or r.get("manual_isolation_active") is True for r in matching):
+        return None
+    matching = [r for r in matching if r.get("action") != "record_notification_delivery"]
+    selected = {}
+    for action in ("claim_auxiliary_before_on", "claim_auxiliary_dispatch", "record_auxiliary_on_outcome"):
+        found = [r for r in matching if r.get("action") == action]
+        if len(found) != 1:
+            return None
+        selected[action] = found[0]
+    claim = selected["claim_auxiliary_before_on"]
+    outcome = selected["record_auxiliary_on_outcome"]
+    result = outcome.get("on_outcome")
+    contract = get_device_contract(claim.get("auxiliary_device_id")) or {}
+    if (claim.get("auxiliary_device_id") not in {"FERTILIZER-MIXER-CH2", "FERTILIZER-INJECTION-CH1"}
+            or not command_execution(claim) or claim.get("state") != "claimed"
+            or type(claim.get("on_attempts")) is not int or claim["on_attempts"] != 0
+            or type(claim.get("channel")) is not int
+            or any(claim.get(k) != contract.get(k) for k in ("device_id", "device_type", "channel"))
+            or not str(claim.get("provider_capacity_permit") or "").startswith("home_assistant:")
+            or not isinstance(result, dict) or result.get("status") != "home_assistant_command_not_sent"
+            or result.get("provider") != "home_assistant"
+            or result.get("provider_command_attempted") is not False
+            or result.get("accepted_unambiguous") is not False
+            or set(result) - {"status", "provider", "provider_command_attempted", "accepted_unambiguous", "diagnostic"}):
+        return None
+    immutable = set(_IMMUTABLE) | {"zone_id", "zone_execution_id", "job_id", "job_sha256", "segment_identity",
+        "pulse_number", "phase_number", "injector_timing_contract", "provider_capacity_permit"}
+    allowed = set(selected) | {"record_auxiliary_eligibility", "claim_auxiliary_off_attempt",
+        "record_auxiliary_off_outcome", "contain_auxiliary_device", "record_notification_delivery", "record_execution_not_dispatched"}
+    for row in matching:
+        if (row.get("action") not in allowed or row.get("command_on_receipt") is not None
+                or row.get("manual_off_active") is True or row.get("manual_isolation_active") is True
+                or any(k in row and row[k] != claim.get(k) for k in immutable)
+                or (not _canonical(row) and (row.get("action") != "contain_auxiliary_device"
+                    or row.get("event_id") != _event_id(row["action"],
+                        {**_body(row), "action":claim["action"], "event_id":claim["event_id"]})))):
+            return None
+    attempts = [r.get("attempt") for r in matching if r.get("action") == "claim_auxiliary_off_attempt"]
+    if any(type(n) is not int or n < 1 for n in attempts) or len(set(attempts)) != len(attempts):
+        return None
+    if any(type(r.get("attempt")) is not int or r["attempt"] not in attempts
+            for r in matching if r.get("action") == "record_auxiliary_off_outcome"):
+        return None
+    return claim, outcome
+
+
+def _backend_no_send_history_digest(rows, identity):
+    return _event_digest(sorted([r for r in rows if r.get("execution_id") == identity
+        and r.get("action") not in {"record_notification_delivery", "record_auxiliary_eligibility",
+            "record_auxiliary_off_outcome", "record_execution_not_dispatched"}], key=lambda r:r["event_id"]))
+
+
+def _verified_backend_auxiliary_no_send(item, rows):
+    proof = _backend_auxiliary_no_send_preimage(rows, item.get("execution_id"))
+    if proof is None:
+        return False
+    claim, outcome = proof
+    related = [r for r in rows if r.get("execution_id") == claim["execution_id"]]
+    return (item.get("action") == "record_execution_not_dispatched"
+        and item.get("event_id") == _event_id("record_execution_not_dispatched", item)
+        and item.get("not_dispatched_verified") is True and item.get("shutdown_verified") is False
+        and item.get("objective_satisfied") is False and item.get("physical_state") == "Unverified"
+        and type(item.get("accounted_mixing_seconds")) is int and item["accounted_mixing_seconds"] == 0
+        and all(item.get(k) == v for k, v in _no_send_binding(claim, outcome).items())
+        and _time(item.get("retired_at")) is not None and _time(claim.get("claimed_at")) is not None
+        and _time(item["retired_at"]) >= _time(claim["claimed_at"])
+        and item.get("retired_history_sha256") == _backend_no_send_history_digest(rows, claim["execution_id"])
+        and item in related and len([r for r in related if r.get("action") == "record_execution_not_dispatched"]) == 1)
+
+
 def _no_send_preimage(rows, execution_id):
     local = _local_mixer_no_dispatch_preimage(rows, execution_id)
     if local is not None:
@@ -1339,6 +1420,7 @@ def _no_send_preimage(rows, execution_id):
     outcomes = [row for row in matching if row.get("action") in {
         "record_on_outcome", "record_auxiliary_on_outcome", "record_borehole_on_outcome"}]
     if (len(claims) != 1 or len(outcomes) != 1
+            or not isinstance(outcomes[0].get("on_outcome"), dict)
             or (outcomes[0].get("on_outcome") or {}).get("provider_command_attempted") is not False
             or (outcomes[0].get("on_outcome") or {}).get("accepted_unambiguous") is not False
             or any(row.get("action") in {"mark_active", "mark_auxiliary_active", "mark_borehole_active"}
@@ -1352,6 +1434,8 @@ def _no_send_preimage(rows, execution_id):
 
 def _verified_not_dispatched(item, rows):
     from datetime import timedelta
+    if isinstance(item, dict) and item.get("terminal_contract") == "rootline_backend_auxiliary_no_send.v1":
+        return _verified_backend_auxiliary_no_send(item, rows)
     if isinstance(item, dict) and item.get("terminal_contract") == "rootline_local_mixer_no_dispatch.v1":
         return _verified_local_mixer_no_dispatch(item, rows)
     if isinstance(item, dict) and item.get("terminal_contract") == "rootline_controller_no_send.v1":
@@ -1435,6 +1519,22 @@ def _retire_controller_not_sent(body):
         existing = next((row for row in rows if _verified_not_dispatched(row, rows)), None)
         if existing:
             return {"success": True, "created": False, "execution": existing}
+        backend = _backend_auxiliary_no_send_preimage(rows, body.get("execution_id"))
+        if backend is not None:
+            claim, outcome = backend
+            cursor.execute("select clock_timestamp()")
+            now = cursor.fetchone()[0]
+            retired = {**claim, **_no_send_binding(claim, outcome), "state":"NotDispatched",
+                "terminal_contract":"rootline_backend_auxiliary_no_send.v1", "not_dispatched_verified":True,
+                "shutdown_verified":False, "physical_state":"Unverified", "objective_satisfied":False,
+                "accounted_mixing_seconds":0, "retired_at":now.isoformat(),
+                "retired_history_sha256":_backend_no_send_history_digest(rows, claim["execution_id"])}
+            retired = _stored_event_body("record_execution_not_dispatched", retired,
+                _event_id("record_execution_not_dispatched", retired))
+            if not _verified_backend_auxiliary_no_send(retired, rows+[retired]):
+                return {"success":False,"created":False,"status":"backend_no_send_binding_unproven"}
+            saved = _insert_managed_event(cursor, "record_execution_not_dispatched", retired)
+            return {**saved, "execution":retired}
         preimage = _controller_no_send_preimage(rows, body.get("execution_id"))
         local = _local_mixer_no_dispatch_preimage(rows, body.get("execution_id")) if preimage is None else None
         if local is not None:
@@ -1619,6 +1719,17 @@ def _not_dispatched_ids(cursor):
     return [row["execution_id"] for row in terminals if _verified_not_dispatched(row, events)]
 
 
+def _automatic_eskom_off_allowed(connection, body):
+    if body.get("automatic_off_only") is not True:
+        return True
+    from modules.telemetry.rootline_owner_controls import read_owner_controls, pending_owner_request
+    current = connection.execute("select clock_timestamp()").fetchone()[0]
+    controls = read_owner_controls(connection, now=current)
+    return (body.get("desired_state") == "OFF" and not body.get("owner_request_id")
+        and controls["devices"]["eskom"]["mode"] == "automatic"
+        and pending_owner_request(controls, "eskom", current) is None)
+
+
 def _claim_eskom_command(body):
     """Consume one grid transition; an unresolved claim forbids another one."""
     from modules.oom_sakkie.bounded_postgres_read import connect_bounded_rootline_postgres
@@ -1664,7 +1775,7 @@ def _claim_eskom_command(body):
             return {"success":True,"created":False,"status":"eskom_observation_version_changed"}
         event_id=_event_id("claim_eskom_before_command",body)
         from modules.telemetry.rootline_owner_controls import bind_owner_start
-        if not bind_owner_start(cursor, "ESKOM-GRID", body):
+        if not _automatic_eskom_off_allowed(connection, body) or not bind_owner_start(cursor, "ESKOM-GRID", body):
             return {"success":True,"created":False,"status":"owner_eskom_command_held"}
         cursor.execute("""insert into public.sam_live_stock_conversation_review_events
             (review_event_id,chatwoot_conversation_id,source_agent,event_source,recommended_action,review_json)
@@ -1701,7 +1812,7 @@ def _dispatch_eskom_command_edge(body):
     with connect_bounded_rootline_postgres(database_url=os.environ.get("DATABASE_URL"),
             read_only=False, read_committed=True) as connection:
         rows=_eskom_locked_events(connection,body)
-        if not owner_start_allowed(connection, "ESKOM-GRID", execution=body):
+        if not _automatic_eskom_off_allowed(connection, body) or not owner_start_allowed(connection, "ESKOM-GRID", execution=body):
             return {"success":False,"dispatched":False,"status":"owner_eskom_automation_paused"}
         matching=[row for row in rows if row.get("execution_id")==body.get("execution_id")]
         if (not any(row.get("action")=="claim_eskom_before_command" for row in matching)
@@ -1713,7 +1824,7 @@ def _dispatch_eskom_command_edge(body):
     with connect_bounded_rootline_postgres(database_url=os.environ.get("DATABASE_URL"),
             read_only=False, read_committed=True) as connection:
         rows=_eskom_locked_events(connection,body)
-        if not owner_start_allowed(connection, "ESKOM-GRID", execution=body):
+        if not _automatic_eskom_off_allowed(connection, body) or not owner_start_allowed(connection, "ESKOM-GRID", execution=body):
             return {"success":False,"dispatched":False,"status":"owner_eskom_automation_paused"}
         matching=[row for row in rows if row.get("execution_id")==body.get("execution_id")]
         claim=next((row for row in matching if row.get("action")=="claim_eskom_before_command"),None)
@@ -2601,7 +2712,7 @@ def _auxiliary_containment_state(cursor, auxiliary_id):
             if _verified_unstarted_auxiliary_reconciliation(row, history):
                 del pending[row["containment_event_id"]]
                 resolved = row
-    if pending and auxiliary_id == "FERTILIZER-MIXER-CH2":
+    if pending and auxiliary_id in {"FERTILIZER-MIXER-CH2", "FERTILIZER-INJECTION-CH1"}:
         from modules.telemetry.rootline_mixer_reservations import closed_no_send_command_session
         cursor.execute("select clock_timestamp()")
         now = cursor.fetchone()[0]
@@ -2612,8 +2723,8 @@ def _auxiliary_containment_state(cursor, auxiliary_id):
                 continue
             if execution_id not in histories:
                 rows = _managed_edge_rows(cursor, execution_id)
-                closed = closed_no_send_command_session(rows, now=now)
-                local = next((r for r in rows if r.get("terminal_contract") == "rootline_local_mixer_no_dispatch.v1" and _verified_not_dispatched(r, rows)), None)
+                closed = closed_no_send_command_session(rows, now=now) if auxiliary_id == "FERTILIZER-MIXER-CH2" else None
+                local = next((r for r in rows if r.get("terminal_contract") in {"rootline_local_mixer_no_dispatch.v1", "rootline_backend_auxiliary_no_send.v1"} and _verified_not_dispatched(r, rows)), None)
                 histories[execution_id] = (rows, closed or ({"terminal":local} if local else None))
             rows, closed = histories[execution_id]
             if closed is not None and held in rows:

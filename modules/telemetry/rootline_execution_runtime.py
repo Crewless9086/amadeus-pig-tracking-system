@@ -150,7 +150,7 @@ def run_rootline_managed_device_reassessment(*, environ=None, now=None,
         token_store=None, transport=None,
         evidence_loader=read_current_water_energy_evidence, allow_new_starts=True,
         allow_borehole_starts=None, clock=None, after_safety=None, refresh_after_safety=True,
-        stage_timings=None, defer_controller_connectivity=None):
+        stage_timings=None, defer_controller_connectivity=None, allow_eskom_off=False):
     """Supervise owned devices and advance independently eligible managed tasks.
 
     This composes existing planners, canonical device records and coordinators.
@@ -440,7 +440,8 @@ def run_rootline_managed_device_reassessment(*, environ=None, now=None,
         borehole_conditions_reader=current_borehole_conditions,
         after_safety=after_safety, refresh_after_safety=refresh_after_safety, stage_timings=stage_timings,
         borehole_facts_reader=current_borehole_facts if store is rootline_irrigation_execution_store else None)
-    if result.get("short_auxiliary_duty_owned") is True:
+    short_auxiliary = result.get("short_auxiliary_duty_owned") is True
+    if short_auxiliary and not allow_eskom_off:
         # Leave the next minute free to inherit the pulse before optional grid
         # reads/reporting. Existing owned OFF supervision has already run.
         return result
@@ -448,6 +449,8 @@ def run_rootline_managed_device_reassessment(*, environ=None, now=None,
         with timing("controller_connectivity"):
             _refresh_one_controller_availability(transport, store, database_url, clock)
     def schedule_connectivity():
+        if short_auxiliary:
+            return
         if defer_controller_connectivity is None:
             refresh_connectivity()
         else:
@@ -457,7 +460,19 @@ def run_rootline_managed_device_reassessment(*, environ=None, now=None,
         return result
     from modules.telemetry.rootline_device_spine import load_device_record
     from modules.telemetry.rootline_eskom_runtime import run_eskom_cycle
-    with timing("managed_grid"):
+    from modules.telemetry.rootline_cycle_budget import cycle_budget, on_deadline, CYCLE_WORK_SECONDS
+    from time import monotonic
+    grid_deadline = on_deadline()
+    if grid_deadline is None:
+        grid_deadline = monotonic() + CYCLE_WORK_SECONDS
+    if short_auxiliary:
+        try:
+            stop = _aware(datetime.fromisoformat(result["short_auxiliary_stop_deadline"].replace("Z", "+00:00")))
+            if (stop - _aware(clock())).total_seconds() <= max(0.0, grid_deadline - monotonic()):
+                return {**result, "eskom":{"status":"eskom_owned_shutdown_prioritized","hardware_commands":0}}
+        except (KeyError, TypeError, ValueError):
+            return {**result, "eskom":{"status":"eskom_owned_shutdown_prioritized","hardware_commands":0}}
+    with timing("managed_grid"), cycle_budget(grid_deadline):
         try:
             from modules.telemetry.rootline_cycle_budget import (
                 remaining_seconds, RootlineCycleDeadlineExceeded,
@@ -468,7 +483,8 @@ def run_rootline_managed_device_reassessment(*, environ=None, now=None,
                 +str(source.get("ROOTLINE_ESKOM_DEVICE_ID") or "")+":1", connect_factory=connect_factory)
             grid = run_eskom_cycle(power=power_cache["value"],configuration=source,
                 canonical=canonical,store=store,now=_aware(clock()),clock=clock,
-                allow_new_commands=allow_new_starts, owner_controls=power_cache.get("owner_controls"))
+                allow_new_commands=allow_new_starts and not short_auxiliary,
+                allow_automatic_off=allow_eskom_off, owner_controls=power_cache.get("owner_controls"))
         except RootlineCycleDeadlineExceeded:
             grid = {"success":False,"status":"eskom_cycle_deadline_deferred","hardware_commands":0}
         except Exception:
