@@ -46,20 +46,50 @@ def _load(action, identity):
                 return latest
             else:
                 owner, chat = identity.split("|", 1)
-                cursor.execute("""select review_json->'rootline_reassessment'
+                # Use the existing source/time index in order, rather than
+                # sorting every observation. No age or intermediate row limit:
+                # observations cannot hide the last confirmed delivery.
+                cursor.execute("""select body from (
+                    select review_json->'rootline_reassessment' as body,
+                           created_at,review_event_id
                     from public.sam_live_stock_conversation_review_events
                     where event_source=%s
+                    order by created_at desc,review_event_id desc offset 0
+                ) ordered_source
+                where body->>'owner_user_id'=%s and body->>'chat_id'=%s
+                  and body->>'delivery_state'='delivered'
+                order by created_at desc,review_event_id desc limit 1""",
+                    (EVENT_SOURCE, owner, chat))
+                rows = cursor.fetchall()
+                if not rows:
+                    return None
+                delivered = dict(rows[0][0] or {})
+                predecessor = delivered.get("identity")
+                if not isinstance(predecessor, str) or not predecessor.strip():
+                    return delivered  # Unknown latest binding never selects an older success.
+                # Canonical per-action identities bound the packet history. Keep
+                # the existing 20-row merge ceiling, now scoped to this packet.
+                cursor.execute("""select review_json->'rootline_reassessment'
+                    from public.sam_live_stock_conversation_review_events
+                    where event_source=%s and chatwoot_conversation_id=%s
+                      and review_json->'rootline_reassessment'->>'identity'=%s
                       and review_json->'rootline_reassessment'->>'owner_user_id'=%s
                       and review_json->'rootline_reassessment'->>'chat_id'=%s
-                    order by created_at desc,review_event_id desc limit 20""", (EVENT_SOURCE, owner, chat))
-                rows = cursor.fetchall()
-                delivered = next((dict(row[0] or {}) for row in rows
-                    if str((row[0] or {}).get("delivery_state") or "") == "delivered"), None)
-                if delivered is None:
-                    return None
-                same_identity = [dict(row[0] or {}) for row in rows
-                    if str((row[0] or {}).get("identity") or "") == str(delivered.get("identity") or "")]
-                return _merge_missing(delivered, same_identity)
+                    order by created_at desc,review_event_id desc limit 20""",
+                    (EVENT_SOURCE, predecessor, predecessor, owner, chat))
+                same_identity = [dict(row[0] or {}) for row in cursor.fetchall()
+                    if isinstance(row[0], dict) and row[0].get("identity") == predecessor
+                    and str(row[0].get("owner_user_id") or "") == owner
+                    and str(row[0].get("chat_id") or "") == chat]
+                merged = _merge_missing(delivered, same_identity)
+                # Pending/ambiguous packet metadata may restore answer fields,
+                # never provider proof missing from the selected delivered row.
+                for field in ("delivery_state", "provider_message_id", "provider_timestamp"):
+                    if field in delivered:
+                        merged[field] = delivered[field]
+                    else:
+                        merged.pop(field, None)
+                return merged
 
 
 def _merge_missing(latest, history):
