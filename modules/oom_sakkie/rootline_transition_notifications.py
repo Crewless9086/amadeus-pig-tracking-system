@@ -95,21 +95,26 @@ def transition(row):
         "notification_observed_at": observed.isoformat()}
 
 
-def recover_transition_notifications(*, notify, now=None, store=rootline_irrigation_execution_store):
+def recover_transition_notifications(*, notify, now=None, store=rootline_irrigation_execution_store, owner_user_id=None, chat_id=None):
     now = now or datetime.now(timezone.utc)
     if now.tzinfo is None:
         raise ValueError("aware_time_required")
     result = {"success": True, "status": "rootline_transition_notifications_observed",
         "telegram_sends": 0, "notification_count": 0, "hardware_commands": 0}
+    recipient = {"owner_user_id": owner_user_id, "chat_id": chat_id}
+    if not isinstance(owner_user_id, str) or not owner_user_id or owner_user_id != chat_id:
+        return {**result, "success": False, "status": "notification_recipient_unproven"}
     remaining_seconds(minimum=5)
-    loaded = store("load_notification_transitions", {})
+    loaded = store("load_notification_transitions", recipient)
     if isinstance(loaded, dict) and loaded.get("epoch") is None:
         claimed = store("claim_notification_recovery_epoch", {})
         if not isinstance(claimed, dict) or claimed.get("success") is not True:
             raise ValueError("notification_recovery_epoch_unproven")
-        loaded = store("load_notification_transitions", {})
+        loaded = store("load_notification_transitions", recipient)
     if not isinstance(loaded, dict) or not loaded.get("epoch") or not isinstance(loaded.get("transitions"), list):
         raise ValueError("notification_transitions_unavailable")
+    if loaded.get("scan_complete") is False:
+        return {**result, "success": False, "status": loaded.get("status") or "notification_scan_incomplete"}
     rows = loaded["transitions"]
     for item in rows:
         try:
@@ -141,6 +146,12 @@ def recover_transition_notifications(*, notify, now=None, store=rootline_irrigat
             if prior.get("delivery_definitely_not_sent") is True else "")
         # Family delivery owns the atomic attempt, confirmed replay and ambiguity
         # boundary. Never make a new identity to get around its pending attempt.
+        disposition = store("load_notification_disposition", {**recipient,
+            "transition": event, "review_event_id": envelope_id})
+        if not isinstance(disposition, dict) or disposition.get("checked") is not True:
+            return {**result, "success": False, "status": "notification_disposition_unavailable"}
+        if disposition.get("suppressed") is True:
+            continue
         delivery = notify(state, payload, retry_proof_identity=proof)
         confirmed = bool(delivery.get("provider_delivery_confirmed") is True and delivery.get("provider_message_id"))
         definitely_not_sent = delivery.get("delivery_definitely_not_sent") is True

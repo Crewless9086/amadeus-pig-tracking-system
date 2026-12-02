@@ -4,9 +4,9 @@ import pytest
 from tests.test_rootline_active_supervision import reports
 NOW = datetime(2026,11,27,11,tzinfo=timezone.utc)
 
-@pytest.mark.parametrize("routine_maintenance", [False, True])
+@pytest.mark.parametrize("default_recovery", [False, True])
 @pytest.mark.parametrize("old_order", [False, True])
-def test_controller_episode_precedes_optional_scans_and_retains_real_delivery_guard(monkeypatch,reports,old_order,routine_maintenance):
+def test_controller_episode_precedes_optional_scans_and_retains_real_delivery_guard(monkeypatch,reports,old_order,default_recovery):
     from modules.oom_sakkie.telegram_gateway import handle_rootline_reassessment_trigger
     from modules.oom_sakkie import automatic_reassessment_store as schedules_module
     from modules.telemetry import rootline_controller_availability as availability
@@ -55,7 +55,7 @@ def test_controller_episode_precedes_optional_scans_and_retains_real_delivery_gu
         if not old_order:elapsed[0]+=9.911
         return {"success":True,"status":"observed","telegram_sends":0}
     monkeypatch.setattr("modules.oom_sakkie.rootline_transition_notifications.recover_transition_notifications",
-        lambda **kwargs:pytest.fail("default maintenance must not load, append or send routine transitions"))
+        lambda **kwargs:{"success":True,"status":"restored","telegram_sends":0})
     source={**ENV,"ROOTLINE_AUTONOMOUS_BC_ENABLED":"false","ROOTLINE_INPUT_HEALTH_ENABLED":"true"}
     result,status=handle_rootline_reassessment_trigger(
         payload(due_at=NOW.isoformat(),trigger_timestamp=NOW.isoformat(),evidence_cutoff=(NOW-timedelta(seconds=1)).isoformat()),
@@ -63,9 +63,9 @@ def test_controller_episode_precedes_optional_scans_and_retains_real_delivery_gu
         schedule_store=None,state_store=lambda *args:{"success":True,"created":True},managed_device_cycle=managed,
         family_delivery=delivery,provider_notification_cycle=provider,input_notification_cycle=inputs,
         active_supervision_cycle=lambda **kwargs:{"success":True,"status":"no_active_irrigation","active_execution_found":False},
-        equipment_notification_cycle=None if routine_maintenance else lambda **kwargs:{"success":True,"status":"observed","telegram_sends":0})
+        equipment_notification_cycle=None if default_recovery else lambda **kwargs:{"success":True,"status":"observed","telegram_sends":0})
     outcome=list(schedules.rows.values())[-1]
-    assert outcome["equipment_notification_status"]==("rootline_transition_notifications_maintenance" if routine_maintenance else "observed")
+    assert outcome["equipment_notification_status"]==("restored" if default_recovery else "observed")
     assert order[0]=="controller" and order.index("provider")<order.index("input")
     assert len(memory.sent)==(0 if old_order else 1)
     assert outcome["controller_notification_status"]==("controller_availability_notifications_deferred" if old_order else "controller_availability_notifications_observed")
