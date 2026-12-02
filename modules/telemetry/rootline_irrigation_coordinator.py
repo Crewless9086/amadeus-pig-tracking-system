@@ -381,6 +381,19 @@ def advance_auxiliary_execution(*, eligibility, store, transport, revalidate=Non
         active = execution
         if accepted.get("provider_command_attempted") is False and accepted.get("status") == "controller_not_sent":
             return _retire_unsent_execution(execution, store, transport)
+        known_unsent = (accepted.get("provider_command_attempted") is False and (
+            accepted.get("provider") == "rootline_backend"
+            and accepted.get("no_send_contract") == "rootline_locked_auxiliary_rejection.v1"
+            or accepted.get("provider") == "home_assistant"
+            and accepted.get("status") == "home_assistant_command_not_sent"))
+        if known_unsent and isinstance(recorded, dict) and recorded.get("success") is True:
+            try:
+                retired = store("retire_controller_not_sent", execution)
+            except Exception:
+                retired = None
+            if isinstance(retired, dict) and retired.get("success") is True:
+                return _aux_result("execution_not_dispatched", execution=retired["execution"],
+                    writes_farm_data=retired.get("created") is True, automatic_on_retry=False)
         if command_accepted(accepted, execution, "ON"):
             active = {**execution, "state": "Active", "on_attempts": 1,
                 "command_on_receipt": accepted, "physical_state": "Unverified"}

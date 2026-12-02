@@ -1359,11 +1359,19 @@ def _backend_auxiliary_no_send_preimage(rows, identity):
             or type(claim.get("channel")) is not int
             or any(claim.get(k) != contract.get(k) for k in ("device_id", "device_type", "channel"))
             or not str(claim.get("provider_capacity_permit") or "").startswith("home_assistant:")
-            or not isinstance(result, dict) or result.get("status") != "home_assistant_command_not_sent"
-            or result.get("provider") != "home_assistant"
+            or not isinstance(result, dict)
             or result.get("provider_command_attempted") is not False
-            or result.get("accepted_unambiguous") is not False
-            or set(result) - {"status", "provider", "provider_command_attempted", "accepted_unambiguous", "diagnostic"}):
+            or result.get("accepted_unambiguous") is not False):
+        return None
+    ha_unsent = (result.get("status") == "home_assistant_command_not_sent"
+        and result.get("provider") == "home_assistant"
+        and not set(result) - {"status", "provider", "provider_command_attempted", "accepted_unambiguous", "diagnostic"})
+    local_unsent = (result.get("status") in {"shared_fertilizer_pump_busy", "owner_automatic_start_paused",
+            "managed_start_ownership_retired", "parent_edge_authority_revoked"}
+        and result.get("provider") == "rootline_backend"
+        and result.get("no_send_contract") == "rootline_locked_auxiliary_rejection.v1"
+        and set(result) == {"status", "provider", "provider_command_attempted", "accepted_unambiguous", "no_send_contract"})
+    if not (ha_unsent or local_unsent):
         return None
     immutable = set(_IMMUTABLE) | {"zone_id", "zone_execution_id", "job_id", "job_sha256", "segment_identity",
         "pulse_number", "phase_number", "injector_timing_contract", "provider_capacity_permit"}
@@ -3136,16 +3144,25 @@ def _dispatch_managed_on_edge(body, *, borehole, irrigation=False):
             and _managed_claim_matches(rows,body,family)
             and not _managed_edge_retired(rows,family)
             and not any(row.get("action") in {family["active"],family["outcome"]} for row in rows))
+    def final_rejection(reason):
+        if not borehole and not irrigation:
+            # This callback has not been entered. Bind the local rejection to
+            # the consumed dispatch; recovery validates the complete history.
+            return {"accepted_unambiguous":False,"provider_command_attempted":False,
+                "status":reason,"provider":"rootline_backend",
+                "no_send_contract":"rootline_locked_auxiliary_rejection.v1"}
+        return {"accepted_unambiguous":False,"provider_command_attempted":False,"status":reason}
+
     # Unique review_event_id is the existing database-backed at-most-once fence.
     with connect_bounded_rootline_postgres(database_url=os.environ.get("DATABASE_URL"),read_only=False,
             read_committed=True) as connection:
         with connection.cursor() as cursor:
             cursor.execute("select pg_advisory_xact_lock(%s)",(1874320911,))
             cursor.execute("select pg_advisory_xact_lock(%s)",(1874320912,))
-            if not borehole and not irrigation and _shared_fertilizer_pump_busy(cursor, body):
-                return {"accepted_unambiguous": False, "provider_command_attempted": False,
-                    "status": "shared_fertilizer_pump_busy"}
-            if not owner_start_allowed(cursor, identity, execution=body):
+            # Auxiliary claim already owns the pump. Reserving an attempt is
+            # not ON authority: current owner/pump checks belong to the final
+            # locked transaction below, immediately before the only sender.
+            if (borehole or irrigation) and not owner_start_allowed(cursor, identity, execution=body):
                 return {"accepted_unambiguous":False,"provider_command_attempted":False,"status":"owner_automatic_start_paused"}
             rows=_managed_edge_rows(cursor,body.get("execution_id"))
             if (not permitted(rows) or (body.get("contract_version") == "rootline_borehole_runtime_eligibility.v5"
@@ -3159,14 +3176,13 @@ def _dispatch_managed_on_edge(body, *, borehole, irrigation=False):
             cursor.execute("select pg_advisory_xact_lock(%s)",(1874320911,))
             cursor.execute("select pg_advisory_xact_lock(%s)",(1874320912,))
             if not borehole and not irrigation and _shared_fertilizer_pump_busy(cursor, body):
-                return {"accepted_unambiguous": False, "provider_command_attempted": False,
-                    "status": "shared_fertilizer_pump_busy"}
+                return final_rejection("shared_fertilizer_pump_busy")
             if not owner_start_allowed(cursor, identity, execution=body):
-                return {"accepted_unambiguous":False,"provider_command_attempted":False,"status":"owner_automatic_start_paused"}
+                return final_rejection("owner_automatic_start_paused")
             rows=_managed_edge_rows(cursor,body["execution_id"])
             if (not permitted(rows) or (body.get("contract_version") == "rootline_borehole_runtime_eligibility.v5"
                     and not _current_borehole_conditions_match(cursor, body, datetime.now(timezone.utc)))):
-                return {"accepted_unambiguous":False,"provider_command_attempted":False,"status":"managed_start_ownership_retired"}
+                return final_rejection("managed_start_ownership_retired")
             if not borehole and not irrigation and body["device_type"]=="fertilizer_injection_valve":
                 cursor.execute("""select 1 from public.sam_live_stock_conversation_review_events claim
                     where claim.event_source=%s
@@ -3186,8 +3202,7 @@ def _dispatch_managed_on_edge(body, *, borehole, irrigation=False):
                      body.get("job_sha256"),body.get("segment_identity"),body.get("zone_id"),
                      EVENT_SOURCE,body.get("zone_execution_id")))
                 if not cursor.fetchone():
-                    return {"accepted_unambiguous":False,"provider_command_attempted":False,
-                        "status":"parent_edge_authority_revoked"}
+                    return final_rejection("parent_edge_authority_revoked")
             try:
                 from modules.telemetry.rootline_command_acceptance import command_execution
                 with _command_on_sender_scope(body) if command_execution(body) else nullcontext():
