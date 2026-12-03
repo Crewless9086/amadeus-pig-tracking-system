@@ -35,7 +35,12 @@ NOTIFICATION_DESCRIPTION = 'Add exact transition delivery lookup index; preserve
 NOTIFICATION_INDEX_NAME = 'idx_rootline_notification_transition_delivery'
 NOTIFICATION_EXPECTED_DEFINITION = "CREATE INDEX idx_rootline_notification_transition_delivery ON public.sam_live_stock_conversation_review_events USING btree (event_source, (((review_json -> 'rootline_execution'::text) ->> 'transition_event_id'::text)), ((COALESCE(((review_json -> 'rootline_execution'::text) ->> 'delivery_confirmed'::text), 'false'::text) = 'true'::text)) DESC, created_at DESC, review_event_id DESC) WHERE (((review_json -> 'rootline_execution'::text) ->> 'action'::text) = 'record_notification_delivery'::text)"
 NOTIFICATION_CREATE_SQL = "CREATE INDEX CONCURRENTLY idx_rootline_notification_transition_delivery ON public.sam_live_stock_conversation_review_events (event_source, ((review_json->'rootline_execution'->>'transition_event_id')), ((coalesce(review_json->'rootline_execution'->>'delivery_confirmed','false')='true')) DESC, created_at DESC, review_event_id DESC) WHERE review_json->'rootline_execution'->>'action'='record_notification_delivery'"
-MIGRATION_IDS = frozenset((MIGRATION_ID, RESTORATION_MIGRATION_ID, CAMP_MIGRATION_ID, AUXILIARY_MIGRATION_ID, NOTIFICATION_MIGRATION_ID))
+BOREHOLE_MIGRATION_ID = '20261203090000_rootline_borehole_inventory_index'
+BOREHOLE_INDEX_NAME = 'idx_rootline_borehole_inventory_created'
+BOREHOLE_DESCRIPTION = 'Add exact borehole inventory partial index; retain malformed envelopes, full history and outstanding shutdown ownership.'
+BOREHOLE_EXPECTED_DEFINITION = "CREATE INDEX idx_rootline_borehole_inventory_created ON public.sam_live_stock_conversation_review_events USING btree (created_at DESC, review_event_id DESC) WHERE ((event_source = 'rootline_irrigation_execution'::text) AND ((jsonb_typeof((review_json -> 'rootline_execution'::text)) IS DISTINCT FROM 'object'::text) OR (jsonb_typeof(((review_json -> 'rootline_execution'::text) -> 'action'::text)) IS DISTINCT FROM 'string'::text) OR (((review_json -> 'rootline_execution'::text) ->> 'action'::text) = ANY (ARRAY['claim_borehole_before_on'::text, 'claim_borehole_off_attempt'::text, 'contain_borehole'::text, 'mark_borehole_active'::text, 'record_borehole_aborted'::text, 'record_borehole_completed'::text, 'record_borehole_on_outcome'::text, 'record_execution_not_dispatched'::text]))))"
+BOREHOLE_CREATE_SQL = "CREATE INDEX CONCURRENTLY idx_rootline_borehole_inventory_created on public.sam_live_stock_conversation_review_events (created_at desc,review_event_id desc) where event_source='rootline_irrigation_execution' and (jsonb_typeof(review_json->'rootline_execution') is distinct from 'object' or jsonb_typeof(review_json->'rootline_execution'->'action') is distinct from 'string' or review_json->'rootline_execution'->>'action'=any(ARRAY['claim_borehole_before_on','claim_borehole_off_attempt','contain_borehole','mark_borehole_active','record_borehole_aborted','record_borehole_completed','record_borehole_on_outcome','record_execution_not_dispatched']::text[]))"
+MIGRATION_IDS = frozenset((MIGRATION_ID, RESTORATION_MIGRATION_ID, CAMP_MIGRATION_ID, AUXILIARY_MIGRATION_ID, NOTIFICATION_MIGRATION_ID, BOREHOLE_MIGRATION_ID))
 
 
 def _contracts(migration_id):
@@ -52,6 +57,8 @@ def _contracts(migration_id):
         return ((AUXILIARY_INDEX_NAME, AUXILIARY_EXPECTED_DEFINITION, AUXILIARY_CREATE_SQL, "rootline_auxiliary_inventory_index"),)
     if migration_id == NOTIFICATION_MIGRATION_ID:
         return ((NOTIFICATION_INDEX_NAME, NOTIFICATION_EXPECTED_DEFINITION, NOTIFICATION_CREATE_SQL, "rootline_notification_transition_index"),)
+    if migration_id == BOREHOLE_MIGRATION_ID:
+        return ((BOREHOLE_INDEX_NAME, BOREHOLE_EXPECTED_DEFINITION, BOREHOLE_CREATE_SQL, "rootline_borehole_inventory_index"),)
     raise ValueError("unregistered_concurrent_index_migration")
 
 

@@ -19,9 +19,14 @@ ACTIONS = sorted({"claim_auxiliary_before_on", "mark_auxiliary_active", "record_
     "record_auxiliary_control_pulse_stopped", "contain_auxiliary_device", "record_execution_not_dispatched",
     "record_on_outcome", "record_auxiliary_on_outcome", "claim_auxiliary_dispatch",
     "claim_auxiliary_off_attempt", "record_auxiliary_off_outcome", "record_auxiliary_startup_aborted"})
-ORIGINAL = next(n.value for n in ast.walk(ast.parse(Path(es.__file__).read_text(encoding="utf-8")))
-    if isinstance(n, ast.Constant) and isinstance(n.value, str) and "%s" in n.value
-    and "is distinct from 'object'" in n.value and "order by created_at desc,review_event_id desc" in n.value)
+# Restrict the reference to the original parameterized _load fallback;
+# unrelated inventory constants must never become this equivalence oracle.
+_LOAD = next(n for n in ast.parse(Path(es.__file__).read_text(encoding="utf-8")).body
+             if isinstance(n, ast.FunctionDef) and n.name == "_load")
+ORIGINAL, = [n.value for n in ast.walk(_LOAD)
+    if isinstance(n, ast.Constant) and isinstance(n.value, str)
+    and "jsonb_typeof(review_json->'rootline_execution')" in n.value
+    and "%s" in n.value and "order by created_at desc,review_event_id desc" in n.value]
 CANDIDATE = es._AUXILIARY_INVENTORY_SQL
 DDL = "create index idx_rootline_auxiliary_inventory_created on public.sam_live_stock_conversation_review_events (created_at desc,review_event_id desc) where " + CANDIDATE.split(" where ",1)[1].rsplit(" order by ",1)[0]
 NOW = datetime(2026,11,28,8,tzinfo=timezone.utc)
