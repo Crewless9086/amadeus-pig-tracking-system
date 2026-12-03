@@ -14,7 +14,7 @@ from time import sleep, monotonic
 from modules.telemetry.rootline_cycle_budget import (
     mandatory_safety, remaining_seconds, on_deadline, RootlineCycleDeadlineExceeded,
 )
-from modules.telemetry.rootline_command_acceptance import command_stop_deadline
+from modules.telemetry.rootline_command_acceptance import command_stop_deadline, command_execution
 from modules.telemetry.rootline_auxiliary_management import build_auxiliary_eligibility
 from modules.telemetry.rootline_borehole_commissioning import advance_borehole_execution
 from modules.telemetry.rootline_device_spine import load_device_record
@@ -57,17 +57,17 @@ def run_rootline_managed_device_cycle(*, deadline_wait=None, **kwargs):
     if deadline_wait is not None:
         kwargs["deadline_wait"] = deadline_wait
     result = _run_rootline_managed_device_cycle(**kwargs)
-    # Only a just-started injector can introduce a new near deadline after the
-    # inventory safety pass. Empty/mixer-only cycles retain zero extra reads.
+    # A newly started auxiliary may have a deadline inside the next slow cycle.
+    # Long mixer segments return without extra inventory reads or waiting.
     def started(value):
         if (value.get("status") in {"auxiliary_started", "auxiliary_on_command_accepted"}
-                and (value.get("execution") or {}).get("auxiliary_device_id") == "FERTILIZER-INJECTION-CH1"):
+                and (value.get("execution") or {}).get("auxiliary_device_id") in DEVICE_KEYS):
             return value["execution"]
         return next((row for child in value.get("outcomes", [])
             if isinstance(child, dict) for row in [started(child)] if row), None)
     active = started(result)
     from modules.telemetry.rootline_command_acceptance import command_execution, active_command
-    if active and command_execution(active):
+    if active and command_execution(active) and active.get("auxiliary_device_id") == "FERTILIZER-INJECTION-CH1":
         # The existing minute scheduler inherits this canonical duty. Spending
         # the remainder of a planning cycle here systematically truncates a
         # 120-second pulse admitted after its first twenty seconds.
@@ -87,7 +87,10 @@ def run_rootline_managed_device_cycle(*, deadline_wait=None, **kwargs):
     continuation = (_finish_injector_deadline(
         store=kwargs.get("store", rootline_irrigation_execution_store),
         transport=kwargs["transport"], clock=clock, wait=deadline_wait or sleep,
-        active=active, horizon_seconds=120, require_stop=True) if active else None)
+        active=active, horizon_seconds=120,
+        auxiliary_device_id=active["auxiliary_device_id"],
+        verify_parent=active["auxiliary_device_id"] == "FERTILIZER-MIXER-CH2",
+        require_stop=active["auxiliary_device_id"] == "FERTILIZER-INJECTION-CH1") if active else None)
     return (_combined([result, continuation], "no_active_managed_device")
         if continuation is not None else result)
 
@@ -104,6 +107,17 @@ def supervise_owned_injector(*, store, transport, clock=None, deadline_wait=None
             auxiliaries = store("load_active_auxiliaries", None)
             if not isinstance(auxiliaries, list) or any(not isinstance(row, dict) for row in auxiliaries):
                 raise RootlineExecutionStoreUnavailable("active_auxiliary_inventory_unproven")
+            due = [row for row in auxiliaries if command_execution(row)
+                and row.get("auxiliary_device_id") in DEVICE_KEYS
+                and command_stop_deadline(row) is not None
+                and _aware(command_stop_deadline(row)) <= _aware(clock())]
+            if due:
+                outcomes = [advance_auxiliary_execution(eligibility={}, store=store, transport=transport,
+                    now=_aware(clock()), clock=clock, auxiliary_device_id=row["auxiliary_device_id"],
+                    expected_execution_id=row.get("execution_id"),
+                    expected_stop_deadline=row.get("primary_stop_deadline"))
+                    for row in sorted(due, key=lambda row: command_stop_deadline(row))]
+                return {**_combined(outcomes, "no_active_managed_device"), "short_auxiliary_handled": True}
             owned = [row for row in auxiliaries if row.get("auxiliary_device_id") == "FERTILIZER-INJECTION-CH1"]
             if not owned:
                 return {**_safe("no_owned_short_injector", blocks_bc=False),
@@ -134,21 +148,22 @@ def _admit_injector_wait(delay):
     admit_owned_wait(delay, monotonic_clock=monotonic)
 
 
-def _finish_injector_deadline(*, store, transport, clock, wait, horizon_seconds=None, verify_parent=False, active=None, inventory=None, require_stop=False):
+def _finish_injector_deadline(*, store, transport, clock, wait, horizon_seconds=None, verify_parent=False, active=None, inventory=None, require_stop=False, auxiliary_device_id="FERTILIZER-INJECTION-CH1"):
     """Do not return to a minute tick that would miss this owned deadline.
 
     A conflict with another known stop or exhausted work budget causes early
     OFF with partial programme credit. Native inching remains optional.
     """
-    identity = "FERTILIZER-INJECTION-CH1"
+    identity = auxiliary_device_id
     observed_transport = _AttemptedTransport(transport)
     try:
         active = active if active is not None else store("load_active_auxiliary", identity)
         if not active or active.get("stop_mode") != "scheduled":
             return None
-        if (active.get("auxiliary_device_id") != identity
+        if (identity not in DEVICE_KEYS or active.get("auxiliary_device_id") != identity
                 or active.get("device_id") != "100204d497"
-                or type(active.get("channel")) is not int or active["channel"] != 1
+                or type(active.get("channel")) is not int
+                or active["channel"] != (1 if identity == "FERTILIZER-INJECTION-CH1" else 2)
                 or not active.get("execution_id")):
             raise RootlineExecutionStoreUnavailable("injector_deadline_identity_unproven")
         if active.get("state") != "Active":
@@ -689,6 +704,15 @@ def _supervise_owned_devices_unbounded(*, store, transport, energy_reader,
             result = advance_auxiliary_execution(eligibility={}, store=store,
                 transport=observed_transport, now=now, stop_for_energy=stop_for_energy,
                 auxiliary_device_id=identity, expected_execution_id=active.get("execution_id"), clock=clock)
+            if (identity == "FERTILIZER-MIXER-CH2" and result.get("status") in {
+                    "auxiliary_active", "auxiliary_command_duty_active"}):
+                continuation = _finish_injector_deadline(store=store, transport=transport,
+                    clock=clock, wait=deadline_wait or sleep, horizon_seconds=120,
+                    active=active, auxiliary_device_id=identity, verify_parent=True,
+                    inventory={"aux": active_aux, "borehole": active_borehole,
+                        "proven": auxiliary_inventory_proven and borehole_inventory_proven})
+                if continuation is not None:
+                    result = continuation
         except Exception as exc:
             result = {**_safe("auxiliary_supervision_unproven", blocks_bc=True),
                 "success": False, "effects_unknown": True, "error_type": type(exc).__name__,
