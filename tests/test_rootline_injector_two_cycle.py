@@ -89,7 +89,7 @@ class Rig:
         retired = {r.get("execution_id") for r in self.store.rows if _verified_not_dispatched(r,self.store.rows)}
         execution_rows = [r for r in self.store.rows if r.get("execution_id") not in retired]
         context = _active_irrigation_context(self.store.active, execution_rows, True, "OFFLINE-BATCH", now=self.now)
-        context.update(premix_command_accepted=True, fertilizer_history_complete_through=self.now.isoformat())
+        context.update(premix_command_accepted=False, fertilizer_history_complete_through=self.now.isoformat())
         context["zone_output_evidence"] = self.transport.read_output_state(device_id="100204e9bc", channel=1)
         return {"irrigation_auxiliary_tasks": [{"auxiliary_device_id": "FERTILIZER-INJECTION-CH1",
             "device_type": "fertilizer_injection_valve", "decision": "Run now"}],

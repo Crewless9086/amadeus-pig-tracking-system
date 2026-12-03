@@ -439,11 +439,21 @@ def _run_rootline_managed_device_cycle(*, evidence, transport, environ=None,
     safeties = packet.get("auxiliary_safety") or {}
     ordered = sorted((row for row in tasks if isinstance(row, dict)),
         key=lambda row: 0 if row.get("device_type") == "fertilizer_injection_valve" else 1)
+    from modules.telemetry.rootline_auxiliary_management import scheduled_injections_outstanding
+    injection_task = next((row for row in ordered
+        if row.get("auxiliary_device_id") == "FERTILIZER-INJECTION-CH1"), {})
+    mixer_waits = (_enabled(source, "ROOTLINE_FERTILIZER_INJECTION_ENABLED")
+        and isinstance(contexts, dict)
+        and bool(injection_task) and injection_task.get("decision") != "Hold"
+        and scheduled_injections_outstanding(contexts.get("FERTILIZER-INJECTION-CH1"), now=now))
     considered = set(active_ids)
     for task in ordered:
         identity = str(task.get("auxiliary_device_id") or "")
         if (not allow_new_starts or not auxiliary_inventory_proven
                 or identity not in pending or identity not in DEVICE_KEYS or identity in considered):
+            continue
+        if identity == "FERTILIZER-MIXER-CH2" and mixer_waits:
+            outcomes.append(_admission_rejection(identity, "scheduled_injections_pending"))
             continue
         if task.get("decision") != "Run now":
             reason = "task_not_ready"

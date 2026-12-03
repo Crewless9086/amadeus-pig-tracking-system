@@ -78,6 +78,7 @@ def test_retired_no_send_is_not_delivery_and_fresh_two_ten_minute_pulses_fit_par
     seed(rows)
     retired=store._retire_controller_not_sent(rows[0]);assert retired["success"]
     rig.store.rows += rows+[retired["execution"]]
+    rig.env["ROOTLINE_FERTILIZER_MIXING_ENABLED"]="true"
     original=rig.evidence
     def evidence(**kwargs):
         packet=original(**kwargs)
@@ -85,6 +86,10 @@ def test_retired_no_send_is_not_delivery_and_fresh_two_ten_minute_pulses_fit_par
         context["injection_policy"]=owner_injection_policy({"devices":{"injection":{"fields":{
             "pulse_minutes":10,"pulses_per_60_minutes":2,"inject_camp_a":True,"inject_camp_b":True,
             "inject_camp_c":True,"inject_camp_e":True}}}},now=rig.now)
+        # A continuously ready mixer must not take either injection window.
+        packet["irrigation_auxiliary_tasks"].insert(0,{
+            "auxiliary_device_id":"FERTILIZER-MIXER-CH2","device_type":"fertilizer_mixer",
+            "decision":"Run now","planned_seconds":600})
         return packet
     rig.evidence=evidence
     results=[]

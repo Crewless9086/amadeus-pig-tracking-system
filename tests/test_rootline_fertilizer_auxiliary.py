@@ -132,6 +132,7 @@ def test_sequence_has_two_120_second_pulses_preflow_spacing_and_flush():
     assert stages["pulse_spacing"]["minimum_seconds"]==600
     assert stages["injection_pulse_2"]["maximum_seconds"]==120
     assert stages["clean_water_flush"]["minimum_seconds"]==600
+    assert stages["verify_current_batch_premix"]["required"] is False
     assert sequence["max_injection_pulses"]==2
     assert sequence["irrigation_may_complete_if_fertilizer_fails"] is True
     assert sequence["nutrient_dose"]=="Unknown"
@@ -1131,3 +1132,12 @@ def test_existing_v1_unknown_dispatch_receipt_still_validates_unchanged(monkeypa
     assert not store._verified_auxiliary_startup_abort(unstarted, history)
     assert not store._verified_auxiliary_startup_abort(previous,
         [row for row in history if row["action"] != "claim_auxiliary_dispatch"])
+
+
+def test_no_premix_does_not_remove_other_injection_gates():
+    assert injection_eligibility(premix_verified=False)["eligible"]
+    for field,value in [("prior_shutdown_unverified",True),
+        ("fertilizer_history_complete_through",None),("fertilizer_needed",False),
+        ("irrigation_stop_deadline",NOW.isoformat())]:
+        result=injection_eligibility(premix_verified=False,**{field:value})
+        assert result["eligible"] is False,(field,result)
