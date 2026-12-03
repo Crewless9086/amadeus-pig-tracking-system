@@ -1238,9 +1238,13 @@ def read_current_water_energy_evidence(
             matching.update({"visible_need": "visible_need",
                 "visible_need_observed_at": owner_zone_need["observed_at"],
                 "visible_need_source": owner_zone_need["source"]})
-    database_failures = [str(packet.get("error_type")) for packet in (
-        power_packet, weather_packet, forecast_packet, history, tanks, balances)
+    failure_packets = (("power", power_packet), ("weather", weather_packet),
+        ("forecast", forecast_packet), ("history", history), ("tanks", tanks), ("balances", balances))
+    database_failures = [str(packet.get("error_type")) for _, packet in failure_packets
         if isinstance(packet, dict) and packet.get("error_type")]
+    from modules.telemetry.rootline_failure_diagnostics import sanitize_input_failures
+    failure_sources = sanitize_input_failures([{"source": source, "cause_type": packet.get("error_type")}
+        for source, packet in failure_packets if isinstance(packet, dict) and packet.get("error_type")])
     evidence = {
         "owner_controls": loaded["owner_controls"],
         "power": _normalize_power(power_packet),
@@ -1287,6 +1291,8 @@ def read_current_water_energy_evidence(
         "irrigation_schedule_context": managed.get("irrigation_schedule_context"),
         "borehole_interlocks": managed.get("borehole_interlocks"),
     }
+    if failure_sources:
+        evidence["database_read_failure_sources"] = failure_sources
     if forecast_mode == "live_only":
         evidence["saved_daily_plan"] = loaded["saved_daily_plan"][0]
         evidence["forecast_mode"] = "live_only"

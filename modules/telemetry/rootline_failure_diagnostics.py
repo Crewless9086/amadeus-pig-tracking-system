@@ -14,7 +14,7 @@ _ERROR_TYPES = frozenset({
     "TooManyConnections", "AdminShutdown", "ConnectionFailure",
     "OAuthFailure", "RequestBudgetUnavailable", "OptionalObservationDeferred",
     "RootlineExecutionStoreUnavailable", "RootlineCycleDeadlineExceeded",
-    "RootlineConnectionDeadlineExceeded", "UnknownError"})
+    "RootlineConnectionDeadlineExceeded", "RootlineReadGroupDeadlineExceeded", "UnknownError"})
 # Exact codes from the existing budget/OAuth boundaries; never accept arbitrary text.
 # Exact codes from the existing budget/OAuth boundaries; never accept arbitrary text.
 _REASONS = frozenset({
@@ -132,6 +132,28 @@ _RECORDER_STATUSES = frozenset({"database_url_not_configured", "psycopg_dependen
     "sam_live_stock_review_event_write_failed"})
 
 
+_INPUT_SOURCES = frozenset({'irrigation_history', 'power', 'weather', 'forecast',
+    'history', 'tanks', 'balances', 'unattributed'})
+
+
+def sanitize_input_failures(value):
+    """Source labels and registered exception classes, never packet text."""
+    if not isinstance(value, list):
+        return []
+    result = []
+    for row in value[:8]:
+        if not isinstance(row, Mapping):
+            continue
+        source, cause = row.get('source'), row.get('cause_type')
+        if not isinstance(source, str) or source not in _INPUT_SOURCES:
+            continue
+        clean = {'source': source, 'cause_type': cause if isinstance(cause, str)
+            and cause in _ERROR_TYPES else 'UnknownError'}
+        if clean not in result:
+            result.append(clean)
+    return result
+
+
 def sanitize_failure(value):
     """Revalidate even typed metadata at the durable boundary; drop unknown fields."""
     if not isinstance(value, Mapping):
@@ -149,6 +171,9 @@ def sanitize_failure(value):
                 "review_event_insert", "review_event_count", "review_event_receipt_read", "review_event_transaction"}), ("recorder_status", _RECORDER_STATUSES)):
         if isinstance(value.get(key), str) and value[key] in allowed:
             result[key] = value[key]
+    inputs = sanitize_input_failures(value.get("input_failures"))
+    if inputs:
+        result["input_failures"] = inputs
     sqlstate = value.get("sqlstate")
     if isinstance(sqlstate, str) and re.fullmatch(r"[0-9A-Z]{5}", sqlstate):
         result["sqlstate"] = sqlstate

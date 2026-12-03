@@ -1273,13 +1273,24 @@ def _current(evidence_loader, readback, token_store, source, database_url, now,
             database_url=database_url,now=now, forecast_mode="live_only")
     except Exception as exc:
         if isinstance(exc, RootlineReadGroupDeadlineExceeded):
-            raise RootlineExecutionStoreUnavailable(
-                "load_current_water_energy_evidence") from exc
+            failure = RootlineExecutionStoreUnavailable("load_current_water_energy_evidence")
+            failure.failure_diagnostics = {"cause_type": "RootlineReadGroupDeadlineExceeded"}
+            raise failure from exc
         raise
     history = evidence.get("irrigation_history") if isinstance(evidence, dict) else None
     if ((isinstance(history, dict) and history.get("status") == "Unavailable")
             or (isinstance(evidence, dict) and evidence.get("database_read_failures"))):
-        raise RootlineExecutionStoreUnavailable("load_canonical_irrigation_history")
+        from modules.telemetry.rootline_failure_diagnostics import sanitize_input_failures
+        failures = sanitize_input_failures(evidence.get("database_read_failure_sources"))
+        legacy_failures = evidence.get("database_read_failures")
+        if not failures and isinstance(legacy_failures, list):
+            failures = sanitize_input_failures([{"source": "unattributed", "cause_type": cause}
+                for cause in legacy_failures[:7]])
+        if isinstance(history, dict) and history.get("status") == "Unavailable":
+            failures.insert(0, {"source": "irrigation_history", "cause_type": history.get("reason")})
+        failure = RootlineExecutionStoreUnavailable("load_canonical_irrigation_history")
+        failure.failure_diagnostics = {"input_failures": sanitize_input_failures(failures)}
+        raise failure
     if require_enabled and reconcile_stale:
         reconciled = _reconcile_contained_bc_parents(history=history, source=source,
             database_url=database_url, readback=readback, token_store=token_store,
