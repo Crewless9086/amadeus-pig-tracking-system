@@ -40,7 +40,12 @@ BOREHOLE_INDEX_NAME = 'idx_rootline_borehole_inventory_created'
 BOREHOLE_DESCRIPTION = 'Add exact borehole inventory partial index; retain malformed envelopes, full history and outstanding shutdown ownership.'
 BOREHOLE_EXPECTED_DEFINITION = "CREATE INDEX idx_rootline_borehole_inventory_created ON public.sam_live_stock_conversation_review_events USING btree (created_at DESC, review_event_id DESC) WHERE ((event_source = 'rootline_irrigation_execution'::text) AND ((jsonb_typeof((review_json -> 'rootline_execution'::text)) IS DISTINCT FROM 'object'::text) OR (jsonb_typeof(((review_json -> 'rootline_execution'::text) -> 'action'::text)) IS DISTINCT FROM 'string'::text) OR (((review_json -> 'rootline_execution'::text) ->> 'action'::text) = ANY (ARRAY['claim_borehole_before_on'::text, 'claim_borehole_off_attempt'::text, 'contain_borehole'::text, 'mark_borehole_active'::text, 'record_borehole_aborted'::text, 'record_borehole_completed'::text, 'record_borehole_on_outcome'::text, 'record_execution_not_dispatched'::text]))))"
 BOREHOLE_CREATE_SQL = "CREATE INDEX CONCURRENTLY idx_rootline_borehole_inventory_created on public.sam_live_stock_conversation_review_events (created_at desc,review_event_id desc) where event_source='rootline_irrigation_execution' and (jsonb_typeof(review_json->'rootline_execution') is distinct from 'object' or jsonb_typeof(review_json->'rootline_execution'->'action') is distinct from 'string' or review_json->'rootline_execution'->>'action'=any(ARRAY['claim_borehole_before_on','claim_borehole_off_attempt','contain_borehole','mark_borehole_active','record_borehole_aborted','record_borehole_completed','record_borehole_on_outcome','record_execution_not_dispatched']::text[]))"
-MIGRATION_IDS = frozenset((MIGRATION_ID, RESTORATION_MIGRATION_ID, CAMP_MIGRATION_ID, AUXILIARY_MIGRATION_ID, NOTIFICATION_MIGRATION_ID, BOREHOLE_MIGRATION_ID))
+PARENT_HISTORY_MIGRATION_ID = '20261203155813_rootline_parent_history_index'
+PARENT_HISTORY_INDEX_NAME = 'idx_rootline_parent_history_created'
+PARENT_HISTORY_DESCRIPTION = 'Add exact parent irrigation history partial index; preserve all accounting rows, receipt proofs and chronological ordering.'
+PARENT_HISTORY_EXPECTED_DEFINITION = "CREATE INDEX idx_rootline_parent_history_created ON public.sam_live_stock_conversation_review_events USING btree (created_at, review_event_id) WHERE ((event_source = 'rootline_irrigation_execution'::text) AND (((review_json -> 'rootline_execution'::text) ->> 'action'::text) = ANY (ARRAY['record_eligibility'::text, 'claim_before_on'::text, 'mark_active'::text, 'record_completed'::text, 'record_job_resolution'::text, 'contain_zone'::text, 'record_ambiguous_shutdown'::text, 'record_claim_recovery'::text, 'record_execution_not_dispatched'::text, 'record_on_outcome'::text])))"
+PARENT_HISTORY_CREATE_SQL = "CREATE INDEX CONCURRENTLY idx_rootline_parent_history_created on public.sam_live_stock_conversation_review_events (created_at,review_event_id) where event_source='rootline_irrigation_execution' and review_json->'rootline_execution'->>'action'=any(ARRAY['record_eligibility','claim_before_on','mark_active','record_completed','record_job_resolution','contain_zone','record_ambiguous_shutdown','record_claim_recovery','record_execution_not_dispatched','record_on_outcome']::text[])"
+MIGRATION_IDS = frozenset((MIGRATION_ID, RESTORATION_MIGRATION_ID, CAMP_MIGRATION_ID, AUXILIARY_MIGRATION_ID, NOTIFICATION_MIGRATION_ID, BOREHOLE_MIGRATION_ID, PARENT_HISTORY_MIGRATION_ID))
 
 
 def _contracts(migration_id):
@@ -59,6 +64,8 @@ def _contracts(migration_id):
         return ((NOTIFICATION_INDEX_NAME, NOTIFICATION_EXPECTED_DEFINITION, NOTIFICATION_CREATE_SQL, "rootline_notification_transition_index"),)
     if migration_id == BOREHOLE_MIGRATION_ID:
         return ((BOREHOLE_INDEX_NAME, BOREHOLE_EXPECTED_DEFINITION, BOREHOLE_CREATE_SQL, "rootline_borehole_inventory_index"),)
+    if migration_id == PARENT_HISTORY_MIGRATION_ID:
+        return ((PARENT_HISTORY_INDEX_NAME, PARENT_HISTORY_EXPECTED_DEFINITION, PARENT_HISTORY_CREATE_SQL, "rootline_parent_history_index"),)
     raise ValueError("unregistered_concurrent_index_migration")
 
 
