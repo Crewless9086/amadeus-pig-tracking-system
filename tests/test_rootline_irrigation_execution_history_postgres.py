@@ -101,6 +101,12 @@ def history(disposable_url, monkeypatch, record_property):
 
     event_source = "rootline-history-test-" + uuid.uuid4().hex
     monkeypatch.setattr(store, "EVENT_SOURCE", event_source)
+    # The production partial-index predicate has a fixed source literal. Keep
+    # this isolated-source differential fixture aligned without changing its
+    # assertions; canonical index selection is covered by the index tests.
+    for name in ("_BOREHOLE_CANDIDATE_SQL", "_BOREHOLE_IDLE_SQL"):
+        monkeypatch.setattr(store, name, getattr(store, name).replace(
+            "'rootline_irrigation_execution'", "'" + event_source + "'"))
     monkeypatch.setenv("DATABASE_URL", disposable_url)
     real_factory = bounded.connect_bounded_rootline_postgres
 
