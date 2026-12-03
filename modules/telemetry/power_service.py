@@ -1,5 +1,6 @@
 import hashlib
 import json
+import math
 import os
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -496,11 +497,46 @@ def evaluate_power_alerts(payload=None, provided_api_key="", database_url=None):
     }, 200
 
 
+def _empty_sunsynk_measurement(raw):
+    """Identify the provider's empty measurement, not legitimate zero power."""
+    if not isinstance(raw, dict):
+        return False
+    flow, output = raw.get("flow"), raw.get("output")
+    if not isinstance(flow, dict) or not isinstance(output, dict):
+        return False
+    flow, output = flow.get("data"), output.get("data")
+    if not isinstance(flow, dict) or not isinstance(output, dict):
+        return False
+    measured_at = flow.get("time")
+    if measured_at is not None and not (isinstance(measured_at, str) and not measured_at.strip()):
+        return False
+
+    def supplied(value):
+        if isinstance(value, bool) or not isinstance(value, (int, float, str, Decimal)):
+            return False
+        try:
+            return math.isfinite(float(value))
+        except (ValueError, OverflowError):
+            return False
+
+    if any(supplied(output.get(key)) for key in ("fac", "pac", "pInv")):
+        return False
+    vip = output.get("vip")
+    if isinstance(vip, list) and any(
+        supplied(entry.get(key)) for entry in vip if isinstance(entry, dict)
+        for key in ("volt", "current", "power")
+    ):
+        return False
+    return True
+
+
 def _normalize_power_payload(payload):
     if not isinstance(payload, dict):
         raise ValueError("Payload must be a JSON object.")
 
     source_id = str(payload.get("source_id") or DEFAULT_POWER_SOURCE_ID).strip()
+    if source_id == DEFAULT_POWER_SOURCE_ID and _empty_sunsynk_measurement(payload.get("raw_payload")):
+        raise ValueError("sunsynk_measurement_unavailable")
     reading_at = _parse_reading_at(
         payload.get("reading_at")
         or payload.get("timestamp_za")
