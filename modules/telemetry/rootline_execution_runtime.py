@@ -954,7 +954,9 @@ def _bounded_irrigation_admission(function):
                         remaining_seconds()
                     except RootlineCycleDeadlineExceeded:
                         expired = True
-                result = {**_safe("execution_cycle_deadline_deferred" if expired
+                failure = _execution_store_hold(exc).get("irrigation_failure")
+                result = {**({"irrigation_failure": failure} if failure else {}),
+                    **_safe("execution_cycle_deadline_deferred" if expired
                     else "execution_store_degraded_hold"), "success": False,
                     "writes_farm_data": None if effects["canonical_write_attempted"] else False,
                     "canonical_write_state": "unknown" if effects["canonical_write_attempted"] else "none",
@@ -1058,8 +1060,8 @@ def run_rootline_execution_cycle(*, notify, environ=None, now=None, database_url
                     "command_authority": False, "hardware_control": False}}
     try:
         stored = store("record_eligibility", artifact)
-    except RootlineExecutionStoreUnavailable:
-        return _execution_store_hold()
+    except RootlineExecutionStoreUnavailable as exc:
+        return _execution_store_hold(exc)
     if not isinstance(stored, dict) or stored.get("success") is not True:
         return {**_safe("eligibility_persistence_unproven"), "success": False}
     zone = artifact["zone_id"]

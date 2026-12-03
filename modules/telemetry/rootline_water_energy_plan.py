@@ -924,9 +924,21 @@ def revise_program_remainder(saved, evidence, *, now=None, database_url=None,
             with owned.cursor() as cursor:
                 cursor.execute("select pg_advisory_xact_lock(hashtextextended(%s,0))",
                     ("rootline-water-energy:" + saved["operating_date"],))
-            current, status = get_current_water_energy_plan(saved["operating_date"], database_url, connection=owned)
-            if current.get("generation") != saved.get("generation"):
-                return current, status
+                # The normal CAS path needs identity only, not the full history.
+                # Keep the same join so a missing generation never authorizes append.
+                cursor.execute("""select g.generation
+                    from public.rootline_water_energy_plan_identities i
+                    join public.rootline_water_energy_plan_generations g
+                      on g.plan_id=i.plan_id and g.generation=i.current_generation
+                    where i.operating_date=%s""", (saved["operating_date"],))
+                generation_row = cursor.fetchone()
+            expected = saved.get("generation")
+            current_generation = generation_row[0] if generation_row else None
+            if not (type(expected) is int and expected > 0
+                    and type(current_generation) is int and current_generation == expected):
+                current, status = get_current_water_energy_plan(saved["operating_date"], database_url, connection=owned)
+                if current.get("generation") != expected:
+                    return current, status
             return _append_program_readback(candidate, actor_identity, database_url, owned)
     except Exception as exc:
         return _unavailable("daily_program_revision_unavailable", saved["operating_date"], exc), 503
@@ -2724,5 +2736,12 @@ def _unavailable(status, selected, exc=None):
         "authority": deepcopy(AUTHORITY),
     }
     if exc:
+        from modules.telemetry.rootline_failure_diagnostics import exception_failure, sanitize_failure
         result["error_type"] = exc.__class__.__name__
+        try:
+            diagnostics = exception_failure(exc)
+            diagnostics.update(sanitize_failure({"sqlstate": getattr(exc, "sqlstate", None)}))
+            result["failure_diagnostics"] = diagnostics
+        except Exception:
+            pass  # Optional diagnostics never replace the original unavailable result.
     return result
