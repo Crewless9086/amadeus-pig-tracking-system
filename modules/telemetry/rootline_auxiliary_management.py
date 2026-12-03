@@ -173,9 +173,12 @@ def build_auxiliary_tasks(*, batch, power=None, verified_mixing=None,
     batch_ready=(batch.get("state")=="batch_reported_prepared" or
         (timed_control_enabled() and batch.get("state")=="monday_batch_due"))
     mixer_ready=batch_ready or timed_control_enabled()
+    command_target_met = (command_sessions and history_complete
+        and accounting["command_accounted_microseconds"] >= 1_800_000_000
+        and accounting["command_shortfall_microseconds"] == 0)
     mixer_status=("Await batch" if not mixer_ready
                   else "Needs Data" if not history_complete else (
-                      "Completed" if accounting["controller_completed_seconds"] >= 1800
+                      "Completed" if command_target_met or accounting["controller_completed_seconds"] >= 1800
                       else "Budget reserved") if available_seconds==0
                   else "Needs Data" if not has_power
                   else "Run later" if low_power else "Run now")
@@ -193,6 +196,7 @@ def build_auxiliary_tasks(*, batch, power=None, verified_mixing=None,
             "physical_mixing_outcome":"Unknown"} if command_sessions else {}),
         "reason":("fertilizer_batch_not_reported_prepared" if not mixer_ready
                   else "mixing_history_incomplete" if not history_complete
+                  else "daily_command_mixing_target_met" if command_target_met
                   else "daily_mixing_budget_reserved" if available_seconds==0
                   else "power_evidence_unavailable" if not has_power
                   else "prefer_solar_or_soc_window" if low_power
@@ -478,8 +482,30 @@ def closed_fertilizer_control_progress(rows, *, operating_date, zone_ids, now):
             "final_injector_off_evidence": {"observed_at": previous.isoformat(), "zone_execution_id": identity,
                 "command_execution": children[-1], "shutdown_verified": False},
             "physical_flow_verified": False, "delivered_volume": "Unavailable", "nutrient_dose": "Unknown"}
-        if not any(r.get("action") == "record_fertilizer_sequence_completed"
-                and {k: v for k, v in r.items() if k not in {"action", "event_id"}} == summary for r in rows):
+        def equivalent_completion(row):
+            from modules.telemetry.rootline_irrigation_execution_store import _event_id
+            if row.get("event_id") is not None and row["event_id"] != _event_id("record_fertilizer_sequence_completed", row):
+                return False
+            body = {k: v for k, v in row.items() if k not in {"action", "event_id"}}
+            if body == summary:
+                return True
+            # The earlier live-postflow writer used the same deterministic ID.
+            # Recognize its exact packet only after the complete closed chain
+            # above proves every pulse, binding, gap and final flush.
+            if not row.get("event_id") or "completion_contract" in body or "completed_injection_executions" in body:
+                return False
+            active = body.get("command_parent_execution")
+            if (not isinstance(active, dict) or active.get("action") != "mark_active"
+                    or active.get("state") != "Active" or active not in chain
+                    or active.get("command_on_receipt") != parent["command_on_receipt"]):
+                return False
+            legacy = {k: v for k, v in summary.items()
+                if k not in {"completion_contract", "completed_injection_executions"}}
+            legacy["command_parent_execution"] = active
+            return body == legacy
+        existing = [r for r in rows if r.get("action") == "record_fertilizer_sequence_completed"
+            and r.get("execution_id") == summary["execution_id"]]
+        if not existing or not all(equivalent_completion(r) for r in existing):
             result.append(summary)
     return result
 

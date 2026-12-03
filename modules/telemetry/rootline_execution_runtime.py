@@ -1015,8 +1015,8 @@ def run_rootline_execution_cycle(*, notify, environ=None, now=None, database_url
     try:
         with mandatory_safety():
             active = store("load_active", None)
-    except RootlineExecutionStoreUnavailable:
-        return _execution_store_hold()
+    except RootlineExecutionStoreUnavailable as exc:
+        return _execution_store_hold(exc)
     if active:
         with mandatory_safety():
             return advance_irrigation_execution(decision_id="", commissioning_id="",
@@ -1591,8 +1591,15 @@ def _safe(status):
             "borehole_authority": False, "fertilizer_authority": False}
 
 
-def _execution_store_hold():
-    return {**_safe("execution_store_degraded_hold"),
+def _execution_store_hold(exc=None):
+    diagnostics = {}
+    if exc is not None:
+        try:
+            from modules.telemetry.rootline_failure_diagnostics import exception_failure
+            diagnostics = {"irrigation_failure": exception_failure(exc)}
+        except Exception:
+            pass  # Diagnostic enrichment must not change the original hold.
+    return {**diagnostics,**_safe("execution_store_degraded_hold"),
             "autonomous_on_enabled": False,
             "durable_execution_truth_loaded": False,
             "current_segment_consumed": False,
