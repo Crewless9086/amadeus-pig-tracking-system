@@ -61,12 +61,14 @@ def run_rootline_managed_device_cycle(*, deadline_wait=None, **kwargs):
     # Long mixer segments return without extra inventory reads or waiting.
     def started(value):
         if (value.get("status") in {"auxiliary_started", "auxiliary_on_command_accepted"}
-                and (value.get("execution") or {}).get("auxiliary_device_id") in DEVICE_KEYS):
+                and (value.get("execution") or {}).get("auxiliary_device_id") in DEVICE_KEYS
+                and ((value.get("execution") or {}).get("auxiliary_device_id") == "FERTILIZER-INJECTION-CH1"
+                    or command_execution(value.get("execution") or {}))):
             return value["execution"]
         return next((row for child in value.get("outcomes", [])
             if isinstance(child, dict) for row in [started(child)] if row), None)
     active = started(result)
-    from modules.telemetry.rootline_command_acceptance import command_execution, active_command
+    from modules.telemetry.rootline_command_acceptance import active_command
     if active and command_execution(active) and active.get("auxiliary_device_id") == "FERTILIZER-INJECTION-CH1":
         # The existing minute scheduler inherits this canonical duty. Spending
         # the remainder of a planning cycle here systematically truncates a
@@ -704,7 +706,8 @@ def _supervise_owned_devices_unbounded(*, store, transport, energy_reader,
             result = advance_auxiliary_execution(eligibility={}, store=store,
                 transport=observed_transport, now=now, stop_for_energy=stop_for_energy,
                 auxiliary_device_id=identity, expected_execution_id=active.get("execution_id"), clock=clock)
-            if (identity == "FERTILIZER-MIXER-CH2" and result.get("status") in {
+            if (identity == "FERTILIZER-MIXER-CH2" and command_execution(active)
+                    and result.get("status") in {
                     "auxiliary_active", "auxiliary_command_duty_active"}):
                 continuation = _finish_injector_deadline(store=store, transport=transport,
                     clock=clock, wait=deadline_wait or sleep, horizon_seconds=120,

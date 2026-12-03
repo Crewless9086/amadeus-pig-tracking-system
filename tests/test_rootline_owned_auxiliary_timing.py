@@ -132,3 +132,22 @@ def test_existing_mixer_supervision_does_not_wait_over_earlier_camp():
         clock=rig.clock,deadline_wait=rig.wait)
     assert rig.calls==[NOW] and not rig.waits
     assert result['outcomes'][0]['execution']['command_program_completed'] is False
+
+
+@pytest.mark.parametrize('new_start',[True,False])
+def test_native_mixer_does_not_enter_command_deadline_wait(monkeypatch,new_start):
+    rig=Rig();rig.active.pop('acceptance_mode');rig.active.pop('command_on_receipt')
+    rig.store0.auxiliary[rig.identity]=deepcopy(rig.active)
+    helper_calls=[]
+    def forbidden(**kwargs):
+        helper_calls.append(kwargs)
+        raise AssertionError('native mixer entered command wait')
+    monkeypatch.setattr(managed,'_finish_injector_deadline',forbidden)
+    if new_start:
+        monkeypatch.setattr(managed,'_run_rootline_managed_device_cycle',lambda **kw:{'status':'auxiliary_started','execution':deepcopy(rig.active),'hardware_commands':1})
+        managed.run_rootline_managed_device_cycle(store=rig.store,transport=rig,clock=rig.clock,deadline_wait=rig.wait,environ=ENV)
+    else:
+        monkeypatch.setattr(managed,'advance_auxiliary_execution',lambda **kw:{'status':'auxiliary_active','execution':deepcopy(rig.active)})
+        managed._supervise_owned_devices(store=rig.store,transport=rig,energy_reader=lambda:{'mixing_continue_eligible':True},borehole_safety_reader=None,clock=rig.clock,deadline_wait=rig.wait)
+    assert not rig.waits and not rig.calls
+    assert helper_calls == []
