@@ -134,6 +134,12 @@ def read_canonical_irrigation_history(database_url=None, *, connect=None, now=No
                         where event_source='rootline_irrigation_execution'
                           and review_json->'rootline_execution'->>'action'
                               = any(%s)
+                          -- Exact literal predicate also qualifies generic prepared plans.
+                          and review_json->'rootline_execution'->>'action'=any(ARRAY[
+                            'record_eligibility','claim_before_on','mark_active','record_completed',
+                            'record_job_resolution','contain_zone','record_ambiguous_shutdown',
+                            'record_claim_recovery','record_execution_not_dispatched','record_on_outcome'
+                          ]::text[])
                         """ + (" and created_at <= %s" if evidence_cutoff is not None else "") +
                         " order by created_at,review_event_id",
                         (list(PARENT_ACCOUNTING_ACTIONS), evidence_cutoff) if evidence_cutoff is not None
