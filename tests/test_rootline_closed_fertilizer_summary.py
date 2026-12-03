@@ -181,3 +181,41 @@ def test_two_hour_parent_requires_all_four_pinned_pulses():
     summary = project(rows)
     assert len(summary) == 1 and summary[0]["pulse_count"] == 4
     assert project([r for r in rows if r["execution_id"] != "SYNTHETIC-PULSE-4"]) == []
+
+
+def legacy_completion(rows):
+    from modules.telemetry.rootline_irrigation_execution_store import _event_id
+    packet = project(rows)[0]
+    packet.pop("completion_contract"); packet.pop("completed_injection_executions")
+    packet["command_parent_execution"] = deepcopy(next(r for r in rows if r["action"] == "mark_active"))
+    return {**packet, "action": "record_fertilizer_sequence_completed",
+        "event_id": _event_id("record_fertilizer_sequence_completed", packet)}
+
+
+def test_existing_live_postflow_completion_is_preserved_without_duplicate():
+    rows = history(); old = legacy_completion(rows); original = deepcopy(rows+[old])
+    assert project(original) == []
+    assert original == rows+[old]
+    # Exactly equivalent prior receipts are idempotent, not rewritten/upgraded.
+    assert project(rows+[old, deepcopy(old)]) == []
+
+
+@pytest.mark.parametrize("damage", ["count", "parent", "parent_on", "final_off", "physical", "id", "extra", "contract"])
+def test_legacy_completion_mismatch_remains_a_canonical_conflict(damage):
+    rows = history(); expected = project(rows); old = legacy_completion(rows)
+    if damage == "count": old["pulse_count"] = 3
+    elif damage == "parent": old["command_parent_execution"]["job_sha256"] = "b"*64
+    elif damage == "parent_on": old["command_parent_execution"]["command_on_receipt"]["receipt_sha256"] = "b"*64
+    elif damage == "final_off": old["final_injector_off_evidence"]["observed_at"] = NOW.isoformat()
+    elif damage == "physical": old["physical_flow_verified"] = True
+    elif damage == "id": old["event_id"] = "WRONG"
+    elif damage == "extra": old["unexpected"] = True
+    elif damage == "contract": old["completion_contract"] = "unknown"
+    assert project(rows+[old]) == expected
+    assert project(rows+[legacy_completion(rows), old]) == expected
+
+
+def test_legacy_completion_cannot_hide_later_child_duty():
+    rows = history(); old = legacy_completion(rows)
+    rows.append({"action": "claim_auxiliary_off_attempt", "execution_id": "SYNTHETIC-PULSE-2", "attempt": 2})
+    assert project(rows+[old]) == []

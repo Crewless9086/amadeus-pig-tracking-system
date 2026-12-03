@@ -66,3 +66,53 @@ def test_inventory_failure_survives_scheduler_without_enabling_commands(kind):
     assert projected['error_type']=={'wrapped':'RootlineExecutionStoreUnavailable','cycle':'RootlineCycleDeadlineExceeded','malformed':'RootlineExecutionStoreUnavailable','unknown':'UnknownError'}[kind]
     if kind=='wrapped':assert projected['cause_type']=='QueryCanceled' and projected['sqlstate']=='57014'
     assert 'private' not in json.dumps(result) and 'secret' not in json.dumps(result)
+
+
+@pytest.mark.parametrize("hostile", [False, True])
+def test_autonomous_active_load_preserves_hold_and_sanitized_diagnostics(monkeypatch, hostile):
+    from modules.telemetry import rootline_execution_runtime as runtime
+    calls = []
+    error = execution.RootlineExecutionStoreUnavailable("load_active")
+    if hostile:
+        class Hostile(execution.RootlineExecutionStoreUnavailable):
+            @property
+            def failure_diagnostics(self): raise RuntimeError("private metadata")
+        error = Hostile("load_active")
+    else:
+        error.failure_diagnostics = {"cause_type": "QueryCanceled", "sqlstate": "57014",
+            "query_elapsed_ms": 3001, "statement_timeout_ms": 3000, "secret": "private SQL"}
+    def store(action, payload):
+        calls.append(action)
+        assert action == "load_active"
+        raise error
+    monkeypatch.setattr(runtime, "_attach_controller_availability", lambda *a: None)
+    result = runtime.run_rootline_execution_cycle(notify=lambda *a, **k: pytest.fail("no notice"),
+        environ={}, store=store, token_store=object(), transport=object(),
+        evidence_loader=lambda **k: pytest.fail("no optional read"),
+        now=datetime(2026,12,3,tzinfo=timezone.utc))
+    assert calls == ["load_active"]
+    assert result["status"] == "execution_store_degraded_hold"
+    assert result["autonomous_on_enabled"] is False and result["durable_execution_truth_loaded"] is False
+    assert result["current_segment_consumed"] is False and result["degraded"] is True
+    if not hostile:
+        assert result["irrigation_failure"]["store_action"] == "load_active"
+        assert result["irrigation_failure"]["sqlstate"] == "57014"
+        assert result["irrigation_failure"]["statement_timeout_ms"] == 3000
+    assert "private" not in json.dumps(result)
+    from modules.oom_sakkie import automatic_reassessment_scheduler as scheduler
+    records = {}
+    def schedule_store(action, identity, body):
+        if action == "load_latest_outcome": return {}
+        if action == "load_schedule": return records.get(identity)
+        assert action in {"claim_schedule", "record_outcome"}
+        records[identity] = body
+        return {"success": True, "created": True}
+    at = datetime(2026,12,3,tzinfo=timezone.utc)
+    scheduler.run_due_reassessment(payload={"scheduler_identity": scheduler.SCHEDULER_IDENTITY,
+        "specialist": "ROOTLINE", "due_at": at.isoformat(), "evidence_cutoff": at.isoformat()},
+        invoke=lambda: result, store=schedule_store, now=at)
+    serialized = json.loads(json.dumps(next(iter(records.values()))))
+    if not hostile:
+        assert serialized["irrigation_failure"] == result["irrigation_failure"]
+    assert serialized["hardware_commands"] == serialized["telegram_sends"] == 0
+    assert "private" not in json.dumps(serialized)

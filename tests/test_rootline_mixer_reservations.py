@@ -738,3 +738,29 @@ def test_future_mixer_runtime_must_outlast_existing_dispatch_window(seconds):
     assert value['eligible'] is (seconds>30)
     if seconds<=30:
         assert value['status']=='mixing_runtime_below_dispatch_window'
+
+
+@pytest.mark.parametrize("last_elapsed,completed", [(635_350_732, True), (599_000_000, False)])
+def test_task_label_uses_real_command_accounting_without_physical_credit(last_elapsed, completed):
+    rows = []; at = NOW
+    for number in range(3):
+        session = mixer.project_mixer_sessions(rows, now=at)["mixer_session"]
+        elapsed = last_elapsed if number == 2 else 600_000_000
+        rows.extend(chain(at=at, session=session, elapsed_us=elapsed, identity="LABEL-"+str(number)))
+        at += timedelta(microseconds=elapsed+1_000_000)
+    original = deepcopy(rows)
+    with ca.scope(ENV), timed_control_scope(ENV):
+        result = build_auxiliary_tasks(batch={}, verified_mixing=rows,
+            mixing_history_complete_through=at.isoformat(), now=at)
+    task = result["irrigation_auxiliary_tasks"][0]
+    assert (task["decision"] == "Completed") is completed
+    assert task["controller_completed_minutes_today"] == 0
+    assert task["physical_mixing_outcome"] == "Unknown"
+    if completed:
+        assert task["command_accounted_seconds_today"] == 1835.350732
+        assert task["command_shortfall_seconds_today"] == 0
+        assert task["planned_seconds"] == 0
+        assert task["reason"] == "daily_command_mixing_target_met"
+    else:
+        assert task["command_shortfall_seconds_today"] == 1
+    assert rows == original
