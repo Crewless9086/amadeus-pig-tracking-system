@@ -27,14 +27,27 @@ def safe_daily_plan_diagnostics(result):
             "canonical_plan_append_failed", "canonical_plan_readback_mismatch",
             "canonical_evidence_unavailable", "owner_identity_required",
             "unsafe_or_invalid_plan", "database_not_configured",
+            "saved_daily_program_unavailable", "daily_program_revision_unavailable",
+            "water_energy_schema_unavailable", "no_current_water_energy_plan",
+            "nightly_forecast_missing_new_starts_held",
+            "canonical_program_history_unavailable_new_starts_held",
+            "saved_daily_program_missing_new_starts_held",
             "scheduled_reassessment_evidence_unavailable",
             "scheduled_reassessment_evidence_cutoff_unproven",
             "scheduled_reassessment_evidence_after_cutoff"},
         "daily_plan_error_type": {"RootlineCycleDeadlineExceeded", "RootlineReadGroupDeadlineExceeded", "TimeoutError",
             "RuntimeError", "ValueError", "TypeError", "ConnectionError", "OperationalError"},
     }
-    return {key: (value if isinstance(value, str) and value in labels else "other")
-        for key, labels in allowed.items() if (value := result.get(key)) not in (None, "")}
+    from modules.telemetry.rootline_failure_diagnostics import sanitize_failure
+    diagnostics = {}
+    try:
+        if result.get("daily_plan_failure") is not None:
+            diagnostics["daily_plan_failure"] = sanitize_failure(result["daily_plan_failure"])
+    except Exception:
+        pass
+    return {**{key: (value if isinstance(value, str) and value in labels else "other")
+        for key, labels in allowed.items() if (value := result.get(key)) not in (None, "")},
+        **diagnostics}
 
 
 def safe_plan_delivery_diagnostics(result):

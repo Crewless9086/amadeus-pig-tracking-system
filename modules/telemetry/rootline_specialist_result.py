@@ -231,7 +231,7 @@ def refresh_current_rootline_specialist_result(
         now=generated_at, actor_identity=actor_identity, _replace_history=True)
     if status >= 400 or saved.get("success") is not True:
         return measured("plan_enrichment", _with_provider_availability,
-            _unavailable_result(selected_date, generated_at, saved.get("status")),
+            _unavailable_result(selected_date, generated_at, saved.get("status"), failure=saved.get("failure_diagnostics")),
             database_url=database_url, now=generated_at, _read_results=presentation)
     if evidence_cutoff is not None:
         saved_cutoff = datetime.fromisoformat(saved["daily_program"]["creation_cutoff"])
@@ -243,7 +243,7 @@ def refresh_current_rootline_specialist_result(
         database_url=database_url, actor_identity=actor_identity)
     if status >= 400 or current.get("success") is not True:
         return measured("plan_enrichment", _with_provider_availability,
-            _unavailable_result(selected_date, generated_at, current.get("status")),
+            _unavailable_result(selected_date, generated_at, current.get("status"), failure=current.get("failure_diagnostics")),
             database_url=database_url, now=generated_at, _read_results=presentation)
     result = project_water_energy_plan(current, now=generated_at)
     result["canonical_plan"] = {key: current.get(key) for key in (
@@ -1045,8 +1045,16 @@ def _as_za(value):
     return value.astimezone(ZA_TZ)
 
 
-def _unavailable_result(selected_date, now, reason):
+def _unavailable_result(selected_date, now, reason, *, failure=None):
+    from modules.telemetry.rootline_failure_diagnostics import sanitize_failure
+    diagnostics = {}
+    if failure is not None:
+        try:
+            diagnostics["failure_diagnostics"] = sanitize_failure(failure)
+        except Exception:
+            pass
     result = {
+        **diagnostics,
         "success": False,
         "contract_version": CONTRACT_VERSION,
         "result_id": f"ROOTLINE-RESULT-{selected_date.replace('-', '')}-UNAVAILABLE",

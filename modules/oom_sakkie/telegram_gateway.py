@@ -1280,7 +1280,7 @@ def handle_rootline_reassessment_trigger(payload, headers=None, environ=None, *,
                 return {"success": False, "status": "scheduled_reassessment_evidence_after_cutoff"}
             return current
         plan_context = {"current": None, "receipt": None, "error": None,
-            "stage": "not_started", "evidence_status": "", "work_started": False}
+            "stage": "not_started", "evidence_status": "", "failure_diagnostics": None, "work_started": False}
         def daily_plan_failure(exc):
             from modules.oom_sakkie.automatic_reassessment_scheduler import safe_daily_plan_diagnostics
             from modules.telemetry.rootline_bounded_read_group import RootlineReadGroupDeadlineExceeded
@@ -1298,7 +1298,8 @@ def handle_rootline_reassessment_trigger(payload, headers=None, environ=None, *,
                 "report_effects_unknown": unknown,
                 **safe_daily_plan_diagnostics({"daily_plan_stage": stage,
                     "daily_plan_status": plan_context["evidence_status"],
-                    "daily_plan_error_type": type(exc).__name__})}
+                    "daily_plan_error_type": type(exc).__name__,
+                    "daily_plan_failure": plan_context["failure_diagnostics"]})}
         def _ensure_daily_plan():
             if plan_context["receipt"] is not None:
                 return plan_context["current"], plan_context["receipt"]
@@ -1310,6 +1311,11 @@ def handle_rootline_reassessment_trigger(payload, headers=None, environ=None, *,
                 current = scheduled_loader()
                 if current.get("success") is not True:
                     plan_context["evidence_status"] = current.get("status") or current.get("reason")
+                    from modules.telemetry.rootline_failure_diagnostics import sanitize_failure
+                    try:
+                        plan_context["failure_diagnostics"] = sanitize_failure(current.get("failure_diagnostics"))
+                    except Exception:
+                        pass
                     raise RuntimeError("daily_plan_evidence_unavailable")
                 remaining_seconds()
                 plan_context["stage"] = "receipt_generation"

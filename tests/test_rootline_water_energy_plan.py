@@ -692,6 +692,9 @@ class MemoryProgrammeDB:
                             if created:
                                 db.appends+=1; plan['generation']=generation; db.plans[plan['operating_date']]=deepcopy(plan)
                             parent.rows=[(created,prior.get('generation') if prior else None,generation)]
+                        elif sql.lstrip().startswith('select g.generation'):
+                            plan=db.plans.get(str(params[0]))
+                            parent.rows=[] if not plan else [(plan['generation'],)]
                         elif 'where i.operating_date=%s' in sql:
                             plan=db.plans.get(str(params[0])); parent.rows=[] if not plan else [(
                                 deepcopy(plan),plan['generation'],plan['evidence_sha256'],
