@@ -12,7 +12,14 @@ from scripts import rootline_accounting_index as index
 from tests.test_rootline_registry_read_scope import URL,pg_connect
 H=Path(es.__file__).parents[2]
 ACTIONS=sorted({'claim_before_on','contain_zone','mark_active','mark_stopping','record_ambiguous_shutdown','record_auxiliary_on_outcome','record_claim_recovery','record_completed','record_execution_not_dispatched','record_on_outcome'})
-ORIGINAL=next(n.value for n in ast.walk(ast.parse(Path(es.__file__).read_text())) if isinstance(n,ast.Constant) and isinstance(n.value,str) and "jsonb_typeof(review_json->'rootline_execution')" in n.value and "%s" in n.value and "order by created_at desc,review_event_id desc" in n.value)
+# Restrict the reference to the original parameterized _load fallback;
+# unrelated inventory constants must never become this equivalence oracle.
+_LOAD = next(n for n in ast.parse(Path(es.__file__).read_text(encoding="utf-8")).body
+             if isinstance(n, ast.FunctionDef) and n.name == "_load")
+ORIGINAL, = [n.value for n in ast.walk(_LOAD)
+    if isinstance(n, ast.Constant) and isinstance(n.value, str)
+    and "jsonb_typeof(review_json->'rootline_execution')" in n.value
+    and "%s" in n.value and "order by created_at desc,review_event_id desc" in n.value]
 PREDICATE="event_source='rootline_irrigation_execution' and (jsonb_typeof(review_json->'rootline_execution') is distinct from 'object' or jsonb_typeof(review_json->'rootline_execution'->'action') is distinct from 'string' or review_json->'rootline_execution'->>'action'=any(ARRAY["+','.join("'"+a+"'" for a in ACTIONS)+"]::text[]))"
 CANDIDATE=es._CAMP_INVENTORY_SQL
 DDL=index.CAMP_CREATE_SQL.replace("CREATE INDEX CONCURRENTLY", "CREATE INDEX",1)
