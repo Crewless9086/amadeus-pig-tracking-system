@@ -271,3 +271,77 @@ def test_corrupt_full_off_receipt_cannot_be_hidden_by_compaction(db,mutation):
     add(db,[event('older'),broken,event('newest'),command_completion('newest')])
     actual,_=run(db,True);expected,_=run(db,False)
     assert actual==expected and actual[1]['execution_id']=='older'
+
+
+# Retained pre-repair SQL is an independent byte-for-byte result baseline.
+_ORIGINAL_IDLE_SQL = """with ledger as materialized (
+    select review_json->'rootline_execution' as body, created_at, review_event_id
+    from public.sam_live_stock_conversation_review_events
+    where event_source=%s
+      and (jsonb_typeof(review_json->'rootline_execution') is distinct from 'object'
+        or jsonb_typeof(review_json->'rootline_execution'->'action') is distinct from 'string'
+        or review_json->'rootline_execution'->>'action'=any(%s))
+), guarded as (
+    select *, bool_and(jsonb_typeof(body) is not distinct from 'object'
+        and jsonb_typeof(body->'action') is not distinct from 'string'
+        and jsonb_typeof(body->'execution_id') is not distinct from 'string') over () as supported,
+        bool_or(body->>'action' in ('record_borehole_aborted','record_execution_not_dispatched')
+            or body->'terminal_contract' is not null and body->'terminal_contract'<>'null'::jsonb)
+            over (partition by body->>'execution_id') as whole_group
+    from ledger
+)
+select supported, case when supported is not true or whole_group is true then body
+    else (select coalesce(jsonb_object_agg(key,value),'{}'::jsonb)
+        from jsonb_each(body) where key=any(case when body->>'action'='record_borehole_completed'
+            then array['action','execution_id','acceptance_mode','device_id','channel',
+                'claimed_at','command_duty_closed','command_off_receipt','shutdown_verified','operational_proof',
+                'canonical_completion_evidence','provider_final_off_evidence',
+                'physical_completion_evidence','provider_start_evidence']
+            else array['action','execution_id','state'] end)) end
+from guarded order by created_at desc,review_event_id"""
+
+
+@pytest.mark.parametrize("extra",[None,[],True,3,"raw",{"action":[]},event(None),event(3),event(""),
+    event("special","record_borehole_aborted"),event("special","record_execution_not_dispatched"),
+    event("special",terminal_contract="unknown"),event("special",terminal_contract=None),
+    {**command_completion("cmd"),"command_off_receipt":[]},
+    {**completion("legacy"),"provider_final_off_evidence":"malformed"}])
+def test_idle_projection_before_sort_preserves_exact_original_sql_rows(db,extra):
+    add(db,[event("legacy",details="x"*18000),completion("legacy"),
+        event("cmd",acceptance_mode="command_accepted",details="x"*18000),command_completion("cmd"),
+        event("special",details={"keep":"full"}),extra])
+    with connection() as c:
+        c.execute("set transaction isolation level repeatable read read only")
+        params=(es.EVENT_SOURCE,sorted(es._BOREHOLE_STATE_ACTIONS))
+        original=c.execute(db.query(_ORIGINAL_IDLE_SQL),params).fetchall()
+        candidate=c.execute(db.query(es._BOREHOLE_IDLE_SQL),params).fetchall()
+    assert original==candidate
+    def result(rows):
+        try:return ("value",es._active_borehole([row[1] for row in rows]))
+        except Exception as exc:return ("error",type(exc).__name__)
+    assert result(original)==result(candidate)
+
+
+def test_idle_projection_reduces_materialization_without_dropping_proof(db):
+    import hashlib
+    ballast=''.join(hashlib.sha256(str(n).encode()).hexdigest() for n in range(300))
+    rows=[]
+    for n in range(600):
+        identity='wide-idle-'+str(n)
+        rows.extend([event(identity,acceptance_mode='command_accepted',details=ballast),
+            {**command_completion(identity),'details':ballast}])
+    add(db,rows)
+    with connection() as c:
+        c.execute("set transaction isolation level repeatable read read only")
+        c.execute("set local work_mem='4MB'")
+        params=(es.EVENT_SOURCE,sorted(es._BOREHOLE_STATE_ACTIONS))
+        original=c.execute(db.query(_ORIGINAL_IDLE_SQL),params).fetchall()
+        candidate=c.execute(db.query(es._BOREHOLE_IDLE_SQL),params).fetchall()
+        old_plan=c.execute('explain (analyze true,buffers true,timing false,format json) '+
+            db.query(_ORIGINAL_IDLE_SQL),params).fetchone()[0]
+        new_plan=c.execute('explain (analyze true,buffers true,timing false,format json) '+
+            db.query(es._BOREHOLE_IDLE_SQL),params).fetchone()[0]
+    assert original==candidate and len(candidate)==1200
+    assert es._active_borehole([r[1] for r in candidate]) is None
+    assert old_plan[0]['Plan']['Temp Written Blocks']>0
+    assert new_plan[0]['Plan']['Temp Written Blocks']==0

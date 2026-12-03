@@ -1116,30 +1116,39 @@ order by l.created_at desc,l.review_event_id"""
 # Idle proof only: compact rows retain exactly the reducer's proof inputs.
 # Complex groups stay whole. A compact active result never becomes execution state.
 _BOREHOLE_IDLE_SQL = """with ledger as materialized (
-    select review_json->'rootline_execution' as body, created_at, review_event_id
-    from public.sam_live_stock_conversation_review_events
-    where event_source=%s
-      and (jsonb_typeof(review_json->'rootline_execution') is distinct from 'object'
-        or jsonb_typeof(review_json->'rootline_execution'->'action') is distinct from 'string'
-        or review_json->'rootline_execution'->>'action'=any(%s))
-), guarded as (
-    select *, bool_and(jsonb_typeof(body) is not distinct from 'object'
-        and jsonb_typeof(body->'action') is not distinct from 'string'
-        and jsonb_typeof(body->'execution_id') is not distinct from 'string') over () as supported,
-        bool_or(body->>'action' in ('record_borehole_aborted','record_execution_not_dispatched')
-            or body->'terminal_contract' is not null and body->'terminal_contract'<>'null'::jsonb)
-            over (partition by body->>'execution_id') as whole_group
-    from ledger
-)
-select supported, case when supported is not true or whole_group is true then body
-    else (select coalesce(jsonb_object_agg(key,value),'{}'::jsonb)
-        from jsonb_each(body) where key=any(case when body->>'action'='record_borehole_completed'
+    select case when jsonb_typeof(b.body)='object' then
+        (select coalesce(jsonb_object_agg(key,value),'{}'::jsonb)
+         from jsonb_each(b.body) where key=any(case when b.body->>'action'='record_borehole_completed'
             then array['action','execution_id','acceptance_mode','device_id','channel',
                 'claimed_at','command_duty_closed','command_off_receipt','shutdown_verified','operational_proof',
                 'canonical_completion_evidence','provider_final_off_evidence',
                 'physical_completion_evidence','provider_start_evidence']
-            else array['action','execution_id','state'] end)) end
-from guarded order by created_at desc,review_event_id"""
+            else array['action','execution_id','state'] end))
+        else b.body end as compact_body,
+        b.body->>'execution_id' as identity,
+        (jsonb_typeof(b.body) is not distinct from 'object'
+         and jsonb_typeof(b.body->'action') is not distinct from 'string'
+         and jsonb_typeof(b.body->'execution_id') is not distinct from 'string') as row_supported,
+        (b.body->>'action' in ('record_borehole_aborted','record_execution_not_dispatched')
+         or b.body->'terminal_contract' is not null and b.body->'terminal_contract'<>'null'::jsonb) as whole_record,
+        created_at, review_event_id
+    from public.sam_live_stock_conversation_review_events
+    cross join lateral (select review_json->'rootline_execution' as body offset 0) b
+    where event_source=%s
+      and (jsonb_typeof(b.body) is distinct from 'object'
+        or jsonb_typeof(b.body->'action') is distinct from 'string'
+        or b.body->>'action'=any(%s))
+), guarded as (
+    select *, bool_and(row_supported) over () as supported,
+        bool_or(whole_record) over (partition by identity) as whole_group
+    from ledger
+)
+select supported, case when supported is not true or whole_group is true then
+    (select e.review_json->'rootline_execution'
+     from public.sam_live_stock_conversation_review_events e
+     where e.review_event_id=g.review_event_id)
+    else compact_body end
+from guarded g order by created_at desc,review_event_id"""
 
 
 def _load_active_borehole(cursor):
