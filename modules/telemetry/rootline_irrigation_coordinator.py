@@ -512,7 +512,6 @@ def _recover_auxiliary(active,store,transport,now,*,stop_for_energy=False,clock=
             reason = "manual_isolation"
         if active.get("state") == "Active" and reason is None:
             if (active.get("device_type") == "fertilizer_injection_valve"
-                    and deadline is not None and now < deadline
                     and not _injection_parent_still_on(active, store, transport, now,
                         clock=clock, allow_deadline_stop=True)):
                 reason = "irrigation_parent_lost"

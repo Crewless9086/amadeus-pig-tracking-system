@@ -39,11 +39,18 @@ class Rig:
             horizon_seconds=120,verify_parent=True,**kwargs)
 
 @pytest.mark.parametrize('mixer',[False,True])
-def test_due_off_does_not_need_parent_or_other_inventory(mixer):
+def test_due_off_preserves_injector_parent_loss_accounting(mixer):
     rig=Rig(mixer);rig.now+=timedelta(seconds=79);rig.bad_parent=True
     result=managed.supervise_owned_injector(store=rig.store,transport=rig,clock=rig.clock,deadline_wait=rig.wait)
     assert result['short_auxiliary_handled'] and len(rig.calls)==1
-    assert not {'load_active','load_active_borehole'} & set(rig.reads)
+    assert 'load_active_borehole' not in rig.reads
+    if mixer:
+        assert 'load_active' not in rig.reads
+    else:
+        assert 'load_active' in rig.reads
+        terminal=next(r for r in rig.store0.rows if r['action']=='record_auxiliary_completed')
+        assert terminal['reason']=='irrigation_parent_lost'
+        assert terminal['command_program_completed'] is False
     managed.supervise_owned_injector(store=rig.store,transport=rig,clock=rig.clock,deadline_wait=rig.wait)
     assert len(rig.calls)==1
 
