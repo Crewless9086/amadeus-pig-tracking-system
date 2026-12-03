@@ -1099,7 +1099,9 @@ _BOREHOLE_CANDIDATE_SQL = """with ledger as materialized (
          and jsonb_typeof(b.body->'action') is not distinct from 'string'
          and jsonb_typeof(b.body->'execution_id') is not distinct from 'string') as supported,
         created_at, review_event_id
-    from public.sam_live_stock_conversation_review_events
+    from (select review_json,created_at,review_event_id,event_source
+        from public.sam_live_stock_conversation_review_events where event_source='rootline_irrigation_execution' and (jsonb_typeof(review_json->'rootline_execution') is distinct from 'object' or jsonb_typeof(review_json->'rootline_execution'->'action') is distinct from 'string' or review_json->'rootline_execution'->>'action'=any(ARRAY['claim_borehole_before_on','claim_borehole_off_attempt','contain_borehole','mark_borehole_active','record_borehole_aborted','record_borehole_completed','record_borehole_on_outcome','record_execution_not_dispatched']::text[]))
+        order by created_at desc,review_event_id desc offset 0) inventory
     cross join lateral (select review_json->'rootline_execution' as body offset 0) b
     where event_source=%s
       and (jsonb_typeof(b.body) is distinct from 'object'
@@ -1140,7 +1142,9 @@ _BOREHOLE_IDLE_SQL = """with ledger as materialized (
         (b.body->>'action' in ('record_borehole_aborted','record_execution_not_dispatched')
          or b.body->'terminal_contract' is not null and b.body->'terminal_contract'<>'null'::jsonb) as whole_record,
         created_at, review_event_id
-    from public.sam_live_stock_conversation_review_events
+    from (select review_json,created_at,review_event_id,event_source
+        from public.sam_live_stock_conversation_review_events where event_source='rootline_irrigation_execution' and (jsonb_typeof(review_json->'rootline_execution') is distinct from 'object' or jsonb_typeof(review_json->'rootline_execution'->'action') is distinct from 'string' or review_json->'rootline_execution'->>'action'=any(ARRAY['claim_borehole_before_on','claim_borehole_off_attempt','contain_borehole','mark_borehole_active','record_borehole_aborted','record_borehole_completed','record_borehole_on_outcome','record_execution_not_dispatched']::text[]))
+        order by created_at desc,review_event_id desc offset 0) inventory
     cross join lateral (select review_json->'rootline_execution' as body offset 0) b
     where event_source=%s
       and (jsonb_typeof(b.body) is distinct from 'object'
