@@ -894,7 +894,7 @@ def _next_pulse_index(context,now):
     start=_time((context.get("zone_start_evidence") or {}).get("observed_at"))
     if start is None: return -1
     phase=max(0,int((now-start).total_seconds())//3600)
-    done=context.get("completed_pulse_numbers")
+    done=context.get("consumed_pulse_numbers", context.get("completed_pulse_numbers"))
     if not isinstance(done,list): done=list(range(1,int(context.get("completed_pulses") or 0)+1))
     for index in range(phase*_per_hour(context),min((phase+1)*_per_hour(context),_pulse_limit(context))):
         if index+1 not in done: return index

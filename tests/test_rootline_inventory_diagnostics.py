@@ -28,7 +28,8 @@ def test_real_store_wrapper_retains_only_typed_database_cause(monkeypatch,phase,
     with pytest.raises(execution.RootlineExecutionStoreUnavailable) as caught:
         execution.rootline_irrigation_execution_store('load_active_auxiliaries',None)
     assert caught.value.__cause__ is error
-    assert exception_failure(caught.value)=={'error_type':'RootlineExecutionStoreUnavailable','store_action':'load_active_auxiliaries',**expected}
+    assert exception_failure(caught.value)=={'error_type':'RootlineExecutionStoreUnavailable','store_action':'load_active_auxiliaries',**expected,
+        **({'read_stage':'connection_setup'} if phase=='connect' else {})}
     assert 'private' not in json.dumps(exception_failure(caught.value))
 
 @pytest.mark.parametrize('kind',['wrapped','cycle','malformed','unknown'])

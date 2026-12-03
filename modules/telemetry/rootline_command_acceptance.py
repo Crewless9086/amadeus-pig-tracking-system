@@ -316,6 +316,28 @@ def active_irrigation_duty(rows, *, now):
     return active if len(natives) <= 1 else None
 
 
+def _closed_consumed_injection(value, rows):
+    """A closed accepted dose spends its ordinal, not completion credit."""
+    if (value.get("injector_timing_contract") != INJECTOR_TARGET_V2
+            or injector_target_binding(value) is None
+            or not command_confirmed(value.get("command_on_receipt"), value, "ON")
+            or not command_confirmed(value.get("command_off_receipt"), value, "OFF")
+            or not terminal_matches_rows(value, rows)):
+        return False
+    chain = [row for row in rows if isinstance(row, dict)
+        and row.get("execution_id") == value.get("execution_id")]
+    terminals = [row for row in chain if row.get("action") == "record_auxiliary_completed"]
+    if len(terminals) != 1 or terminals[0] != value:
+        return False
+    after = chain[chain.index(terminals[0])+1:]
+    return not any(row.get("action") in {
+        "claim_auxiliary_before_on", "claim_auxiliary_dispatch", "record_auxiliary_on_outcome",
+        "mark_auxiliary_active", "claim_auxiliary_off_attempt", "record_auxiliary_off_outcome",
+        "contain_auxiliary_device", "record_auxiliary_startup_aborted", "record_execution_not_dispatched"}
+        or row.get("manual_isolation_active") is True or row.get("manual_off_active") is True
+        for row in after)
+
+
 def irrigation_context(active, auxiliary, *, fertilizer_needed, batch_generation, now):
     """Project canonical accepted-command timing without relay/flow assertions."""
     if not active_command(active, now=now) or active.get("zone_id") not in {"A12345", "B12345", "C12345", "E12345"}:
@@ -335,7 +357,26 @@ def irrigation_context(active, auxiliary, *, fertilizer_needed, batch_generation
     pulses = sorted(pulses.values(), key=lambda row: int(row.get("pulse_number") or 0))
     start = {"observed_at": active["command_on_receipt"]["accepted_at"],
         "zone_execution_id": identity, "command_acceptance": True, "authoritative": False}
-    prior = pulses[-1] if pulses else None
+    consumed = [row for row in auxiliary if isinstance(row, dict)
+        and row.get("action") == "record_auxiliary_completed"
+        and row.get("auxiliary_device_id") == "FERTILIZER-INJECTION-CH1"
+        and row.get("zone_execution_id") == identity
+        and all(row.get(key) == active.get(key) for key in ("job_id", "job_sha256", "segment_identity"))
+        and _closed_consumed_injection(row, auxiliary)]
+    parent_children = {row.get("execution_id") for row in auxiliary if isinstance(row, dict)
+        and row.get("auxiliary_device_id") == "FERTILIZER-INJECTION-CH1"
+        and row.get("zone_execution_id") == identity}
+    proven_ids = {row["execution_id"] for row in pulses + consumed}
+    invalid_closed_slot = any(isinstance(row, dict)
+        and row.get("execution_id") in parent_children
+        and row.get("action") == "record_auxiliary_completed"
+        and row.get("execution_id") not in proven_ids for row in auxiliary)
+    # Existing completed legacy pulses keep their previous ordinal semantics.
+    slots = {row["execution_id"]: row for row in pulses + consumed}
+    slot_rows = sorted(slots.values(), key=lambda row: int(row.get("pulse_number") or 0))
+    numbers = [int(row.get("pulse_number") or 0) for row in slot_rows]
+    duplicate_slots = len(numbers) != len(set(numbers))
+    prior = slot_rows[-1] if slot_rows else None
     return {"acceptance_mode": MODE, "command_parent_execution": active,
         "plan_generation": str(active.get("evidence_generation") or ""),
         "stop_mode": active.get("stop_mode"), "planned_runtime_seconds": active.get("planned_runtime_seconds"),
@@ -346,9 +387,10 @@ def irrigation_context(active, auxiliary, *, fertilizer_needed, batch_generation
         "zone_start_evidence": start, "zone_output_evidence": {},
         "irrigation_stop_deadline": active.get("primary_stop_deadline"),
         "completed_pulses": len(pulses), "completed_pulse_numbers": [int(row.get("pulse_number") or 0) for row in pulses],
+        "consumed_pulse_numbers": numbers,
         "prior_pulse_shutdown_evidence": ({"observed_at": prior["command_off_receipt"]["accepted_at"],
             "zone_execution_id": identity, "command_execution": prior, "shutdown_verified": False} if prior else None),
-        "mixer_active": False, "prior_shutdown_unverified": auxiliary_shutdown_unverified(
+        "mixer_active": False, "prior_shutdown_unverified": invalid_closed_slot or duplicate_slots or auxiliary_shutdown_unverified(
             auxiliary, evidence_cutoff=now)}
 
 

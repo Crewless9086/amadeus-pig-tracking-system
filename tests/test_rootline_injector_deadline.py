@@ -255,7 +255,7 @@ def test_new_injector_owns_full_remaining_window_in_starting_worker(monkeypatch,
 
 
 @pytest.mark.parametrize("budget_left", [1, 50, 111])
-def test_new_injector_without_full_wait_budget_stops_partial_now(monkeypatch, budget_left):
+def test_new_injector_without_full_wait_budget_uses_capped_wait(monkeypatch, budget_left):
     rig = Rig(); rig.now = rig.claimed+timedelta(seconds=9)
     monkeypatch.setattr(managed, "_run_rootline_managed_device_cycle",
         lambda **_: {"status": "auxiliary_started", "success": True,
@@ -263,7 +263,8 @@ def test_new_injector_without_full_wait_budget_stops_partial_now(monkeypatch, bu
     with cycle_budget(time.monotonic()+budget_left):
         managed.run_rootline_managed_device_cycle(evidence={}, transport=rig,
             store=rig.store, clock=rig.clock, deadline_wait=rig.wait)
-    assert not rig.waits and rig.commands[0][0] < rig.deadline
+    assert rig.commands[0][0] < rig.deadline
+    assert sum(rig.waits) <= max(0, budget_left-1)
     assert rig.active is None
     assert rig.terminal()["control_stop_reason"] == "injector_early_stop_worker_budget"
     assert rig.terminal()["control_completed"] is False
@@ -342,11 +343,51 @@ def test_new_injector_respects_original_140_second_cycle(monkeypatch, start_elap
         assert cycle.on_deadline() == 140  # No deadline extension during wait/OFF.
     row = rig.terminal()
     assert row["control_completed"] is complete and rig.active is None
-    assert monotonic_clock() <= 140
+    assert (rig.commands[0][0]-BASE).total_seconds() <= 140
+    assert monotonic_clock() <= 200  # Existing shutdown readback uses its reserve.
     if complete:
         assert rig.waits == [111] and rig.commands[0][0] == rig.deadline
         assert row["observed_control_seconds"] == 120
     else:
-        assert not rig.waits and rig.commands[0][0] < rig.deadline
+        assert rig.waits and rig.commands[0][0] < rig.deadline
+        assert (rig.commands[0][0]-BASE).total_seconds() == 139
         assert row["control_stop_reason"] == "injector_early_stop_worker_budget"
         assert row["fertilizer_debt"] is True
+
+
+def test_observed_503_second_stop_waits_to_original_bound_without_extension(monkeypatch):
+    from types import SimpleNamespace
+    from modules.telemetry import rootline_cycle_budget as cycle
+    rig=Rig(read_seconds=2)
+    invocation=BASE+timedelta(seconds=428.700)
+    rig.now=invocation
+    rig.claimed=BASE
+    rig.deadline=BASE+timedelta(seconds=575.593)
+    rig.active.update(claimed_at=BASE.isoformat(), maximum_duration_seconds=600,
+        primary_stop_deadline=rig.deadline.isoformat())
+    mono=lambda:(rig.now-invocation).total_seconds()
+    monkeypatch.setattr(cycle,"time",SimpleNamespace(monotonic=mono))
+    monkeypatch.setattr(managed,"monotonic",mono)
+    monkeypatch.setattr(coordinator,"_injection_parent_still_on",lambda *a,**kw: True)
+    with cycle.cycle_budget() as original:
+        rig.advance(30)  # Existing inventory/preparation before the120s horizon.
+        rig.finish(verify_parent=True)
+        assert cycle.on_deadline()==original==140
+    assert (rig.commands[0][0]-invocation).total_seconds()==139
+    assert rig.waits and rig.terminal()["control_stop_reason"]=="injector_early_stop_worker_budget"
+    assert rig.terminal()["control_completed"] is False
+
+
+def test_read_clock_reversal_is_not_hidden_by_tight_budget_cap(monkeypatch):
+    from types import SimpleNamespace
+    from modules.telemetry import rootline_cycle_budget as cycle
+    rig=Rig(); monotonic_now=[0.0]
+    monkeypatch.setattr(cycle,"time",SimpleNamespace(monotonic=lambda:monotonic_now[0]))
+    monkeypatch.setattr(managed,"monotonic",lambda:monotonic_now[0])
+    def parent(*args,**kwargs):
+        rig.advance(-90);monotonic_now[0]=40
+        return True
+    monkeypatch.setattr(coordinator,"_injection_parent_still_on",parent)
+    with cycle.cycle_budget(50): rig.finish(verify_parent=True)
+    assert not rig.waits
+    assert rig.terminal()["control_stop_reason"]=="injector_deadline_clock_unproven"
