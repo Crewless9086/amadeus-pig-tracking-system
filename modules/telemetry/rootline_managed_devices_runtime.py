@@ -175,7 +175,10 @@ def _finish_injector_deadline(*, store, transport, clock, wait, horizon_seconds=
                 # Inventory and budget precede any provider observation/wait.
                 # Do not postpone an earlier known duty just to verify a pulse
                 # that must already stop early to preserve that duty.
-                _admit_injector_wait(delay)
+                _admit_injector_wait(0)  # An exhausted bound still stops immediately.
+                # A short optional-work allowance must not truncate immediately.
+                # Validate all ownership first; the final wait remains capped by
+                # the unchanged original bound and leaves its shutdown reserve.
                 others = inventory["aux"] if inventory is not None else store("load_active_auxiliaries", None)
                 parent = inventory["parent"] if inventory is not None and "parent" in inventory else store("load_active", None)
                 borehole = inventory["borehole"] if inventory is not None else store("load_active_borehole", None)
@@ -214,13 +217,28 @@ def _finish_injector_deadline(*, store, transport, clock, wait, horizon_seconds=
                 # Reads may consume time. Never sleep the stale original delay,
                 # extend optional work, or loop on a wall-clock reversal.
                 delay = max(0.0, (_aware(deadline)-_aware(clock())).total_seconds())
-                _admit_injector_wait(delay)
-                if delay > horizon:
+                before_wait = _aware(clock())
+                clock_unproven = before_wait < now or delay > horizon
+                if clock_unproven:
                     reason = "injector_deadline_clock_unproven"
-                elif delay:
+                    delay = 0.0
+                capped = False
+                try:
+                    _admit_injector_wait(delay)
+                except RootlineCycleDeadlineExceeded:
+                    from modules.telemetry.rootline_cycle_budget import on_deadline, work_deadline
+                    bounds = [bound for bound in (on_deadline(), work_deadline()) if bound is not None]
+                    if not bounds:
+                        raise
+                    delay = min(delay, max(0.0, min(bounds)-monotonic()-1.0))
+                    capped = True
+                if reason is None and delay:
                     wait(delay)
-                if _aware(clock()) < _aware(deadline):
+                after_wait = _aware(clock())
+                if after_wait < before_wait:
                     reason = "injector_deadline_clock_unproven"
+                elif reason is None and after_wait < _aware(deadline):
+                    reason = "injector_early_stop_worker_budget" if capped else "injector_deadline_clock_unproven"
             except RootlineCycleDeadlineExceeded:
                 reason = "injector_early_stop_worker_budget"
             except Exception:

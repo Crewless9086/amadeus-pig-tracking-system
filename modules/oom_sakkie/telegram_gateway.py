@@ -2004,9 +2004,15 @@ def handle_rootline_reassessment_trigger(payload, headers=None, environ=None, *,
                     if not managed_result:
                         raise ValueError("managed_supervision_result_missing")
                 except Exception as exc:
+                    from modules.telemetry.rootline_failure_diagnostics import exception_failure
+                    try:
+                        managed_failure = exception_failure(exc)
+                    except Exception:
+                        managed_failure = {}
                     managed_result = {"success": False, "status": "managed_supervision_unproven",
                         "error_type": type(exc).__name__, "hardware_commands": 0,
-                        "effects_unknown": True, "blocks_bc": True}
+                        "effects_unknown": True, "blocks_bc": True,
+                        "current_failure": managed_failure}
                 supervision["managed_device_result"] = managed_result
                 if managed_result.get("short_auxiliary_duty_owned") is True:
                     supervision["short_auxiliary_duty_owned"] = True

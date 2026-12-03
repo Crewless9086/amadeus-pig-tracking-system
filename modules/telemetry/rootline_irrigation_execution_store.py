@@ -765,9 +765,11 @@ def _load(action, payload, *, connection=None):
     from modules.oom_sakkie.bounded_postgres_read import (
         connect_bounded_rootline_postgres, is_database_unavailable,
     )
+    connection_ready = False
     try:
       with (nullcontext(connection) if connection is not None else _load_connection(action)) as connection:
         with connection.cursor() as cursor:
+            connection_ready = True
             if action == "load_notification_disposition":
                 from modules.telemetry.rootline_notification_disposition import suppressed_ids
                 body = dict(payload or {})
@@ -973,7 +975,13 @@ def _load(action, payload, *, connection=None):
       if is_database_unavailable(exc):
         from modules.telemetry.rootline_failure_diagnostics import sanitize_failure
         unavailable = RootlineExecutionStoreUnavailable(action)
+        try:
+            measured = sanitize_failure(getattr(exc, "failure_diagnostics", None))
+        except Exception:
+            measured = {}
         unavailable.failure_diagnostics = sanitize_failure({
+            **measured,
+            **({"read_stage": "connection_setup"} if not connection_ready else {}),
             "cause_type": type(exc).__name__, "sqlstate": getattr(exc, "sqlstate", None)})
         raise unavailable from exc
       raise
@@ -1151,18 +1159,32 @@ select supported, case when supported is not true or whole_group is true then
 from guarded g order by created_at desc,review_event_id"""
 
 
+def _borehole_inventory_query(cursor, statement, parameters, *, stage):
+    """Retain finite query attribution without changing SQL or exceptions."""
+    try:
+        cursor.execute(statement, parameters)
+        return cursor.fetchall()
+    except Exception as exc:
+        from modules.telemetry.rootline_failure_diagnostics import sanitize_failure
+        try:
+            exc.failure_diagnostics = sanitize_failure({
+                **sanitize_failure(getattr(exc, "failure_diagnostics", None)),
+                "read_stage": stage})
+        except Exception:
+            pass  # Diagnostics must never replace the original read failure.
+        raise
+
+
 def _load_active_borehole(cursor):
-    cursor.execute(_BOREHOLE_CANDIDATE_SQL,
-                   (EVENT_SOURCE, sorted(_BOREHOLE_STATE_ACTIONS)))
-    selected = cursor.fetchall()
+    selected = _borehole_inventory_query(cursor, _BOREHOLE_CANDIDATE_SQL,
+        (EVENT_SOURCE, sorted(_BOREHOLE_STATE_ACTIONS)), stage="candidate")
     if (selected and all(len(row) == 2 and row[0] is True
                          and isinstance(row[1], dict) for row in selected)):
         active = _active_borehole([row[1] for row in selected])
         if active is not None:
             return active
-        cursor.execute(_BOREHOLE_IDLE_SQL,
-                       (EVENT_SOURCE, sorted(_BOREHOLE_STATE_ACTIONS)))
-        compact = cursor.fetchall()
+        compact = _borehole_inventory_query(cursor, _BOREHOLE_IDLE_SQL,
+            (EVENT_SOURCE, sorted(_BOREHOLE_STATE_ACTIONS)), stage="idle")
         if all(len(row) == 2 and row[0] is True and isinstance(row[1], dict)
                for row in compact):
             try:
@@ -1173,15 +1195,15 @@ def _load_active_borehole(cursor):
     return _active_borehole(_borehole_state_rows(cursor))
 
 def _borehole_state_rows(cursor):
-    cursor.execute("""select review_json->'rootline_execution'
+    loaded = _borehole_inventory_query(cursor, """select review_json->'rootline_execution'
         from public.sam_live_stock_conversation_review_events
         where event_source=%s
           and (jsonb_typeof(review_json->'rootline_execution') is distinct from 'object'
             or jsonb_typeof(review_json->'rootline_execution'->'action') is distinct from 'string'
             or review_json->'rootline_execution'->>'action'=any(%s))
-        order by created_at desc,review_event_id""", (EVENT_SOURCE, sorted(_BOREHOLE_STATE_ACTIONS)))
+        order by created_at desc,review_event_id""", (EVENT_SOURCE, sorted(_BOREHOLE_STATE_ACTIONS)), stage="full_fallback")
     return [row[0] if isinstance(row[0], dict) else json.loads(row[0])
-            for row in cursor.fetchall()]
+            for row in loaded]
 
 
 def _borehole_abort_canonical(claim, barrier, provider, read_started_at, aborted_at):

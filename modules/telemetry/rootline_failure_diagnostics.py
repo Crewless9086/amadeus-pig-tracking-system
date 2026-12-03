@@ -141,6 +141,7 @@ def sanitize_failure(value):
         if key in value:
             result[key] = value[key] if isinstance(value[key], str) and value[key] in _ERROR_TYPES else "UnknownError"
     for key, allowed in (("reason", _REASONS), ("store_action", _ACTIONS),
+            ("read_stage", {"connection_setup", "candidate", "idle", "full_fallback"}),
             ("accounting_stage", {"locked", "append"}),
             ("accounting_operation", {"connection_acquire", "fence_enter", "fence_setup", "fence_acquire", "fenced_body", "fence_close",
                 "clock_read", "fence_clock", "ledger_load", "admission_preimage", "counts_fallback",
