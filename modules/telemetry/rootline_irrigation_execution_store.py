@@ -1081,27 +1081,35 @@ _BOREHOLE_STATE_ACTIONS = {
 # One statement keeps candidate selection and the conservative envelope guard on
 # the same snapshot. Only the first candidate may short-circuit the unchanged
 # reducer; closed/legacy/malformed histories retain the complete original read.
+# Materialize identity metadata only: full historical receipts can spill tens of
+# megabytes. Fetch only the selected duty bodies by their existing primary keys.
 _BOREHOLE_CANDIDATE_SQL = """with ledger as materialized (
-    select review_json->'rootline_execution' as body, created_at, review_event_id
+    select b.body->>'action' as action,
+        b.body->>'execution_id' as identity,
+        b.body->>'state' as state,
+        (jsonb_typeof(b.body) is not distinct from 'object'
+         and jsonb_typeof(b.body->'action') is not distinct from 'string'
+         and jsonb_typeof(b.body->'execution_id') is not distinct from 'string') as supported,
+        created_at, review_event_id
     from public.sam_live_stock_conversation_review_events
+    cross join lateral (select review_json->'rootline_execution' as body offset 0) b
     where event_source=%s
-      and (jsonb_typeof(review_json->'rootline_execution') is distinct from 'object'
-        or jsonb_typeof(review_json->'rootline_execution'->'action') is distinct from 'string'
-        or review_json->'rootline_execution'->>'action'=any(%s))
+      and (jsonb_typeof(b.body) is distinct from 'object'
+        or jsonb_typeof(b.body->'action') is distinct from 'string'
+        or b.body->>'action'=any(%s))
 ), envelope_guard as (
-    select coalesce(bool_and(jsonb_typeof(body) is not distinct from 'object'
-        and jsonb_typeof(body->'action') is not distinct from 'string'
-        and jsonb_typeof(body->'execution_id') is not distinct from 'string'),false) as supported
-    from ledger
+    select coalesce(bool_and(supported),false) as supported from ledger
 ), candidate as (
-    select body->>'execution_id' as identity from ledger
-    where body->>'action'='claim_borehole_before_on'
-       or (body->>'action'='mark_borehole_active' and body->>'state'='Active')
+    select identity from ledger
+    where action='claim_borehole_before_on'
+       or (action='mark_borehole_active' and state='Active')
     order by created_at desc,review_event_id limit 1
 )
-select g.supported, l.body
+select g.supported, e.review_json->'rootline_execution'
 from envelope_guard g left join candidate c on g.supported
-left join ledger l on g.supported and l.body->>'execution_id'=c.identity
+left join ledger l on g.supported and l.identity=c.identity
+left join public.sam_live_stock_conversation_review_events e
+    on e.review_event_id=l.review_event_id
 order by l.created_at desc,l.review_event_id"""
 
 

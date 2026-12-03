@@ -219,7 +219,7 @@ def test_auxiliary_hourly_phases_and_claim():
      skipped["prior_pulse_shutdown_evidence"]["observed_at"]=(at-timedelta(seconds=600)).isoformat()
      assert aux._injection_gate(skipped,at) is None
      skipped["premix_verified"]=False
-     assert aux._injection_gate(skipped,at)=="current_batch_premix_unproven"
+     assert aux._injection_gate(skipped,at) is None
      assert aux.build_fertilized_irrigation_sequence(zone_id="B12345",irrigation_runtime_seconds=7200)["max_injection_pulses"]==4
     # Exercise actual claim branch: canonical v2 must reject mode stripping before any insert.
     from modules.telemetry import rootline_irrigation_execution_store as store

@@ -243,7 +243,7 @@ def test_command_context_never_asserts_verified_output():
     context["zone_output_evidence"]=transport.read_output_state(device_id="100204e9bc",channel=1)
     with timed_control_scope(ENV):
         assert _injection_gate(context,clock[0]) is None
-        assert _injection_gate({**context,"premix_command_accepted":False},clock[0])=="current_batch_premix_unproven"
+        assert _injection_gate({**context,"premix_command_accepted":False},clock[0]) is None
         assert _injection_gate({**context,"zone_output_evidence":{}},clock[0])=="active_parent_command_unproven"
 
 

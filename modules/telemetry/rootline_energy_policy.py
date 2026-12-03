@@ -113,6 +113,9 @@ def managed_energy_decision(power, *, now, reserve_pct=70, owner_controls=None, 
         and grid is not None and solar is not None and solar >= 0)
     borehole_known = sunshine or backup_known
     # This switch supplies AC backup; the pump has an independent solar supply.
+    # Owner3 December: fresh measured grid import supports mixing; a breaker
+    # command or requested ON state is never evidence of available supply.
+    grid_supply = usable and not isinstance(power.get("grid_power_w"), bool) and grid > 0
     borehole_ok = not sunshine and backup_known and (soc > battery_floor or grid > 0)
     return {"fresh": usable, "eskom_fresh": bool(eskom_fresh),
         "eskom_effective_policy": "owner_soc_only_hysteresis_v2", "borehole_fresh": bool(sunshine or usable),
@@ -141,8 +144,8 @@ def managed_energy_decision(power, *, now, reserve_pct=70, owner_controls=None, 
         "borehole_reason": ("sunshine_ac_backup_not_required" if sunshine else
             "fresh_supply_available" if usable and (soc > battery_floor or grid > 0)
             else "battery_low_without_verified_grid_supply" if usable else "fresh_power_evidence_required"),
-        "mixing_eligible": bool(usable and (solar-load >= 1000 or soc > max(50, reserve_pct))),
-        "mixing_continue_eligible": bool(usable and (solar >= load or soc > max(50, reserve_pct))),
+        "mixing_eligible": bool(usable and (grid_supply or solar-load >= 1000 or soc > max(50, reserve_pct))),
+        "mixing_continue_eligible": bool(usable and (grid_supply or solar >= load or soc > max(50, reserve_pct))),
         "solar_charging_recovery": bool(solar_recovery), "eskom_requested_state": grid_request,
         "eskom_on_soc_pct": grid_on, "eskom_off_soc_pct": grid_off,
         "mixer_reserve_soc_pct": reserve_pct, "owner_request_id": manual_grid_request,

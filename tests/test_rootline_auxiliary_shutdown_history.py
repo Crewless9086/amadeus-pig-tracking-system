@@ -164,7 +164,7 @@ def test_both_parent_modes_use_identical_historical_closure(command_parent):
     assert _active_irrigation_context(active, broken, True, "OFFLINE-BATCH", now=NOW)["prior_shutdown_unverified"]
 
 
-def test_captured_b_parent_reaches_real_injector_gate_with_offline_qualified_premix():
+def test_captured_b_parent_reaches_real_injector_gate_without_premix():
     """Hypothetical current premix/route only; never a claim about live eligibility."""
     active = deepcopy(CAPTURE["active_irrigation_context"]["command_parent_execution"])
     context = _active_irrigation_context(active, history(), True, "OFFLINE-BATCH", now=NOW)
@@ -179,7 +179,7 @@ def test_captured_b_parent_reaches_real_injector_gate_with_offline_qualified_pre
         assert result["eligible"], result
         context["premix_command_accepted"] = False
         assert build_auxiliary_eligibility(task={"auxiliary_device_id": "FERTILIZER-INJECTION-CH1"},
-            safety=safety, context=context, flags={"ROOTLINE_FERTILIZER_INJECTION_ENABLED": True}, now=NOW)["status"] == "current_batch_premix_unproven"
+            safety=safety, context=context, flags={"ROOTLINE_FERTILIZER_INJECTION_ENABLED": True}, now=NOW)["eligible"] is True
     assert not transport.calls and not store.rows
 
 

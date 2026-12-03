@@ -148,9 +148,13 @@ def test_wide_history_transfer_and_plan_measurement(db,tmp_path):
         narrow=c.execute(db.query(es._BOREHOLE_CANDIDATE_SQL),
             (es.EVENT_SOURCE,sorted(es._BOREHOLE_STATE_ACTIONS))).fetchall()
         new_seconds=time.perf_counter()-start
+        c.execute("set local work_mem='1MB'")
         plan=c.execute('explain (analyze true,buffers true,timing false,format json) '+
             db.query(es._BOREHOLE_CANDIDATE_SQL),
             (es.EVENT_SOURCE,sorted(es._BOREHOLE_STATE_ACTIONS))).fetchone()[0]
+    # Full receipt materialization used to spill this wide history. Metadata
+    # selection must stay bounded while returning the exact full current duty.
+    assert plan[0]["Plan"]["Temp Written Blocks"] == 0
     selected=[row[1] for row in narrow]
     assert es._active_borehole(full)==es._active_borehole(selected)
     full_bytes=len(json.dumps(full).encode()); narrow_bytes=len(json.dumps(selected).encode())

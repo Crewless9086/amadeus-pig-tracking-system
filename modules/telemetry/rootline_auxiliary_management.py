@@ -109,8 +109,8 @@ def build_fertilized_irrigation_sequence(*, zone_id, irrigation_runtime_seconds=
         raise ValueError("fertilized_irrigation_envelope_invalid")
     stages=[
         {"stage":"pre_mix","device_type":"fertilizer_mixer","maximum_seconds":1800,
-         "optional_when":"fresh_verified_mix_already_exists"},
-        {"stage":"verify_current_batch_premix","required":True},
+         "optional_when":"owner_independent_mixing_programme"},
+        {"stage":"verify_current_batch_premix","required":False},
         {"stage":"start_irrigation","zone_id":zone_id,"via":"existing_bc_coordinator"},
         {"stage":"clean_water_preflow","minimum_seconds":600},
         {"stage":"injection_pulse_1","device_type":"fertilizer_injection_valve",
@@ -707,6 +707,37 @@ def revalidate_auxiliary_execution_edge(artifact, *, current_context, current_sa
         runtime=int(value.get("maximum_duration_seconds") or 0)) is None
 
 
+def scheduled_injections_outstanding(context, *, now):
+    """Reserve no new resource: defer optional mixing during a live programme."""
+    from modules.telemetry.rootline_command_acceptance import command_parent_ready
+    from modules.telemetry.rootline_owner_auxiliary_policy import valid_injection_policy
+    if (not isinstance(context, dict) or context.get("stop_mode") != "scheduled"
+            or context.get("fertilizer_needed") is not True
+            or not command_parent_ready(context, now=now, require_route=False)):
+        return False
+    cutoff = _time(context.get("fertilizer_history_complete_through"), require_aware=True)
+    deadline = _time(context.get("irrigation_stop_deadline"), require_aware=True)
+    if (cutoff is None or not timedelta(0) <= now-cutoff <= timedelta(minutes=5)
+            or deadline is None or now >= deadline):
+        return False
+    policy = context.get("injection_policy")
+    if policy is not None and not valid_injection_policy(policy):
+        return False
+    allowed = policy["zone_ids"] if policy is not None else ("B12345", "C12345")
+    zones = context.get("active_zone_ids") or []
+    if len(zones) != 1 or zones[0] not in allowed:
+        return False
+    limit = _pulse_limit(context)
+    numbers = context.get("completed_pulse_numbers")
+    if isinstance(numbers, list):
+        completed = len({n for n in numbers if type(n) is int and 1 <= n <= limit})
+    else:
+        completed = context.get("completed_pulses")
+        if type(completed) is not int or completed < 0:
+            return False
+    return limit > completed
+
+
 def _injection_gate(context,now,*,require_output=True):
     from modules.telemetry.rootline_command_acceptance import MODE, command_parent_ready, prior_pulse_closed
     command_mode = context.get("acceptance_mode") == MODE
@@ -758,7 +789,9 @@ def _injection_gate(context,now,*,require_output=True):
     if (complete_at is None or not timedelta(0) <= now-complete_at <= timedelta(minutes=5)
             or complete_at.astimezone(SAST).date() != now.astimezone(SAST).date()):
         return "current_day_fertilizer_history_incomplete"
-    if context.get("premix_verified") is not True and not (command_mode and context.get("premix_command_accepted") is True): return "current_batch_premix_unproven"
+    # Owner3 December temporarily makes mixing independent of injection.
+    # Keep batch/history, parent, preflow, spacing, flush and shared-pump gates;
+    # missing premix is neither a hold nor invented mixing credit.
     if not 0 <= pulse < _pulse_limit(context): return ("pulse_limit_reached" if context.get("stop_mode")=="scheduled" else "two_pulse_limit_reached")
     prior=context.get("prior_pulse_shutdown_evidence") if isinstance(
         context.get("prior_pulse_shutdown_evidence"),dict) else {}

@@ -101,7 +101,7 @@ def test_full_start_coordinator_retires_proven_unsent_before_any_off(db,canonica
     from tests.test_rootline_owner_controls_postgres import settings_request,preview_apply
     claim,parent,rows=claim_rows();seed(rows[:-1]);now=datetime.now(timezone.utc)
     context=_active_irrigation_context(parent,[],True,"SYNTHETIC-BATCH",now=now)
-    context.update(premix_command_accepted=True,fertilizer_history_complete_through=now.isoformat(),injection_policy=canonical[3]["injection_policy"])
+    context.update(premix_command_accepted=False,fertilizer_history_complete_through=now.isoformat(),injection_policy=canonical[3]["injection_policy"])
     context["zone_output_evidence"]=Transport(__import__("types").SimpleNamespace(active=parent),lambda:now).read_output_state(device_id=parent["device_id"],channel=parent["channel"])
     safety=Transport(None,lambda:now).read_safety_configuration(device_id="100204d497",channel=1)
     with ca.scope(ENV),timed_control_scope(ENV):

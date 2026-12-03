@@ -39,8 +39,8 @@ def test_stale_power_does_not_request_grid_off_or_enable_material_loads():
     assert not eskom_connector_readiness({})["enabled"]
 
 
-def test_grid_watts_do_not_make_discretionary_mixing_safe():
-    assert not managed_energy_decision(power(battery_soc_pct=35,solar_power_w=0,
+def test_owner_approved_measured_grid_supply_supports_mixing():
+    assert managed_energy_decision(power(battery_soc_pct=35,solar_power_w=0,
         grid_power_w=5000),now=NOW)["mixing_eligible"]
 
 
@@ -275,3 +275,23 @@ def test_borehole_energy_shutdown_precedes_its_four_hour_deadline():
     result=advance_borehole_execution(eligibility={},store=store,transport=transport,now=NOW,stop_for_energy=True)
     assert result["status"]=="borehole_completed" and [row["state"] for row in transport.calls]==["OFF"]
     assert result["execution"]["energy_stop"] and "physical_flow_verified" not in result["execution"]
+
+
+@pytest.mark.parametrize("changes", [
+    {"grid_power_w":0,"eskom_requested_state":"ON"},
+    {"grid_power_w":-100}, {"grid_power_w":None}, {"grid_power_w":True},
+    {"grid_power_w":float("nan")}, {"grid_power_w":float("inf")},
+    {"conflicting":True}, {"observed_at":(NOW-timedelta(minutes=16)).isoformat()},
+    {"observed_at":(NOW+timedelta(seconds=1)).isoformat()},
+])
+def test_mixer_grid_support_requires_fresh_valid_import_not_command(changes):
+    value=managed_energy_decision(power(battery_soc_pct=30,solar_power_w=0,
+        load_power_w=1500,grid_power_w=5000) | changes,now=NOW)
+    assert not value["mixing_eligible"] and not value["mixing_continue_eligible"]
+
+
+def test_measured_grid_supports_mixer_start_and_continuation_below_reserve():
+    value=managed_energy_decision(power(battery_soc_pct=30,solar_power_w=0,
+        load_power_w=1500,grid_power_w=5000),now=NOW)
+    assert value["mixing_eligible"] and value["mixing_continue_eligible"]
+    assert value["hardware_commands"]==0

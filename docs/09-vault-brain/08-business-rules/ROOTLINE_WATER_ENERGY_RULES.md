@@ -1151,3 +1151,29 @@ device commissioning or database rewrite is required by this policy successor.
 This supersedes the earlier solar-dependent Eskom OFF descriptions in this file.
 It does not alter borehole energy rules, mixer reserve, irrigation schedules or
 injector timing. Existing equipment shutdown duties remain owned.
+
+
+## Owner-directed independent mixing and injection — 3 December 2026
+
+Fresh, nonconflicting measured grid import may support mixer operation even
+below its discretionary battery reserve. A commanded or reported Eskom breaker
+ON alone does not prove supply. Existing solar-surplus and battery-reserve paths
+remain available, and stale or invalid power evidence cannot authorize mixing.
+
+The owner temporarily removes premixing as an injection prerequisite. Mixing
+continues toward its existing thirty-minute daily target through the existing
+bounded sessions and accounting; injections may proceed without completed
+mixing. This does not create mixing credit or imply a prepared physical dose.
+Keep mixer/injector mutual exclusion, exact parent/camp and batch bindings,
+current history, saved injection timing, clean-water preflow, pulse spacing,
+final flush, manual isolation, durable OFF duties and truthful confirmation.
+The owner may later restore the premix dependency explicitly. This supersedes
+contrary premix admission and grid-exclusion rules only; it changes no timer,
+forecast schedule, commissioned device identity or borehole energy policy.
+
+While a selected active camp still has scheduled injections outstanding, defer
+new mixer sessions so mixing cannot occupy a pulse's spacing or preflow window.
+Use the already loaded parent and pinned programme; no additional polling is
+required. Completed pulses, closed/expired parents, disabled or owner-paused
+injection and excluded camps release this deferral. Never interrupt an already
+owned mixer duty to manufacture an injection slot or extend the camp deadline.
