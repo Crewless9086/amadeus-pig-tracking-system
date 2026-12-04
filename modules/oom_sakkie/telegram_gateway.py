@@ -2251,12 +2251,25 @@ def handle_rootline_reassessment_trigger(payload, headers=None, environ=None, *,
                 return retry
             try:
                 with parent_optional_budget():
-                    supervision = transition_reports(supervision)
+                    supervision.update(ensure_due_program_after_safety())
             finally:
                 supervision = recheck_due_parent(supervision)
+            # Prepare within the existing evidence allowance. Transition delivery
+            # still precedes plan delivery and broader scans; later consumers
+            # reuse this exact receipt or the original cached failure.
+            if production_persistence or daily_plan_generator is not None:
+                try:
+                    with parent_optional_budget():
+                        try:
+                            ensure_daily_plan()
+                        except Exception:
+                            # Preserve failure reporting without skipping notices.
+                            pass
+                finally:
+                    supervision = recheck_due_parent(supervision)
             try:
                 with parent_optional_budget():
-                    supervision.update(ensure_due_program_after_safety())
+                    supervision = transition_reports(supervision)
             finally:
                 supervision = recheck_due_parent(supervision)
             try:
