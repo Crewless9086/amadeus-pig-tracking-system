@@ -22,7 +22,7 @@ BEGIN
             IF has_table_privilege(
                 v_role_name,
                 format('%I.%I', 'public', v_table_name),
-                'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER'
+                'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN'
             ) THEN
                 RAISE EXCEPTION 'public_client_table_privilege_remains: %:%',
                     v_role_name, v_table_name;
