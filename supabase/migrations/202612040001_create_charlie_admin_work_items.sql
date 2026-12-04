@@ -9,6 +9,9 @@ create table if not exists public.charlie_admin_work_items (
     next_action text not null default '',
     due_at timestamptz,
     completion_note text not null default '',
+    worker_result jsonb not null default '{}'::jsonb,
+    evidence jsonb not null default '{}'::jsonb,
+    worker_run_id text,
     completed_at timestamptz,
     created_at timestamptz not null default now(),
     updated_at timestamptz not null default now()

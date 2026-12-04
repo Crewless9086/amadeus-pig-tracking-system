@@ -152,6 +152,8 @@ def _handle_message(payload, binding, store, sender, environ, *, event_sink=None
     if intent["type"] in {"read_admin_work_items", "create_admin_work_item", "complete_admin_work_item"}:
         result, status = execute_private_tool(intent["type"], intent.get("args") or {}, {
             "binding_id": binding.get("binding_id"), "source_message_id": owner_message.get("message_id"),
+            "intent_id": intent_record.get("intent_id"), "recorder": store.record_tool_execution,
+            "event_sink": event_sink,
         })
         store.record_tool_execution(
             intent_record["intent_id"], TOOL_FOR_INTENT.get(intent["type"], intent["type"]),

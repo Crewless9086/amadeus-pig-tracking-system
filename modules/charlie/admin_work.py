@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 from modules.charlie.mission_store import _connect, _database_url
 from modules.charlie.private_store import stable_id
 
@@ -60,7 +62,7 @@ def list_work_items(binding_id, *, include_closed=False, limit=20, database_url=
         with _connect(_database_url(database_url), connect_factory) as connection:
             with connection.cursor() as cursor:
                 cursor.execute("""
-                    select work_item_id,binding_id,title,details,status,assigned_agent,next_action,due_at,created_at,updated_at
+                    select work_item_id,binding_id,title,details,status,assigned_agent,next_action,due_at,created_at,updated_at,worker_result,evidence,worker_run_id
                     from public.charlie_admin_work_items
                     where binding_id=%(binding)s
                       and (%(closed)s or status in ('open','in_progress','waiting_owner','waiting_external'))
@@ -107,6 +109,51 @@ def complete_work_item(binding_id, work_item_id, *, completion_note="Completed b
     return {"success": True, "status": "work_item_completed", "work_item": item}, 200
 
 
+def record_worker_result(binding_id, work_item_id, *, agent_id, result, verified, next_action="",
+                          database_url=None, connect_factory=None):
+    """Close only after a delegated result passed the shared evidence checks."""
+    binding_id = str(binding_id or "").strip()
+    work_item_id = str(work_item_id or "").strip().upper()
+    result = result if isinstance(result, dict) else {}
+    if not binding_id or not work_item_id.startswith("AWI-") or not agent_id:
+        return {"success": False, "status": "work_item_worker_identity_required"}, 400
+    complete = bool(verified and result.get("success") is True and result.get("agent", {}).get("evidence_sufficient") is True)
+    status = "done" if complete else "waiting_owner"
+    note = str(result.get("direct_answer") or result.get("summary") or "")[:4000]
+    evidence = {
+        "agent": result.get("agent") or {}, "sources": result.get("sources") or [],
+        "freshness": result.get("freshness") or {}, "confidence": result.get("confidence"),
+        "verified": complete, "unresolved_questions": result.get("unresolved_questions") or [],
+    }
+    run_id = str((result.get("agent") or {}).get("run_id") or "")[:100]
+    following = str(next_action or ("Report verified result to owner." if complete else "Resolve the evidence gap with the owner."))[:1000]
+    try:
+        with _connect(_database_url(database_url), connect_factory) as connection:
+            with connection.cursor() as cursor:
+                cursor.execute("""
+                    update public.charlie_admin_work_items
+                    set status=%(status)s, assigned_agent=%(agent)s, next_action=%(next)s,
+                        worker_result=%(result)s::jsonb, evidence=%(evidence)s::jsonb,
+                        worker_run_id=nullif(%(run_id)s,''),
+                        completion_note=case when %(verified)s then %(note)s else completion_note end,
+                        completed_at=case when %(verified)s then coalesce(completed_at,now()) else null end,
+                        updated_at=now()
+                    where binding_id=%(binding)s and work_item_id=%(id)s and status <> 'cancelled'
+                    returning work_item_id,binding_id,title,details,status,assigned_agent,next_action,due_at,created_at,updated_at,worker_result,evidence,worker_run_id
+                """, {"status": status, "agent": str(agent_id)[:100], "next": following,
+                      "result": json.dumps(result, default=str)[:12000], "evidence": json.dumps(evidence, default=str)[:5000],
+                      "run_id": run_id, "verified": complete, "note": note,
+                      "binding": binding_id, "id": work_item_id})
+                row = cursor.fetchone()
+    except Exception as exc:
+        return {"success": False, "status": "work_item_result_save_failed", "error_type": type(exc).__name__}, 503
+    if not row:
+        return {"success": False, "status": "work_item_not_found"}, 404
+    item = _item(row)
+    return {"success": True, "status": "work_item_completed" if complete else "work_item_waiting_owner",
+            "work_item": item}, 200
+
+
 def _item(row):
     return {
         "work_item_id": str(row[0]), "title": str(row[2] or ""), "details": str(row[3] or ""),
@@ -114,6 +161,8 @@ def _item(row):
         "next_action": str(row[6] or ""), "due_at": row[7].isoformat() if row[7] else None,
         "created_at": row[8].isoformat() if row[8] else None,
         "updated_at": row[9].isoformat() if row[9] else None,
+        **({"worker_result": row[10] or {}, "evidence": row[11] or {}, "worker_run_id": row[12]}
+           if len(row) > 10 else {}),
     }
 
 

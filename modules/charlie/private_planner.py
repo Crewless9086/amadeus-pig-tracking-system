@@ -53,6 +53,12 @@ def _deterministic_plan(text, context):
         amount = min(10080, int(follow_up.group(2)))
         minutes = amount * 60 if follow_up.group(3).lower().startswith("hour") else amount
         return _intent("schedule_follow_up", .99, {"request": follow_up.group(1).strip()[:1000], "delay_minutes": minutes}, explicit=True)
+    if ("charlie render release" in lower or "first real delegated task loop" in lower
+            or ("pr #1498" in lower and any(word in lower for word in ("review", "check", "release", "mission")))):
+        return _intent("create_admin_work_item", .99, {
+            "title": "Review PR #1498 against CHARLIE Render Release 1",
+            "details": text[:4000], "worker_type": "release_pr_scope_review",
+        }, explicit=True)
     work_id = re.search(r"\bAWI-[A-F0-9]{20}\b", text, re.I)
     if work_id and re.search(r"\b(?:done|complete|completed|finish|finished|close)\b", lower):
         return _intent("complete_admin_work_item", .99, {"work_item_id": work_id.group(0).upper()}, explicit=True)

@@ -1,6 +1,6 @@
 # CHARLIE: simplified operating plan
 
-Status: revised proposal, pending owner alignment; no production changes made
+Status: Release 1 implementation in progress; Render production verification pending
 
 ## What CHARLIE is for
 
@@ -65,11 +65,11 @@ unprocessed and continue from a saved cursor.
 
 ## First useful release
 
-The original source slice adds a private work ledger with Telegram actions to
-capture, list and complete items. Keep that as the durable-state foundation,
-but it is not by itself the working digital CEO Charl asked for. The first
-useful release should include one real delegated task from intake through
-verified closure:
+Release 1 adds an owner-bound work ledger and one read-only release-audit
+worker. The worker checks the live GitHub PR metadata and changed-file list;
+CHARLIE records its assignment, stores its evidence, and closes the same item
+only after the result passes the shared evidence check. This proves one
+end-to-end delegated loop without claiming general personal administration:
 
 - Charl sends a bounded request in Telegram.
 - CHARLIE records it once and assigns one available specialist.
@@ -114,19 +114,12 @@ owner-bound Supabase conversation store. The private executive and CORE Build
 Relay use distinct environment settings and credentials. They share a webhook
 route in the application, but this does not connect either one to Hermes.
 
-The prepared source change adds only work-item capture, listing and owner
-closure. It does not execute or delegate a general work request. The currently
-registered agent runtime inspected for this release contains farm/operations
-and ledger specialists; I did not find a general personal-admin or research
-worker, nor a Microsoft 365 mail/calendar worker. The existing private
-executive can use its registered capabilities, but it cannot complete a
-personal-admin task for which no connected worker or service exists.
-
-That makes the ledger a useful foundation, not a complete CEO release. Before
-calling Release 1 operational, add and connect one relevant worker and prove
-its task can be resumed, verified and closed through the same Render bot. The
-first worker's scope should match an actually available source/tool; email
-automation waits until the mailbox connection and permissions are confirmed.
+The release-audit worker is a narrow first specialist. It reads only the
+configured public repository's PR #1498 metadata and changed-file list and
+cannot write to GitHub. The runtime also contains farm/operations and ledger
+specialists. There is still no general personal-admin or Microsoft 365
+mail/calendar worker; email automation waits until the mailbox connection and
+permissions are confirmed.
 
 ## Staged build
 
