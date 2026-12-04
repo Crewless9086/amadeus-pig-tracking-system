@@ -12,14 +12,17 @@ from modules.charlie.agent_runtime import AgentDefinition
 REPOSITORY = "Crewless9086/amadeus-pig-tracking-system"
 PR_NUMBER = 1498
 REQUIRED_FILES = {
+    "docs/06-operations/CHARLIE_ADMIN_FIRST_RELEASE.md",
+    "modules/agents/charlie_release_auditor.py",
     "modules/charlie/admin_work.py",
+    "modules/charlie/agent_runtime.py",
     "modules/charlie/private_planner.py",
+    "modules/charlie/private_policy.py",
     "modules/charlie/private_runtime.py",
     "modules/charlie/private_tools.py",
-    "modules/agents/charlie_release_auditor.py",
     "supabase/migrations/202612040001_create_charlie_admin_work_items.sql",
+    "tests/test_charlie_admin_work_completion.py",
 }
-
 
 CHARLIE_RELEASE_AUDITOR = AgentDefinition(
     agent_id="charlie-release-auditor",
@@ -57,22 +60,29 @@ def review_release_pr(request, *, http_open=None, environ=None):
         return {"success": False, "status": "release_audit_response_invalid",
                 "unresolved_questions": ["GitHub returned no changed files for the PR."]}
     missing = sorted(REQUIRED_FILES - filenames)
-    passed = not missing
+    unexpected = sorted(filenames - REQUIRED_FILES)
+    passed = not missing and not unexpected
+    gap_parts = []
+    if missing:
+        gap_parts.append(f"{len(missing)} required file(s) are missing")
+    if unexpected:
+        gap_parts.append(f"{len(unexpected)} unexpected file(s) are present")
     answer = (
         f"The live GitHub diff for PR #{PR_NUMBER} contains {len(filenames)} changed files. "
-        + ("The release-loop implementation files are present; the PR scope is consistent with delegated work tracking."
-           if passed else f"The release gate is not met: {len(missing)} required implementation file(s) are missing"
-           + ".")
+        + ("The complete expected release-loop file set is present."
+           if passed else "The release gate is not met: " + "; ".join(gap_parts) + ".")
     )
     return {
         "success": True, "status": "release_pr_scope_reviewed", "capability": "render_release_pr_scope",
         "direct_answer": answer,
         "facts": [{"name": "changed_files", "value": len(filenames)},
-                  {"name": "required_files_missing", "value": missing}, {"name": "release_gate_passed", "value": passed}],
+                  {"name": "required_files_missing", "value": missing},
+                  {"name": "unexpected_files", "value": unexpected},
+                  {"name": "release_gate_passed", "value": passed}],
         "sources": [{"name": f"GitHub PR #{PR_NUMBER} diff", "url": diff_url, "authority": "live changed-file patch"}],
         "freshness": {"observed_at": datetime.now(timezone.utc).isoformat(), "mode": "live_github_diff"},
         "confidence": 0.99, "unresolved_questions": [],
-        "recommendations": [] if passed else ["Finish the missing implementation and update the PR description before merge."],
+        "recommendations": [] if passed else ["Align the PR file set with the expected Release 1 scope before merge."],
         "summary": answer, "release_gate_passed": passed, "write_authority": False,
     }
 
