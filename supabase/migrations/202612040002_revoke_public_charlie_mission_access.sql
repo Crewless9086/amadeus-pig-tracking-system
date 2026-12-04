@@ -9,22 +9,41 @@ FROM PUBLIC, anon, authenticated;
 
 DO $verify$
 DECLARE
-    table_name text;
-    role_name text;
+    v_table_name text;
+    v_role_name text;
 BEGIN
-    FOREACH table_name IN ARRAY ARRAY[
-        'public.charlie_missions',
-        'public.charlie_mission_events'
+    FOREACH v_table_name IN ARRAY ARRAY[
+        'charlie_missions',
+        'charlie_mission_events'
     ]
     LOOP
-        FOREACH role_name IN ARRAY ARRAY['anon', 'authenticated']
+        FOREACH v_role_name IN ARRAY ARRAY['anon', 'authenticated']
         LOOP
             IF has_table_privilege(
-                role_name,
-                table_name,
+                v_role_name,
+                format('%I.%I', 'public', v_table_name),
                 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER'
             ) THEN
-                RAISE EXCEPTION 'public_client_privilege_remains: %:%', role_name, table_name;
+                RAISE EXCEPTION 'public_client_table_privilege_remains: %:%',
+                    v_role_name, v_table_name;
+            END IF;
+
+            IF EXISTS (
+                SELECT 1
+                FROM information_schema.columns AS c
+                CROSS JOIN unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'REFERENCES'])
+                    AS p(privilege_name)
+                WHERE c.table_schema = 'public'
+                  AND c.table_name = v_table_name
+                  AND has_column_privilege(
+                      v_role_name,
+                      format('%I.%I', 'public', v_table_name),
+                      c.column_name,
+                      p.privilege_name
+                  )
+            ) THEN
+                RAISE EXCEPTION 'public_client_column_privilege_remains: %:%',
+                    v_role_name, v_table_name;
             END IF;
         END LOOP;
     END LOOP;
