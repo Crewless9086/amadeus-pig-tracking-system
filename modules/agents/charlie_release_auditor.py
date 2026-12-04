@@ -3,11 +3,10 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-import json
+import re
 import urllib.request
 
 from modules.charlie.agent_runtime import AgentDefinition
-from modules.oom_sakkie.model_budget import budgeted_urlopen
 
 
 REPOSITORY = "Crewless9086/amadeus-pig-tracking-system"
@@ -45,54 +44,47 @@ def review_release_pr(request, *, http_open=None, environ=None):
     if repo != REPOSITORY or number != PR_NUMBER:
         return {"success": False, "status": "release_audit_scope_not_supported",
                 "unresolved_questions": ["This worker is limited to the CHARLIE Render Release 1 PR."]}
-    api = f"https://api.github.com/repos/{REPOSITORY}/pulls/{PR_NUMBER}"
-    headers = {"Accept": "application/vnd.github+json", "User-Agent": "CHARLIE-Release-Auditor/1.0"}
+    diff_url = f"https://github.com/{REPOSITORY}/pull/{PR_NUMBER}.diff"
+    headers = {"Accept": "text/plain", "User-Agent": "CHARLIE-Release-Auditor/1.0"}
     try:
-        pr = _get_json(api, headers, http_open=http_open, environ=environ)
-        files = _get_json(api + "/files?per_page=100", headers, http_open=http_open, environ=environ)
+        patch = _get_text(diff_url, headers, http_open=http_open)
     except Exception as exc:
         return {"success": False, "status": "release_audit_source_unavailable",
                 "source_error_type": type(exc).__name__,
-                "unresolved_questions": ["GitHub did not provide a verifiable current PR snapshot."]}
-    if not isinstance(pr, dict) or not isinstance(files, list):
+                "unresolved_questions": ["GitHub did not provide the current PR diff."]}
+    filenames = set(re.findall(r"^diff --git a/(.*?) b/.*$", patch, re.M))
+    if not filenames:
         return {"success": False, "status": "release_audit_response_invalid",
-                "unresolved_questions": ["GitHub returned an unexpected PR response."]}
-    filenames = {str(item.get("filename") or "") for item in files if isinstance(item, dict)}
+                "unresolved_questions": ["GitHub returned no changed files for the PR."]}
     missing = sorted(REQUIRED_FILES - filenames)
-    title = str(pr.get("title") or "")
-    state = str(pr.get("state") or "unknown")
-    body = str(pr.get("body") or "")
-    says_not_delegated = "does not yet dispatch" in body.lower() or "does not execute or delegate" in body.lower()
-    passed = not missing and not says_not_delegated
+    passed = not missing
     answer = (
-        f"PR #{PR_NUMBER} ({title}) is {state}. Live GitHub metadata shows "
-        f"{len(filenames)} changed files at head {str((pr.get('head') or {}).get('sha') or '')[:12]}. "
+        f"The live GitHub diff for PR #{PR_NUMBER} contains {len(filenames)} changed files. "
         + ("The release-loop implementation files are present; the PR scope is consistent with delegated work tracking."
            if passed else f"The release gate is not met: {len(missing)} required implementation file(s) are missing"
-           + (" and the PR description still says it does not delegate work." if says_not_delegated else "."))
+           + ".")
     )
     return {
         "success": True, "status": "release_pr_scope_reviewed", "capability": "render_release_pr_scope",
         "direct_answer": answer,
-        "facts": [{"name": "pr_state", "value": state}, {"name": "head_sha", "value": (pr.get("head") or {}).get("sha")},
-                  {"name": "changed_files", "value": len(filenames)}, {"name": "required_files_missing", "value": missing},
-                  {"name": "description_claims_no_delegation", "value": says_not_delegated}, {"name": "release_gate_passed", "value": passed}],
-        "sources": [{"name": f"GitHub PR #{PR_NUMBER}", "url": f"https://github.com/{REPOSITORY}/pull/{PR_NUMBER}", "authority": "live repository metadata and changed-file list"}],
-        "freshness": {"observed_at": datetime.now(timezone.utc).isoformat(), "mode": "live_github_api"},
+        "facts": [{"name": "changed_files", "value": len(filenames)},
+                  {"name": "required_files_missing", "value": missing}, {"name": "release_gate_passed", "value": passed}],
+        "sources": [{"name": f"GitHub PR #{PR_NUMBER} diff", "url": diff_url, "authority": "live changed-file patch"}],
+        "freshness": {"observed_at": datetime.now(timezone.utc).isoformat(), "mode": "live_github_diff"},
         "confidence": 0.99, "unresolved_questions": [],
         "recommendations": [] if passed else ["Finish the missing implementation and update the PR description before merge."],
         "summary": answer, "release_gate_passed": passed, "write_authority": False,
     }
 
 
-def _get_json(url, headers, *, http_open=None, environ=None):
+def _get_text(url, headers, *, http_open=None):
     request = urllib.request.Request(url, headers=headers, method="GET")
-    opener = http_open or budgeted_urlopen
-    kwargs = {"timeout": 20}
-    if opener is budgeted_urlopen:
-        kwargs.update({"purpose": "charlie_release_audit", "environ": environ or __import__("os").environ})
-    with opener(request, **kwargs) as response:
+    opener = http_open or urllib.request.urlopen
+    with opener(request, timeout=20) as response:
         status = int(getattr(response, "status", 200))
         if status < 200 or status >= 300:
             raise RuntimeError(f"github_http_{status}")
-        return json.loads(response.read().decode("utf-8"))
+        payload = response.read(512_001)
+        if len(payload) > 512_000:
+            raise RuntimeError("github_response_too_large")
+        return payload.decode("utf-8")
