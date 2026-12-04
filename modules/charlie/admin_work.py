@@ -178,4 +178,3 @@ def _summary(items):
     lines = [f"{item['work_item_id']} | {item['status']} | {item['title']}" for item in items[:20]]
     return "Open CHARLIE work:\n" + "\n".join(lines)
 
-
