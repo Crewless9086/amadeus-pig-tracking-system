@@ -144,3 +144,6 @@ def _ensure_defaults():
     if "oom-sakkie" not in _REGISTRY:
         from modules.agents.oom_sakkie import OOM_SAKKIE_DEFINITION
         register_agent(OOM_SAKKIE_DEFINITION)
+    if "charlie-release-auditor" not in _REGISTRY:
+        from modules.agents.charlie_release_auditor import CHARLIE_RELEASE_AUDITOR
+        register_agent(CHARLIE_RELEASE_AUDITOR)
