@@ -117,7 +117,13 @@ def record_worker_result(binding_id, work_item_id, *, agent_id, result, verified
     result = result if isinstance(result, dict) else {}
     if not binding_id or not work_item_id.startswith("AWI-") or not agent_id:
         return {"success": False, "status": "work_item_worker_identity_required"}, 400
-    complete = bool(verified and result.get("success") is True and result.get("agent", {}).get("evidence_sufficient") is True)
+    agent_evidence = result.get("agent") if isinstance(result.get("agent"), dict) else {}
+    complete = bool(
+        verified
+        and result.get("success") is True
+        and agent_evidence.get("evidence_sufficient") is True
+        and (agent_id != "charlie-release-auditor" or result.get("release_gate_passed") is True)
+    )
     status = "done" if complete else "waiting_owner"
     note = str(result.get("direct_answer") or result.get("summary") or "")[:4000]
     evidence = {
@@ -171,4 +177,5 @@ def _summary(items):
         return "You have no open CHARLIE work items recorded."
     lines = [f"{item['work_item_id']} | {item['status']} | {item['title']}" for item in items[:20]]
     return "Open CHARLIE work:\n" + "\n".join(lines)
+
 
