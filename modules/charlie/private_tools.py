@@ -101,7 +101,11 @@ def _admin_work(tool, args, runtime_context=None):
                 }, intent_id=context.get("intent_id") or "", recorder=context.get("recorder"), event_sink=context.get("event_sink"))
                 saved, saved_status = record_worker_result(
                     binding_id, item.get("work_item_id"), agent_id=worker_id,
-                    result=delegated, verified=(delegated_status < 400 and delegated.get("success") is True),
+                    result=delegated, verified=(
+                        delegated_status < 400
+                        and delegated.get("success") is True
+                        and delegated.get("release_gate_passed") is True
+                    ),
                     next_action="Review the live PR scope result and continue the release." if delegated.get("release_gate_passed") else "Finish the delegated-worker implementation before merge.",
                 )
                 result = saved
@@ -583,4 +587,5 @@ def _send_back_mission(args):
         "target_stage": stage,
         "verified": verified,
     }, final_code
+
 
