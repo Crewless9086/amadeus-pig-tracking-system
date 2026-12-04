@@ -35,6 +35,7 @@ jobs:
           docker exec -i "$PG_CONTAINER" psql -U postgres -d postgres -v ON_ERROR_STOP=1 <<'SQL'
           CREATE ROLE anon NOLOGIN;
           CREATE ROLE authenticated NOLOGIN;
+          CREATE ROLE service_role NOLOGIN;
           CREATE ROLE charlie_admission_reader NOLOGIN;
           CREATE SCHEMA app_private;
           CREATE TABLE app_private.migration_log (
@@ -53,10 +54,14 @@ jobs:
               event_type text,
               metadata_json jsonb
           );
-          GRANT USAGE ON SCHEMA public TO anon, authenticated, charlie_admission_reader;
+          GRANT USAGE ON SCHEMA public TO anon, authenticated, service_role, charlie_admission_reader;
+          GRANT SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER
+              ON public.charlie_missions, public.charlie_mission_events TO PUBLIC;
           GRANT SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER
               ON public.charlie_missions, public.charlie_mission_events
               TO anon, authenticated;
+          GRANT SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER
+              ON public.charlie_missions, public.charlie_mission_events TO service_role;
           GRANT SELECT ON public.charlie_missions, public.charlie_mission_events
               TO charlie_admission_reader;
           GRANT SELECT (status, owner_decision, metadata_json), UPDATE (status, owner_decision, metadata_json)
@@ -83,6 +88,16 @@ jobs:
                  OR has_table_privilege('anon', 'public.charlie_mission_events', 'INSERT')
                  OR has_table_privilege('authenticated', 'public.charlie_mission_events', 'DELETE') THEN
                   RAISE EXCEPTION 'public_api_privilege_remains';
+              END IF;
+              IF NOT has_table_privilege('service_role', 'public.charlie_missions', 'SELECT')
+                 OR NOT has_table_privilege('service_role', 'public.charlie_missions', 'INSERT')
+                 OR NOT has_table_privilege('service_role', 'public.charlie_missions', 'UPDATE')
+                 OR NOT has_table_privilege('service_role', 'public.charlie_missions', 'DELETE')
+                 OR NOT has_table_privilege('service_role', 'public.charlie_mission_events', 'SELECT')
+                 OR NOT has_table_privilege('service_role', 'public.charlie_mission_events', 'INSERT')
+                 OR NOT has_table_privilege('service_role', 'public.charlie_mission_events', 'UPDATE')
+                 OR NOT has_table_privilege('service_role', 'public.charlie_mission_events', 'DELETE') THEN
+                  RAISE EXCEPTION 'service_role_access_lost';
               END IF;
               IF NOT has_table_privilege('charlie_admission_reader', 'public.charlie_missions', 'SELECT')
                  OR NOT has_table_privilege('charlie_admission_reader', 'public.charlie_mission_events', 'SELECT') THEN
