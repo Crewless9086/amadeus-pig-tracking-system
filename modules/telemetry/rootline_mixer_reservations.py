@@ -108,7 +108,7 @@ def closed_command_session(rows, *, now, _final_off_attempt=1):
             or on != selected["mark_auxiliary_active"].get("command_on_receipt")
             or off != terminal.get("command_off_receipt")
             or on.get("entity_id") != off.get("entity_id")
-            or type(_final_off_attempt) is not int or not 1 <= _final_off_attempt <= 3
+            or type(_final_off_attempt) is not int or _final_off_attempt < 1
             or type(barrier.get("attempt")) is not int or barrier["attempt"] != _final_off_attempt
             or off_row.get("attempt") != _final_off_attempt
             or off["idempotency_key"] != claim["execution_id"] + ":OFF:" + str(_final_off_attempt)
@@ -144,7 +144,7 @@ def closed_recovered_command_session(rows, *, now):
     barriers = [row for row in rows if row.get("action") == "claim_auxiliary_off_attempt"]
     outcomes = [row for row in rows if row.get("action") == "record_auxiliary_off_outcome"]
     count = len(barriers)
-    if count not in {2, 3} or len(outcomes) != count:
+    if count < 2 or len(outcomes) != count:
         return None
     for number, (barrier, outcome) in enumerate(zip(barriers, outcomes), 1):
         if (type(barrier.get("attempt")) is not int or barrier["attempt"] != number
@@ -156,10 +156,41 @@ def closed_recovered_command_session(rows, *, now):
     positions = [rows.index(row) for pair in zip(barriers, outcomes) for row in pair]
     if positions != sorted(positions):
         return None
-    reduced = [row for row in rows if row not in barriers[:-1]+outcomes[:-1]]
+    # Recovery continues beyond the initial three attempts. A final accepted
+    # OFF may resolve only the exact automatic hold written after a failed OFF;
+    # manual holds or any other obligation must remain blocking.
+    allowed = set(_REQUIRED) | {"record_auxiliary_eligibility", "record_notification_delivery",
+        "contain_auxiliary_device"}
+    if any(row.get("action") not in allowed for row in rows):
+        return None
+    active_rows = [row for row in rows if row.get("action") == "mark_auxiliary_active"]
+    if len(active_rows) != 1:
+        return None
+    active = active_rows[0]
+    holds = [row for row in rows if row.get("action") == "contain_auxiliary_device"]
+    if len(holds) > 1:
+        return None
+    from modules.telemetry.rootline_irrigation_execution_store import _event_id
+    expected_hold = {**active, "reason": "off_command_failed_or_unknown",
+        "shutdown_verified": False, "command_duty_closed": False}
+    for hold in holds:
+        position = rows.index(hold)
+        preceding = next((row for row in reversed(rows[:position])
+            if row.get("action") in {"claim_auxiliary_off_attempt", "record_auxiliary_off_outcome"}), None)
+        if (_body(hold) != _body(expected_hold)
+                or hold.get("event_id") != _event_id("contain_auxiliary_device", expected_hold)
+                or not rows.index(active) < position < rows.index(barriers[-1])
+                or preceding not in outcomes[:-1]):
+            return None
+    reduced = [row for row in rows if row not in barriers[:-1]+outcomes[:-1]+holds]
     proven = closed_command_session(reduced, now=now, _final_off_attempt=count)
     if proven is None:
         return None
+    if proven["terminal"].get("controller_acceptance_required") is True:
+        from modules.telemetry.rootline_command_acceptance import command_confirmed
+        if (not command_confirmed(proven["terminal"].get("command_on_receipt"), proven["claim"], "ON")
+                or not command_confirmed(proven["terminal"].get("command_off_receipt"), proven["claim"], "OFF")):
+            return None
     active = next(row for row in reduced if row.get("action") == "mark_auxiliary_active")
     if positions[0] <= rows.index(active):
         return None
