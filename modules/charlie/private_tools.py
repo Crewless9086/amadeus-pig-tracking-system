@@ -31,6 +31,7 @@ from modules.charlie.mission_identity import extract_mission_ids, has_malformed_
 from modules.charlie.private_policy import is_authenticated_private_action_context
 from modules.charlie.portfolio_classification import classify_legacy_portfolio
 from modules.charlie.control_tower_feedback import handle_control_tower_feedback
+from modules.charlie.admin_work import create_work_item, list_work_items, complete_work_item
 
 
 TOOL_FOR_INTENT = {
@@ -49,6 +50,8 @@ TOOL_FOR_INTENT = {
     "observe_shadow_control_tower": "shadow_control_tower_input",
     "reconcile_control_tower_feedback": "control_tower_feedback",
     "classify_portfolio_baseline": "portfolio_classification",
+    "read_admin_work_items": "admin_work_list", "create_admin_work_item": "admin_work_create",
+    "complete_admin_work_item": "admin_work_complete",
 }
 
 
@@ -68,7 +71,38 @@ def execute_private_tool(intent_type, args, runtime_context=None):
         return _create_mission(args or {}, runtime_context=runtime_context)
     if tool == "portfolio_classification":
         return _classify_portfolio(args or {}, runtime_context=runtime_context)
+    if tool.startswith("admin_work_"):
+        return _admin_work(tool, args or {}, runtime_context=runtime_context)
     return globals()[f"_{tool}"](args or {})
+
+
+def _admin_work(tool, args, runtime_context=None):
+    context = runtime_context if isinstance(runtime_context, dict) else {}
+    binding_id = str(context.get("binding_id") or "").strip()
+    if not binding_id:
+        return {"success": False, "status": "private_owner_binding_required",
+                "summary": "I could not verify your private CHARLIE owner binding."}, 403
+    if tool == "admin_work_create":
+        result, status = create_work_item(
+            binding_id, context.get("source_message_id"), args.get("title"), details=args.get("details"),
+            assigned_agent="charlie", next_action="CHARLIE to assess and route this work.",
+        )
+        if result.get("success"):
+            item = result.get("work_item") or {}
+            result["summary"] = (f"I recorded {item.get('work_item_id')}: {item.get('title')}. "
+                                 "It is on your durable CHARLIE work list. I have not started the task yet.")
+        return result, status
+    if tool == "admin_work_list":
+        result, status = list_work_items(binding_id, include_closed=False)
+        if result.get("success"):
+            result["summary"] += "\nSay `complete AWI-ID` when one is finished."
+        return result, status
+    if tool == "admin_work_complete":
+        result, status = complete_work_item(binding_id, args.get("work_item_id"))
+        if result.get("success"):
+            result["summary"] = f"Closed {result['work_item']['work_item_id']}: {result['work_item']['title']}."
+        return result, status
+    return {"success": False, "status": "admin_work_action_unknown"}, 400
 
 
 def _classify_portfolio(args, runtime_context=None):
@@ -529,3 +563,4 @@ def _send_back_mission(args):
         "target_stage": stage,
         "verified": verified,
     }, final_code
+

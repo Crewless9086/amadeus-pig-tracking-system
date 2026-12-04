@@ -122,7 +122,7 @@ def _handle_message(payload, binding, store, sender, environ, *, event_sink=None
         return intent_record, intent_status
     authority = authority_for_intent(intent["type"], intent.get("risk_flags"), explicit_owner_command=intent.get("explicit_owner_command", False))
     if intent["type"] == "help":
-        reply = "I am CHARLIE, your private executive interface. Ask me for a CORE status, morning brief, blocked missions, owner decisions, ANALYST, workforce, or a specific mission. You can also explicitly create, approve, pause, reject, or send back a CORE mission."
+        reply = "I am CHARLIE, your private executive interface. Ask me for a CORE status, morning brief, blocked missions, owner decisions, ANALYST, workforce, a specific mission, or your open work list. Say `track ...` to save a commitment, then `complete AWI-ID` to close it."
         return _reply(binding, reply, store, sender, update_id, [], environ)
     if intent["type"] == "clarify":
         return _reply(binding, intent["args"].get("question") or "What outcome do you want?", store, sender, update_id, [], environ)
@@ -149,6 +149,17 @@ def _handle_message(payload, binding, store, sender, environ, *, event_sink=None
         result = {"success": updated_status < 400, "status": updated.get("status"), "summary": f"I will check {follow_up['request']} again in {delay} minute(s) and report through your private CHARLIE channel.", "follow_up": follow_up}
         store.record_tool_execution(intent_record["intent_id"], "schedule_follow_up", authority["tier"], intent.get("args") or {}, result, status="succeeded" if updated_status < 400 else "failed")
         return _reply(binding, result["summary"], store, sender, update_id, [], environ, status_code=updated_status)
+    if intent["type"] in {"read_admin_work_items", "create_admin_work_item", "complete_admin_work_item"}:
+        result, status = execute_private_tool(intent["type"], intent.get("args") or {}, {
+            "binding_id": binding.get("binding_id"), "source_message_id": owner_message.get("message_id"),
+        })
+        store.record_tool_execution(
+            intent_record["intent_id"], TOOL_FOR_INTENT.get(intent["type"], intent["type"]),
+            authority["tier"], intent.get("args") or {}, result,
+            status="succeeded" if status < 400 else "failed",
+        )
+        reply = result.get("summary") or "I could not update your CHARLIE work list safely."
+        return _reply(binding, reply, store, sender, update_id, [], environ, status_code=status)
     if intent["type"].startswith("read_") or intent["type"] in {"investigate", "executive_brief"}:
         plan = build_executive_plan(text, intent, context)
         evidence = run_executive_plan(plan, intent_record["intent_id"], recorder=store.record_tool_execution, event_sink=event_sink)
@@ -342,3 +353,4 @@ class _StoreFacade:
     remember_preference = staticmethod(remember_preference)
     update_thread_context = staticmethod(update_thread_context)
     record_capability_outcome = staticmethod(record_capability_outcome)
+

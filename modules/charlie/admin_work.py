@@ -1,0 +1,125 @@
+"""Durable private work ledger for the first CHARLIE Admin release."""
+
+from __future__ import annotations
+
+from modules.charlie.mission_store import _connect, _database_url
+from modules.charlie.private_store import stable_id
+
+
+OPEN_STATUSES = ("open", "in_progress", "waiting_owner", "waiting_external")
+
+
+def create_work_item(binding_id, source_message_id, title, *, details="", assigned_agent="charlie",
+                     next_action="", due_at=None, database_url=None, connect_factory=None):
+    binding_id = str(binding_id or "").strip()
+    source_message_id = str(source_message_id or "").strip()
+    title = str(title or "").strip()[:500]
+    if not binding_id or not source_message_id or not title:
+        return {"success": False, "status": "work_item_fields_required"}, 400
+    work_item_id = stable_id("AWI", source_message_id)
+    try:
+        with _connect(_database_url(database_url), connect_factory) as connection:
+            with connection.cursor() as cursor:
+                cursor.execute("""
+                    insert into public.charlie_admin_work_items
+                        (work_item_id,binding_id,source_message_id,title,details,assigned_agent,next_action,due_at)
+                    values (%(id)s,%(binding)s,%(source)s,%(title)s,%(details)s,%(agent)s,%(next)s,%(due)s)
+                    on conflict (source_message_id) do nothing
+                    returning work_item_id,binding_id,title,details,status,assigned_agent,next_action,due_at,created_at,updated_at
+                """, {
+                    "id": work_item_id, "binding": binding_id, "source": source_message_id,
+                    "title": title, "details": str(details or "")[:4000],
+                    "agent": str(assigned_agent or "charlie")[:100],
+                    "next": str(next_action or "")[:1000], "due": due_at,
+                })
+                row = cursor.fetchone()
+                created = bool(row)
+                if not row:
+                    cursor.execute("""
+                        select work_item_id,binding_id,title,details,status,assigned_agent,next_action,due_at,created_at,updated_at
+                        from public.charlie_admin_work_items
+                        where source_message_id=%(source)s and binding_id=%(binding)s
+                    """, {"source": source_message_id, "binding": binding_id})
+                    row = cursor.fetchone()
+    except Exception as exc:
+        return {"success": False, "status": "work_item_create_failed", "error_type": type(exc).__name__}, 503
+    if not row:
+        return {"success": False, "status": "work_item_source_collision"}, 409
+    item = _item(row)
+    item["created"] = created
+    return {"success": True, "status": "work_item_created" if created else "work_item_already_recorded",
+            "work_item": item}, 201 if created else 200
+
+
+def list_work_items(binding_id, *, include_closed=False, limit=20, database_url=None, connect_factory=None):
+    binding_id = str(binding_id or "").strip()
+    if not binding_id:
+        return {"success": False, "status": "owner_binding_required", "items": []}, 400
+    limit = max(1, min(int(limit or 20), 100))
+    try:
+        with _connect(_database_url(database_url), connect_factory) as connection:
+            with connection.cursor() as cursor:
+                cursor.execute("""
+                    select work_item_id,binding_id,title,details,status,assigned_agent,next_action,due_at,created_at,updated_at
+                    from public.charlie_admin_work_items
+                    where binding_id=%(binding)s
+                      and (%(closed)s or status in ('open','in_progress','waiting_owner','waiting_external'))
+                    order by case when due_at is null then 1 else 0 end, due_at asc, updated_at desc
+                    limit %(limit)s
+                """, {"binding": binding_id, "closed": bool(include_closed), "limit": limit})
+                rows = cursor.fetchall()
+    except Exception as exc:
+        return {"success": False, "status": "work_item_list_failed", "error_type": type(exc).__name__, "items": []}, 503
+    items = [_item(row) for row in rows]
+    return {"success": True, "status": "work_items_ready", "items": items,
+            "summary": _summary(items)}, 200
+
+
+def complete_work_item(binding_id, work_item_id, *, completion_note="Completed by owner", database_url=None, connect_factory=None):
+    binding_id = str(binding_id or "").strip()
+    work_item_id = str(work_item_id or "").strip().upper()
+    if not binding_id or not work_item_id.startswith("AWI-"):
+        return {"success": False, "status": "exact_work_item_id_required"}, 400
+    try:
+        with _connect(_database_url(database_url), connect_factory) as connection:
+            with connection.cursor() as cursor:
+                cursor.execute("""
+                    update public.charlie_admin_work_items
+                    set status='done', completion_note=%(note)s, completed_at=coalesce(completed_at,now()), updated_at=now()
+                    where binding_id=%(binding)s and work_item_id=%(id)s and status <> 'done'
+                    returning work_item_id,binding_id,title,details,status,assigned_agent,next_action,due_at,created_at,updated_at
+                """, {"binding": binding_id, "id": work_item_id, "note": str(completion_note or "Completed by owner")[:1000]})
+                row = cursor.fetchone()
+                completed_now = bool(row)
+                if not row:
+                    cursor.execute("""
+                        select work_item_id,binding_id,title,details,status,assigned_agent,next_action,due_at,created_at,updated_at
+                        from public.charlie_admin_work_items where binding_id=%(binding)s and work_item_id=%(id)s
+                    """, {"binding": binding_id, "id": work_item_id})
+                    row = cursor.fetchone()
+    except Exception as exc:
+        return {"success": False, "status": "work_item_complete_failed", "error_type": type(exc).__name__}, 503
+    if not row:
+        return {"success": False, "status": "work_item_not_found"}, 404
+    item = _item(row)
+    if not completed_now and item["status"] == "done":
+        return {"success": True, "status": "work_item_already_done", "work_item": item}, 200
+    return {"success": True, "status": "work_item_completed", "work_item": item}, 200
+
+
+def _item(row):
+    return {
+        "work_item_id": str(row[0]), "title": str(row[2] or ""), "details": str(row[3] or ""),
+        "status": str(row[4] or ""), "assigned_agent": str(row[5] or "charlie"),
+        "next_action": str(row[6] or ""), "due_at": row[7].isoformat() if row[7] else None,
+        "created_at": row[8].isoformat() if row[8] else None,
+        "updated_at": row[9].isoformat() if row[9] else None,
+    }
+
+
+def _summary(items):
+    if not items:
+        return "You have no open CHARLIE work items recorded."
+    lines = [f"{item['work_item_id']} | {item['status']} | {item['title']}" for item in items[:20]]
+    return "Open CHARLIE work:\n" + "\n".join(lines)
+
