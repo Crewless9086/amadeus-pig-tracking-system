@@ -2,6 +2,31 @@
 -- The application and admission reader use dedicated server-side roles.
 -- No public-client policies are created; existing backend and reader grants stay intact.
 
+-- These transaction-local caps bound table-lock waits and the whole migration.
+-- Preserve any stricter session limits supplied by the protected Render runner.
+DO $timeouts$
+DECLARE
+    v_name text;
+    v_max_ms bigint;
+    v_current_ms bigint;
+BEGIN
+    FOR v_name, v_max_ms IN
+        SELECT * FROM (VALUES
+            ('lock_timeout', 3000::bigint),
+            ('statement_timeout', 30000::bigint)
+        ) AS timeout_limits(name, max_ms)
+    LOOP
+        SELECT setting::bigint INTO v_current_ms
+        FROM pg_catalog.pg_settings
+        WHERE name = v_name;
+
+        IF v_current_ms IS NULL OR v_current_ms = 0 OR v_current_ms > v_max_ms THEN
+            PERFORM pg_catalog.set_config(v_name, v_max_ms::text || 'ms', true);
+        END IF;
+    END LOOP;
+END;
+$timeouts$;
+
 REVOKE ALL PRIVILEGES ON TABLE
     public.charlie_missions,
     public.charlie_mission_events
