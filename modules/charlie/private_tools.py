@@ -588,4 +588,3 @@ def _send_back_mission(args):
         "verified": verified,
     }, final_code
 
-
