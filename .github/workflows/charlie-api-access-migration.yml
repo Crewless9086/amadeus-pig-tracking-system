@@ -55,12 +55,12 @@ jobs:
               metadata_json jsonb
           );
           GRANT USAGE ON SCHEMA public TO anon, authenticated, service_role, charlie_admission_reader;
-          GRANT SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER
+          GRANT SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER, MAINTAIN
               ON public.charlie_missions, public.charlie_mission_events TO PUBLIC;
-          GRANT SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER
+          GRANT SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER, MAINTAIN
               ON public.charlie_missions, public.charlie_mission_events
               TO anon, authenticated;
-          GRANT SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER
+          GRANT SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER, MAINTAIN
               ON public.charlie_missions, public.charlie_mission_events TO service_role;
           GRANT SELECT ON public.charlie_missions, public.charlie_mission_events
               TO charlie_admission_reader;
