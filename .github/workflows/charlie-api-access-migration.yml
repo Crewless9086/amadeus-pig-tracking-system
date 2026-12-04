@@ -72,7 +72,7 @@ jobs:
         run: |
           set -euo pipefail
           PG_CONTAINER="$(docker ps --filter 'ancestor=postgres:17' --format '{{.ID}}' | head -n1)"
-          docker exec -i "$PG_CONTAINER" psql -U postgres -d postgres -v ON_ERROR_STOP=1 -f - \
+          docker exec -i "$PG_CONTAINER" psql -U postgres -d postgres --single-transaction -v ON_ERROR_STOP=1 -f - \
             < supabase/migrations/202612040002_revoke_public_charlie_mission_access.sql
       - name: Verify public API roles are blocked and trusted reader remains
         shell: bash
