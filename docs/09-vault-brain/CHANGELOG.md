@@ -1,5 +1,13 @@
 # Vault Brain Changelog
 
+## 2026-12-05 - CHARLIE private delegated work evidence
+
+Reconcile the approved Render CEO first-loop scope with the existing work-ledger
+candidate. Require owner-bound source capture, atomic attempt claims, stale
+result/card rejection, retained status and independent result readback. Keep
+file-scope audit evidence distinct from release authority. Hermes, CORE and farm
+operations retain their separate boundaries; live acceptance remains open.
+
 ## 2026-12-05 - ROOTLINE reporting history and retained mixer safety hold
 
 The owner-directed reporting repair distinguishes proven earlier operating-day
@@ -1425,7 +1433,7 @@ migration, permission, provider, farm or physical change.
 - Continued `SMQ-20260813-05`; no second writer, database, workflow or mission
   was created.
 - Replaced the BKB daily-manager slaughter link with the canonical transaction
-  surface and labelled auction payment as `Livestock — Auction`.
+  surface and labelled auction payment as `Livestock â€” Auction`.
 - Kept completed-auction truth separate from settlement receipt, exposed one
   shared human-readable protected preview and identical recorded/replay
   readback, and left bank receipt date as the only missing owner fact.
@@ -1534,8 +1542,8 @@ migration, permission, provider, farm or physical change.
 
 ## 2026-08-15 - Owner-facing terminal prompt state made explicit
 
-- Required every Control Tower handover to show exactly one of `DO NOT SEND —
-  TERMINAL ACTIVE`, `SEND NOW — TERMINAL IDLE OR RELEASED`, or `HOLD — VERIFY
+- Required every Control Tower handover to show exactly one of `DO NOT SEND â€”
+  TERMINAL ACTIVE`, `SEND NOW â€” TERMINAL IDLE OR RELEASED`, or `HOLD â€” VERIFY
   TERMINAL STATE` before any continuation instruction.
 - Prohibited sendable prompt text when the target terminal is already active or
   its state is unknown; retained new facts in the mission register for the next
@@ -1567,7 +1575,7 @@ migration, permission, provider, farm or physical change.
 
 - Added a versioned read-only HERDMASTER producer for the eligible tagged
   weekly cohort and mortality material-change signal; missing evidence remains
-  Unknown and historical 11–12 August completion is not inferred.
+  Unknown and historical 11â€“12 August completion is not inferred.
 - Changed Oom Sakkie's manager composition to consume the typed specialist
   contract instead of rebuilding a weighing instruction from every active,
   on-farm pig. Breeding, untagged, inactive/off-farm and Unknown cases remain
@@ -1725,7 +1733,7 @@ migration, permission, provider, farm or physical change.
 ## 2026-08-13 - Morning startup catch-up policy bounded
 
 - Preserved the late 13 August startup plan as immutable defect evidence.
-- Limited plan construction to 06:45:00–06:59:59 SAST so deployment or restart
+- Limited plan construction to 06:45:00â€“06:59:59 SAST so deployment or restart
   after that window cannot manufacture a stale plan.
 - Reused the one date-stable durable claim for a concise missed-window failure;
   repeated and concurrent startup remains zero-send/edit and plan loaders do not
@@ -2521,7 +2529,7 @@ migration, permission, provider, farm or physical change.
 - Bound exact Facebook copy, approved media hash, source revisions, cap, price, and SAM attribution into a deterministic packet that is server-revalidated before the existing exact owner confirmation gate.
 - Kept WhatsApp suggestion-only and preserved all no-send, no-reservation, no-order, no-stock-change, no-spend, and no-lifecycle-write boundaries.
 - Added a deterministic append-only pre-send claim so retries and concurrent duplicates stop before Meta, while the returned Facebook post ID remains separate append-only result evidence.
-# 2026-08-01 — BEACON server-derived publication hash correction prepared
+# 2026-08-01 â€” BEACON server-derived publication hash correction prepared
 
 - Corrected Facebook image execution to derive hash trust only from authenticated
   private-object readback joined to canonical server media and approval lineage.
@@ -2531,23 +2539,23 @@ migration, permission, provider, farm or physical change.
 - Preserved terminal failed claim `BEACON-FB-POST-A3E2BBED0CEA5F93E2` and prepared
   successor execution identity `BEACON-PUBLICATION-EXECUTION-928F7D5A9731FFDE3D62CE1A`
   plus a timing-only Oom Sakkie reauthorization handover.
-# 2026-08-05 — SAM pre-claim reconciliation timeout correction
+# 2026-08-05 â€” SAM pre-claim reconciliation timeout correction
 
 - Diagnosed the approximately 30-second HTTP 503 as a transient full-inventory Chatwoot page read reaching the previous hard timeout before any durable claim or external customer effect.
 - Bounded Chatwoot reads, isolated partial-page and exact-conversation chronology failures, preserved unrelated eligible work, and added fresh claim-boundary classification without weakening identity, chronology, usefulness, pricing, inventory, delivery or authority gates.
 - Recorded the exact source and production handover, now preserved as archive
   evidence in `docs/99-archive/vault-cutover/docs/06-operations/SAM_INBOX_RECONCILIATION_TIMEOUT_HANDOVER.md`.
-# 2026-08-08 — Oom Sakkie family access and Afrikaans (source-only)
+# 2026-08-08 â€” Oom Sakkie family access and Afrikaans (source-only)
 
 - Added a closed, identity-bound family-role contract with Charl-only protected authority, independently configurable Mum/Dad permissions, privacy-safe unknown-sender denial, exact reporter provenance, and zero I/O authority.
 - Clarified that the semantic front door supports English, Afrikaans and mixed language but cannot infer identity or permission.
 - Added focused regressions and a governed onboarding/integration handover. No family identity was added; no runtime, Telegram, farm, customer, or hardware state changed.
-# 2026-08-09 — Oom Sakkie daily ROOTLINE presentation integration
+# 2026-08-09 â€” Oom Sakkie daily ROOTLINE presentation integration
 
 - Reconciled the reviewed family-access contract onto current ROOTLINE production without adding Mum or Dad.
 - Added one date-bound 07:00 SAST presentation lifecycle on the existing 15-minute scheduler and reassessment rail. It waits for fresh canonical evidence, presents only B/C decisions and genuine owner input, and suppresses volatile timestamp/format changes.
 - Kept unchanged reassessments silent and made Started, Completed and Intervention visible state-bound notifications. No new planner, command path, scheduler, Telegram path, database table or ROOTLINE authority was added.
-# 2026-08-10 — Daily farm-manager loop (source stage)
+# 2026-08-10 â€” Daily farm-manager loop (source stage)
 
 - Added a typed continuation from authenticated fertilizer specialist
   acceptance into ROOTLINE's existing single-use auxiliary coordinator.
@@ -2570,7 +2578,7 @@ migration, permission, provider, farm or physical change.
 - Authoritative readback proves Pig 127 is Dead and off-farm effective
   2026-08-03; no protected mortality decision remains. Pig 130's corrected
   2026-08-06 death and the four 11 August weight records remain unchanged.
-# 2026-08-14 — CMQ-20260813-05 authenticated opaque mission creation repair
+# 2026-08-14 â€” CMQ-20260813-05 authenticated opaque mission creation repair
 
 - Extended only the existing authenticated private `create_mission` action to
   pass an explicitly owner-approved opaque `mission_id` unchanged into the
@@ -2600,7 +2608,7 @@ migration, permission, provider, farm or physical change.
   malformed, aliased, cross-mission and conflicting admission fails closed.
 - This source change admits no mission by itself and grants no runner,
   recovery, dispatch, release, Shadow, provider, n8n or Google Sheets authority.
-# 2026-08-14 — CMQ-20260813-05 legacy portfolio classification contract
+# 2026-08-14 â€” CMQ-20260813-05 legacy portfolio classification contract
 
 - Added a sealed, exact-baseline and exact-approved-set Supabase transaction for the owner-approved 86-row legacy classification.
 - Classification is a separate evidence-preserving, non-admission dimension; original statuses, evidence and timestamps are not rewritten.
@@ -2635,7 +2643,7 @@ migration, permission, provider, farm or physical change.
   finance, and `writes_performed:false`; eight canonical counts were unchanged.
 - Recorded that current owner pages still consume the legacy aggregate.
   HMQ-20260813-04 remains `WORKING`; CODEX UI owns the next rendering-only slice.
-# 2026-08-17 — Continuous agent operations acceptance reset
+# 2026-08-17 â€” Continuous agent operations acceptance reset
 
 - Clarified that a daily brief is only a projection of continuously maintained
   management state, never the Oom Sakkie operating loop or acceptance target.
@@ -2657,7 +2665,7 @@ migration, permission, provider, farm or physical change.
   operational finding without designing the fix; GENERAL investigates and
   scopes, Control Tower queues it, and CORE eventually removes the temporary
   relay.
-# 2026-08-21 — HERDMASTER purpose work joins canonical Oom Sakkie attention
+# 2026-08-21 â€” HERDMASTER purpose work joins canonical Oom Sakkie attention
 
 - Made Pig Allocation readiness the single day-14/post-wean eligibility and recommendation path for purpose-review work.
 - Projected one stable litter/cohort identity through weighing, protected purpose decision, deferment/reassessment and resolution using the existing Oom Sakkie manager-case lifecycle and shared owner-attention projection.
@@ -2684,14 +2692,14 @@ migration, permission, provider, farm or physical change.
 - Added one-ON, deterministic claim, bounded OFF, final readback and restart
   recovery source using the existing ROOTLINE transport and execution store.
 - No provider, configuration, canonical or farm effect occurred.
-## 2026-08-30 — Hermes-native executor release hardening
+## 2026-08-30 â€” Hermes-native executor release hardening
 
 - Added canonical restart discovery and renewable cross-process writer claims so one native execution resumes its exact worktree after a gateway replacement without overlapping writers.
 - Bound native execution to the authenticated deployed `RENDER_GIT_COMMIT`, enforced cumulative context limits, rejected symlinked worktree paths before resolution, and expanded packager credential-separation tests.
 - Required authenticated exact-head SECURITY and FUNCTIONAL review roles from distinct GitHub reviewers; comment text cannot spoof a verdict, and native owner notification remains blocked until a genuine SEND_BACK correction has occurred.
 
 
-## 2026-09-29 — Specific HERDMASTER read-question contract
+## 2026-09-29 â€” Specific HERDMASTER read-question contract
 
 Preserve typed semantic herd capabilities through the existing owner read path.
 Use canonical count, housing, litter, weighing eligibility and breeding services;

@@ -31,6 +31,7 @@ Confidence rule:
 | Agent | Home | Commander | Status | File |
 | --- | --- | --- | --- | --- |
 | CHARLIE | Owner Command | Charl | Partial; continuous supervision not proven | `owner-command/CHARLIE.md` |
+| CHARLIE Release Auditor | Owner Command | CHARLIE | Source-only bounded read-only PR scope review; live loop unproven | `charlie-core/RELEASE_AUDITOR.md` |
 | CHARLIE CORE | Workflow System | CHARLIE | Source staging integrated; deployed continuous mission supervision not proven | `../01-identity/CHARLIE_CORE.md` |
 | Brain Guard | CHARLIE CORE / Governance | CHARLIE | Knowledge-integrity gate; current runtime evidence in the mission register | `charlie-core/BRAIN_GUARD.md` |
 | Idea Expander | CHARLIE CORE | CHARLIE CORE | Active workflow stage | `charlie-core/IDEA_EXPANDER.md` |
