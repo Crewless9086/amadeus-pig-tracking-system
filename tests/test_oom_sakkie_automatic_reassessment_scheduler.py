@@ -665,3 +665,84 @@ def test_start_notice_without_verified_readback_does_not_invent_current_state(ev
     assert "does not establish the current controller state" in text
     assert "separate verified OFF reading" in text
     assert "will check shutdown" not in text and "Configured segment limit" not in text
+
+
+# Literal statuses from the canonical reassessment/family delivery lifecycles.
+# Every case exercises the actual scheduler outcome write, not only its sanitizer.
+_PLAN_DELIVERY_DIAGNOSTIC_STATUSES_112 = ('rootline_reassessment_unavailable', 'rootline_reassessment_observation_unproven', 'rootline_reassessment_clock_invalid', 'rootline_reassessment_delivery_inventory_unavailable', 'rootline_reassessment_delivery_inventory_unbound', 'rootline_reassessment_legacy_delivery_unresolved', 'rootline_reassessment_pending_packet_requires_reconciliation', 'rootline_reassessment_prior_delivery_unresolved', 'rootline_reassessment_binding_conflict', 'rootline_reassessment_not_due', 'rootline_reassessment_changed', 'rootline_reassessment_delivery_pending', 'rootline_reassessment_pending_packet_unbound', 'family_message_immutable_card_binding_conflict', 'family_message_immutable_card_replayed_noop', 'family_message_provider_replay_binding_unavailable', 'family_message_provider_replay_binding_conflict', 'family_message_completion_replayed_noop', 'family_message_provider_replay_noop', 'family_message_replayed_noop', 'family_message_notification_ambiguous', 'family_message_update_delivery_ambiguous', 'family_message_update_contained', 'family_message_completion_card_updated', 'family_message_notification_contained', 'family_message_notification_provider_confirmed_receipt_unavailable', 'family_message_card_updated_and_notified')
+
+
+@pytest.mark.parametrize("underlying", _PLAN_DELIVERY_DIAGNOSTIC_STATUSES_112)
+def test_known_plan_delivery_refusal_survives_actual_scheduler_outcome(underlying):
+    rows, backing = memory_store()
+    actions = []
+    invocations = []
+    def store(action, identity, payload):
+        actions.append(action)
+        return backing(action, identity, payload)
+    def invoke():
+        invocations.append(1)
+        return {"success": False, "status": "scheduled_reassessment_delivery_contained",
+                "plan_delivery_status": "current_irrigation_plan_delivery_unconfirmed",
+                "plan_delivery_underlying_status": underlying,
+                "telegram_sends": 0, "telegram_edits": 0, "hardware_commands": 0,
+                "writes_farm_data": False}
+    result = run_due_reassessment(payload=scheduled_payload(), invoke=invoke,
+        store=store, now=NOW)
+    outcome = next(value for key, value in rows.items() if key.endswith("-OUTCOME"))
+    assert outcome["plan_delivery_underlying_status"] == underlying
+    assert outcome["status"] == "contained"
+    assert outcome["terminal_outcome"] == "scheduled_reassessment_delivery_contained"
+    assert result["success"] is False
+    assert invocations == [1]
+    assert actions.count("claim_schedule") == actions.count("record_outcome") == 1
+    assert outcome["telegram_sends"] == outcome["telegram_edits"] == outcome["hardware_commands"] == 0
+    assert outcome["writes_farm_data"] is False
+
+
+@pytest.mark.parametrize("underlying", [
+    "family_message_cycle_deadline_deferred", "family_message_delivered",
+    "family_message_delivery_contained", "rootline_reassessment_unchanged",
+    "rootline_reassessment_pending_packet_requires_reconciliation",
+    "family_message_provider_replay_binding_conflict",
+    "provider failed: Authorization Bearer private-value", "rootline_reassessment_unavailable extra",
+    "ROOTLINE_REASSESSMENT_UNAVAILABLE", 42, True, ["family_message_delivered"],
+    {"status": "family_message_delivered"},
+])
+def test_plan_diagnostic_does_not_change_other_scheduler_behavior(monkeypatch, underlying):
+    from modules.oom_sakkie import automatic_reassessment_scheduler as scheduler
+    def run():
+        rows, backing = memory_store()
+        calls = []
+        def store(action, identity, payload):
+            calls.append(("store", action))
+            return backing(action, identity, payload)
+        def invoke():
+            calls.append(("invoke", None))
+            return {"success": False, "status": "scheduled_reassessment_delivery_contained",
+                    "plan_delivery_status": "current_irrigation_plan_delivery_unconfirmed",
+                    "plan_delivery_underlying_status": underlying,
+                    "telegram_sends": 1, "telegram_edits": 0, "hardware_commands": 0,
+                    "writes_farm_data": False}
+        result = scheduler.run_due_reassessment(payload=scheduled_payload(), invoke=invoke,
+            store=store, now=NOW)
+        return result, rows, calls
+    actual, actual_rows, actual_calls = run()
+    outcome = next(v for k, v in actual_rows.items() if k.endswith("-OUTCOME"))
+    recognized = isinstance(underlying, str) and underlying in {
+        "family_message_cycle_deadline_deferred", "family_message_delivered",
+        "family_message_delivery_contained", "rootline_reassessment_unchanged",
+        "rootline_reassessment_pending_packet_requires_reconciliation",
+        "family_message_provider_replay_binding_conflict"}
+    assert outcome["plan_delivery_underlying_status"] == (underlying if recognized else "other")
+    monkeypatch.setattr(scheduler, "safe_plan_delivery_diagnostics", lambda result: {})
+    reference, reference_rows, reference_calls = run()
+    for value in actual_rows.values():
+        value.pop("plan_delivery_underlying_status", None)
+    assert (actual, actual_rows, actual_calls) == (reference, reference_rows, reference_calls)
+
+
+@pytest.mark.parametrize("underlying", [None, "", False, 0, [], {}])
+def test_empty_plan_diagnostic_retains_existing_omission(underlying):
+    from modules.oom_sakkie.automatic_reassessment_scheduler import safe_plan_delivery_diagnostics
+    assert safe_plan_delivery_diagnostics({"plan_delivery_underlying_status": underlying}) == {}
