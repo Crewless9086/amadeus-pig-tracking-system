@@ -479,6 +479,7 @@ def recovered_command_chain(*, at=NOW-timedelta(seconds=700), attempts=2):
     rows = chain(at=at,elapsed_us=98_377_119,identity='SYNTHETIC-RETRY-MIXER')
     claim = rows[0]; terminal = mixer._body(rows[-1]); receipt = deepcopy(terminal['command_off_receipt'])
     receipt['idempotency_key'] = claim['execution_id']+':OFF:'+str(attempts)
+    receipt['controller_acceptance']['attempt_id'] = receipt['idempotency_key']
     receipt['receipt_sha256'] = ca.digest({k:v for k,v in receipt.items() if k != 'receipt_sha256'})
     terminal['command_off_receipt'] = receipt
     retried = rows[:4]
