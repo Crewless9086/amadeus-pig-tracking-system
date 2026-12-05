@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import json
+import re
+import uuid
 
 from modules.charlie.mission_store import _connect, _database_url
 from modules.charlie.private_store import stable_id
 
 
 OPEN_STATUSES = ("open", "in_progress", "waiting_owner", "waiting_external")
+WORK_ID = re.compile(r"AWI-[A-F0-9]{20}\Z")
+ITEM_COLUMNS = "work_item_id,binding_id,title,details,status,assigned_agent,next_action,due_at,created_at,updated_at,worker_result,evidence,worker_run_id"
 
 
 def create_work_item(binding_id, source_message_id, title, *, details="", assigned_agent="charlie",
@@ -25,7 +29,10 @@ def create_work_item(binding_id, source_message_id, title, *, details="", assign
                 cursor.execute("""
                     insert into public.charlie_admin_work_items
                         (work_item_id,binding_id,source_message_id,title,details,assigned_agent,next_action,due_at)
-                    values (%(id)s,%(binding)s,%(source)s,%(title)s,%(details)s,%(agent)s,%(next)s,%(due)s)
+                    select %(id)s,%(binding)s,%(source)s,%(title)s,%(details)s,%(agent)s,%(next)s,%(due)s
+                    from public.charlie_conversation_messages m
+                    join public.charlie_conversation_threads t on t.thread_id=m.thread_id
+                    where m.message_id=%(source)s and t.binding_id=%(binding)s and m.role='owner'
                     on conflict (source_message_id) do nothing
                     returning work_item_id,binding_id,title,details,status,assigned_agent,next_action,due_at,created_at,updated_at
                 """, {
@@ -80,7 +87,7 @@ def list_work_items(binding_id, *, include_closed=False, limit=20, database_url=
 def complete_work_item(binding_id, work_item_id, *, completion_note="Completed by owner", database_url=None, connect_factory=None):
     binding_id = str(binding_id or "").strip()
     work_item_id = str(work_item_id or "").strip().upper()
-    if not binding_id or not work_item_id.startswith("AWI-"):
+    if not binding_id or not WORK_ID.fullmatch(work_item_id):
         return {"success": False, "status": "exact_work_item_id_required"}, 400
     try:
         with _connect(_database_url(database_url), connect_factory) as connection:
@@ -88,7 +95,8 @@ def complete_work_item(binding_id, work_item_id, *, completion_note="Completed b
                 cursor.execute("""
                     update public.charlie_admin_work_items
                     set status='done', completion_note=%(note)s, completed_at=coalesce(completed_at,now()), updated_at=now()
-                    where binding_id=%(binding)s and work_item_id=%(id)s and status <> 'done'
+                    where binding_id=%(binding)s and work_item_id=%(id)s
+                      and status in ('open','waiting_owner','waiting_external')
                     returning work_item_id,binding_id,title,details,status,assigned_agent,next_action,due_at,created_at,updated_at
                 """, {"binding": binding_id, "id": work_item_id, "note": str(completion_note or "Completed by owner")[:1000]})
                 row = cursor.fetchone()
@@ -106,25 +114,29 @@ def complete_work_item(binding_id, work_item_id, *, completion_note="Completed b
     item = _item(row)
     if not completed_now and item["status"] == "done":
         return {"success": True, "status": "work_item_already_done", "work_item": item}, 200
+    if not completed_now:
+        return {"success": False, "status": "work_item_completion_conflict", "work_item": item}, 409
     return {"success": True, "status": "work_item_completed", "work_item": item}, 200
 
 
-def record_worker_result(binding_id, work_item_id, *, agent_id, result, verified, next_action="",
+def record_worker_result(binding_id, work_item_id, *, agent_id, result, verified, next_action="", expected_run_id="",
                           database_url=None, connect_factory=None):
     """Close only after a delegated result passed the shared evidence checks."""
     binding_id = str(binding_id or "").strip()
     work_item_id = str(work_item_id or "").strip().upper()
     result = result if isinstance(result, dict) else {}
-    if not binding_id or not work_item_id.startswith("AWI-") or not agent_id:
+    if not binding_id or not WORK_ID.fullmatch(work_item_id) or not agent_id or not expected_run_id:
         return {"success": False, "status": "work_item_worker_identity_required"}, 400
     agent_evidence = result.get("agent") if isinstance(result.get("agent"), dict) else {}
     complete = bool(
         verified
         and result.get("success") is True
+        and agent_evidence.get("agent_id") == agent_id
+        and bool(agent_evidence.get("run_id"))
         and agent_evidence.get("evidence_sufficient") is True
         and (agent_id != "charlie-release-auditor" or result.get("release_gate_passed") is True)
     )
-    status = "done" if complete else "waiting_owner"
+    status = "done" if complete else "waiting_external"
     note = str(result.get("direct_answer") or result.get("summary") or "")[:4000]
     evidence = {
         "agent": result.get("agent") or {}, "sources": result.get("sources") or [],
@@ -132,7 +144,7 @@ def record_worker_result(binding_id, work_item_id, *, agent_id, result, verified
         "verified": complete, "unresolved_questions": result.get("unresolved_questions") or [],
     }
     run_id = str((result.get("agent") or {}).get("run_id") or "")[:100]
-    following = str(next_action or ("Report verified result to owner." if complete else "Resolve the evidence gap with the owner."))[:1000]
+    following = str(next_action or ("Report verified result to owner." if complete else "Retry the read-only review when its source is available."))[:1000]
     try:
         with _connect(_database_url(database_url), connect_factory) as connection:
             with connection.cursor() as cursor:
@@ -144,20 +156,73 @@ def record_worker_result(binding_id, work_item_id, *, agent_id, result, verified
                         completion_note=case when %(verified)s then %(note)s else completion_note end,
                         completed_at=case when %(verified)s then coalesce(completed_at,now()) else null end,
                         updated_at=now()
-                    where binding_id=%(binding)s and work_item_id=%(id)s and status <> 'cancelled'
+                    where binding_id=%(binding)s and work_item_id=%(id)s
+                      and status='in_progress' and assigned_agent=%(agent)s
+                      and worker_run_id=%(expected_run)s
                     returning work_item_id,binding_id,title,details,status,assigned_agent,next_action,due_at,created_at,updated_at,worker_result,evidence,worker_run_id
                 """, {"status": status, "agent": str(agent_id)[:100], "next": following,
-                      "result": json.dumps(result, default=str)[:12000], "evidence": json.dumps(evidence, default=str)[:5000],
+                      "result": json.dumps(result, default=str), "evidence": json.dumps(evidence, default=str),
                       "run_id": run_id, "verified": complete, "note": note,
-                      "binding": binding_id, "id": work_item_id})
+                      "binding": binding_id, "id": work_item_id, "expected_run": expected_run_id})
                 row = cursor.fetchone()
     except Exception as exc:
         return {"success": False, "status": "work_item_result_save_failed", "error_type": type(exc).__name__}, 503
     if not row:
-        return {"success": False, "status": "work_item_not_found"}, 404
+        return {"success": False, "status": "work_item_run_stale"}, 409
     item = _item(row)
-    return {"success": True, "status": "work_item_completed" if complete else "work_item_waiting_owner",
+    return {"success": True, "status": "work_item_completed" if complete else "work_item_waiting_external",
             "work_item": item}, 200
+
+
+def get_work_item(binding_id, work_item_id, *, database_url=None, connect_factory=None):
+    if not binding_id or not WORK_ID.fullmatch(str(work_item_id or "")):
+        return {"success": False, "status": "exact_work_item_id_required"}, 400
+    try:
+        with _connect(_database_url(database_url), connect_factory) as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(f"select {ITEM_COLUMNS} from public.charlie_admin_work_items "
+                               "where binding_id=%(binding)s and work_item_id=%(id)s",
+                               {"binding": binding_id, "id": work_item_id})
+                row = cursor.fetchone()
+    except Exception as exc:
+        return {"success": False, "status": "work_item_read_failed", "error_type": type(exc).__name__}, 503
+    if not row:
+        return {"success": False, "status": "work_item_not_found"}, 404
+    return {"success": True, "status": "work_item_ready", "work_item": _item(row)}, 200
+
+
+def work_version(item):
+    return stable_id("V", item.get("work_item_id"), item.get("updated_at"),
+                     item.get("status"), item.get("worker_run_id"))[2:14]
+
+
+def claim_worker_run(binding_id, work_item_id, *, expected_version="", database_url=None, connect_factory=None):
+    """Serialize one bounded read-only attempt; terminal or stale items cannot run."""
+    if not binding_id or not WORK_ID.fullmatch(str(work_item_id or "")):
+        return {"success": False, "status": "exact_work_item_id_required"}, 400
+    try:
+        with _connect(_database_url(database_url), connect_factory) as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(f"select {ITEM_COLUMNS} from public.charlie_admin_work_items "
+                               "where binding_id=%(binding)s and work_item_id=%(id)s for update",
+                               {"binding": binding_id, "id": work_item_id})
+                row = cursor.fetchone()
+                if not row:
+                    return {"success": False, "status": "work_item_not_found"}, 404
+                item = _item(row)
+                if (item["status"] not in {"open", "waiting_external", "waiting_owner"}
+                        or item["assigned_agent"] != "charlie-release-auditor"
+                        or (expected_version and expected_version != work_version(item))):
+                    return {"success": False, "status": "work_item_not_runnable", "work_item": item}, 409
+                run_id = "CLAIM-" + uuid.uuid4().hex
+                cursor.execute(f"update public.charlie_admin_work_items set status='in_progress', "
+                               f"worker_run_id=%(run)s, updated_at=now() where binding_id=%(binding)s "
+                               f"and work_item_id=%(id)s returning {ITEM_COLUMNS}",
+                               {"binding": binding_id, "id": work_item_id, "run": run_id})
+                updated = cursor.fetchone()
+    except Exception as exc:
+        return {"success": False, "status": "work_item_claim_failed", "error_type": type(exc).__name__}, 503
+    return {"success": True, "status": "work_item_claimed", "run_claim": run_id, "work_item": _item(updated)}, 200
 
 
 def _item(row):

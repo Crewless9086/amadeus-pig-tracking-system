@@ -31,7 +31,8 @@ from modules.charlie.mission_identity import extract_mission_ids, has_malformed_
 from modules.charlie.private_policy import is_authenticated_private_action_context
 from modules.charlie.portfolio_classification import classify_legacy_portfolio
 from modules.charlie.control_tower_feedback import handle_control_tower_feedback
-from modules.charlie.admin_work import create_work_item, list_work_items, complete_work_item, record_worker_result
+from modules.charlie.admin_work import (create_work_item, list_work_items, complete_work_item,
+    record_worker_result, get_work_item, claim_worker_run, work_version)
 
 
 TOOL_FOR_INTENT = {
@@ -52,6 +53,7 @@ TOOL_FOR_INTENT = {
     "classify_portfolio_baseline": "portfolio_classification",
     "read_admin_work_items": "admin_work_list", "create_admin_work_item": "admin_work_create",
     "complete_admin_work_item": "admin_work_complete",
+    "read_admin_work_item": "admin_work_read", "resume_admin_work_item": "admin_work_resume",
 }
 
 
@@ -87,37 +89,30 @@ def _admin_work(tool, args, runtime_context=None):
         worker_id = "charlie-release-auditor" if worker_type == "release_pr_scope_review" else "charlie"
         result, status = create_work_item(
             binding_id, context.get("source_message_id"), args.get("title"), details=args.get("details"),
-            assigned_agent=worker_id, next_action="Run the delegated release-scope review and verify its live source evidence.",
+            assigned_agent=worker_id, next_action=("Run the delegated read-only release-scope review."
+                if worker_id == "charlie-release-auditor" else "Track this commitment; no specialist execution is assigned."),
         )
         if result.get("success"):
             item = result.get("work_item") or {}
-            if worker_id == "charlie-release-auditor" and item.get("status") != "done":
-                task = args.get("details") or "Review the Render Release 1 scope against the current PR."
-                delegated, delegated_status = delegate_to_agent(worker_id, {
-                    "goal": "Review PR #1498 against the agreed CHARLIE Render Release 1 delegated-loop outcome.",
-                    "question": str(task)[:3000], "capability": "render_release_pr_scope",
-                    "known_context": {"repository": "Crewless9086/amadeus-pig-tracking-system", "pull_request_number": 1498},
-                    "required_freshness": "live",
-                }, intent_id=context.get("intent_id") or "", recorder=context.get("recorder"), event_sink=context.get("event_sink"))
-                saved, saved_status = record_worker_result(
-                    binding_id, item.get("work_item_id"), agent_id=worker_id,
-                    result=delegated, verified=(
-                        delegated_status < 400
-                        and delegated.get("success") is True
-                        and delegated.get("release_gate_passed") is True
-                    ),
-                    next_action="Review the live PR scope result and continue the release." if delegated.get("release_gate_passed") else "Finish the delegated-worker implementation before merge.",
-                )
-                result = saved
-                status = saved_status if saved_status >= 400 else delegated_status
+            if worker_id == "charlie-release-auditor" and item.get("created"):
+                return _run_admin_review(binding_id, item["work_item_id"], context)
+            if not item.get("created"):
+                readback, code = get_work_item(binding_id, item["work_item_id"])
+                return _admin_summary(readback), code
             if result.get("success"):
                 item = result.get("work_item") or item
                 result["summary"] = (f"I recorded {item.get('work_item_id')}: {item.get('title')}. "
                     + (f"{(item.get('worker_result') or {}).get('direct_answer') or 'The assigned worker returned a verified result.'}"
                        if item.get("status") == "done" else f"It is {item.get('status')}; next: {item.get('next_action')}"))
         return result, status
+    if tool in {"admin_work_read", "admin_work_resume"}:
+        if tool == "admin_work_resume":
+            return _run_admin_review(binding_id, args.get("work_item_id"), context,
+                                     expected_version=args.get("expected_version") or "")
+        result, status = get_work_item(binding_id, args.get("work_item_id"))
+        return _admin_summary(result), status
     if tool == "admin_work_list":
-        result, status = list_work_items(binding_id, include_closed=False)
+        result, status = list_work_items(binding_id, include_closed=bool(args.get("include_closed")))
         if result.get("success"):
             result["summary"] += "\nSay `complete AWI-ID` when one is finished."
         return result, status
@@ -127,6 +122,43 @@ def _admin_work(tool, args, runtime_context=None):
             result["summary"] = f"Closed {result['work_item']['work_item_id']}: {result['work_item']['title']}."
         return result, status
     return {"success": False, "status": "admin_work_action_unknown"}, 400
+
+
+def _admin_summary(result):
+    item = result.get("work_item") or {}
+    if item:
+        answer = (item.get("worker_result") or {}).get("direct_answer") or ""
+        result["summary"] = (f"{item['work_item_id']} | {item['status']} | {item['title']}\n"
+                             f"{answer}\nNext: {item['next_action']}").strip()
+        if item["status"] in {"waiting_external", "waiting_owner"} and item["assigned_agent"] == "charlie-release-auditor":
+            result["reply_markup"] = {"inline_keyboard": [[{
+                "text": "Retry read-only review", "callback_data": f"aw:{item['work_item_id']}:{work_version(item)}",
+            }]]}
+    return result
+
+
+def _run_admin_review(binding_id, work_item_id, context, *, expected_version=""):
+    claimed, status = claim_worker_run(binding_id, work_item_id, expected_version=expected_version)
+    if status >= 400:
+        return _admin_summary(claimed), status
+    item = claimed["work_item"]
+    delegated, code = delegate_to_agent("charlie-release-auditor", {
+        "goal": "Check the changed-file scope of CHARLIE Release 1 PR #1498; this is not release authorization.",
+        "question": item["details"], "capability": "render_release_pr_scope",
+        "known_context": {"repository": "Crewless9086/amadeus-pig-tracking-system", "pull_request_number": 1498},
+        "required_freshness": "live",
+    }, intent_id=context.get("intent_id") or "", recorder=context.get("recorder"), event_sink=context.get("event_sink"))
+    saved, status = record_worker_result(binding_id, work_item_id, agent_id="charlie-release-auditor",
+        result=delegated, verified=code < 400, expected_run_id=claimed["run_claim"],
+        next_action=("Scope review completed. Release approval remains separate."
+            if delegated.get("release_gate_passed") else "Retry the read-only scope review after source/scope reconciliation."))
+    if status >= 400:
+        return saved, status
+    readback, status = get_work_item(binding_id, work_item_id)
+    if status >= 400:
+        return {"success": False, "status": "work_item_result_readback_failed",
+                "summary": "The result was saved, but independent ledger readback failed. I cannot confirm completion."}, 503
+    return _admin_summary(readback), status
 
 
 def _classify_portfolio(args, runtime_context=None):

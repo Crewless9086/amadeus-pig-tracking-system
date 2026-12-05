@@ -20,6 +20,7 @@ ALLOWED_INTENTS = {
     "protected_business_action",
     "read_order", "read_pig", "prepare_order_pack", "prepare_beacon_draft", "read_trust", "schedule_follow_up", "read_sam_conversation",
     "read_admin_work_items", "create_admin_work_item", "complete_admin_work_item",
+    "read_admin_work_item", "resume_admin_work_item",
 }
 
 
@@ -53,15 +54,28 @@ def _deterministic_plan(text, context):
         amount = min(10080, int(follow_up.group(2)))
         minutes = amount * 60 if follow_up.group(3).lower().startswith("hour") else amount
         return _intent("schedule_follow_up", .99, {"request": follow_up.group(1).strip()[:1000], "delay_minutes": minutes}, explicit=True)
-    if ("charlie render release" in lower or "first real delegated task loop" in lower
-            or ("pr #1498" in lower and any(word in lower for word in ("review", "check", "release", "mission")))):
+    if (re.search(r"\b(?:review|check|audit)\b", lower)
+            and ("charlie render release" in lower or "first real delegated task loop" in lower or "pr #1498" in lower)
+            and not re.search(r"\b(?:deploy|merge|migrate|restart|delete|send|publish|pay)\b", lower)):
         return _intent("create_admin_work_item", .99, {
             "title": "Review PR #1498 against CHARLIE Render Release 1",
             "details": text[:4000], "worker_type": "release_pr_scope_review",
         }, explicit=True)
     work_id = re.search(r"\bAWI-[A-F0-9]{20}\b", text, re.I)
-    if work_id and re.search(r"\b(?:done|complete|completed|finish|finished|close)\b", lower):
+    if work_id and re.match(r"^(?:resume|retry|continue)\b", lower):
+        return _intent("resume_admin_work_item", .99, {"work_item_id": work_id.group(0).upper()}, explicit=True)
+    if work_id and re.match(r"^(?:complete|finish|close|mark)\b", lower):
         return _intent("complete_admin_work_item", .99, {"work_item_id": work_id.group(0).upper()}, explicit=True)
+    if work_id:
+        return _intent("read_admin_work_item", .99, {"work_item_id": work_id.group(0).upper()})
+    if active_subject.get("type") == "admin_work" and active_subject.get("work_item_id"):
+        args = {"work_item_id": active_subject["work_item_id"]}
+        if lower in {"any update", "what happens next", "what next", "is it done", "is it done?", "how is it going"}:
+            return _intent("read_admin_work_item", .99, args)
+        if lower in {"retry it", "continue it", "resume it"}:
+            return _intent("resume_admin_work_item", .99, args, explicit=True)
+    if lower in {"my completed work", "my completed tasks", "all my work", "all my tasks"}:
+        return _intent("read_admin_work_items", .99, {"include_closed": True})
     if lower in {"my tasks", "my work", "my open work", "show my tasks", "show my work", "what am i tracking", "what work is open", "/tasks", "/work"} or re.search(r"\b(?:show|list|read)\b.*\b(?:my tasks|my work|open work|work items)\b", lower):
         return _intent("read_admin_work_items", .99)
     capture = re.match(r"^(?:track|add (?:a )?task|create (?:a )?task|remember to|log this)\s*[:,-]?\s*(.+)$", text, re.I)

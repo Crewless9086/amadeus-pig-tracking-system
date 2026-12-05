@@ -1,6 +1,9 @@
 # CHARLIE: simplified operating plan
 
-Status: Release 1 implementation in progress; Render production verification pending
+Lifecycle: active implementation reference; selected Vault doctrine governs authority.
+
+Status: Phase One successor under local qualification; shared release and live
+acceptance remain pending. Source preparation is not an operational outcome.
 
 ## What CHARLIE is for
 
@@ -152,4 +155,88 @@ later conversation, and a decision card that resumes the same work item.
 Account-facing work must also show provider readback. Verify the Hermes bot
 and records were not touched. Do not call CHARLIE fully operational until that
 walkthrough passes.
+
+## Phase One reconciliation — 5 December 2026
+
+The saved owner-approved plan is **CHARLIE Render CEO**,
+`page_26a571a25ab88191a5c189926bf03cf7`. Its recovered approval history fixes
+Render CHARLIE as the target, the existing bot/application/database as the first
+release, one delegated low-risk task before expansion, and no Hermes connection.
+The Hermes guide's lessons above remain the recorded interpretation from the
+original review; a new direct read of the library document is not claimed.
+
+PR #1498 at `1dc5fec4afd4d1a7713497af9356042f0751ac6e` supplies the
+ledger and registered release-audit worker. Its complete history is preserved
+by a local integration into the owner's `codex/charlie-phase-one` branch from
+`fa465ae16400e91f1e054d1a208c73e8e6284cb0`. The successor closes these gaps:
+
+- Read a completed item by its stable ID, list retained work, and retain its
+  conversation subject for a later status question.
+- Retry a bounded read-only review on the same item through an explicit
+  instruction or version-bound Telegram card. The card authorizes only the
+  existing read-only worker; it grants no release or permission authority.
+- Claim the item atomically before worker execution, retain worker identity,
+  reject stale results, and read back the committed result through a separate
+  database connection. Failed sources remain an external dependency, rather
+  than a fabricated owner decision. A process lost after a claim stays visibly
+  in progress; this release does not blindly reclaim an uncertain attempt.
+- Verify live GitHub PR metadata before and after a complete bounded file
+  listing. Retain exact base/head and a file-list digest. Changed revisions,
+  incomplete listings, duplicate filenames and foreign repositories fail closed.
+- Separate a file-scope result from release readiness. The worker still reviews
+  only PR #1498; it cannot perform general life administration or authorize a
+  successor PR's release.
+
+The existing source migration is unchanged. No new scheduler, farm execution
+loop, paid service, bot, mailbox scope or environment setting is introduced.
+This is an invocation-driven first slice; autonomous follow-up and recovery
+must not be claimed from its retry button or local test results.
+
+## Shared release compatibility checkpoint
+
+PR #1500 at `719acbf28c81b4ec5863117871b66686ed809fb8` remains a separate
+held security candidate. Its permission migration and test workflow have been
+reviewed as dependencies, not merged into this application successor. Existing
+PRs and their approval/admission histories must be preserved.
+
+The current closed entry point is `scripts/run_render_production_migrations.py`.
+At the Phase One base, its 18-item allowlist ends with
+`20261205073141_rootline_zone_containment_index`; neither CHARLIE migration
+is admitted. It accepts no arbitrary SQL or migration arguments. Do not use
+Supabase CLI push or ad hoc SQL as an alternate deployment route.
+
+The exact next shared-release preparation step belongs to the existing ROOTLINE
+release owner: reconcile PR #1500's hardening migration into that closed rail
+against then-current main and the latest authenticated catalogue checkpoint.
+Append reviewed migration identity/hash and expected migration-log description;
+add prefix-aware custody for `public.charlie_missions` and
+`public.charlie_mission_events`, effective table/column ACL readback (including
+PostgreSQL 17 MAINTAIN), unchanged backend/admission-reader access, and preserved
+mission/event history. Existing checkpoints, receipt anchors, ordered migrations,
+ROOTLINE index preparation and all past histories must remain intact. Qualify
+the complete runner on disposable PostgreSQL 17 before proposing application.
+
+After the access repair is legitimately admitted/applied/read back, reconcile
+the exact successor application head and add
+`202612040001_create_charlie_admin_work_items` to the same closed rail with
+prefix-aware catalogue custody, prerequisites, RLS/ACL/index/foreign-key readback
+and migration-log description. The table references existing owner bindings and
+conversation messages; it does not alter irrigation or device tables. Register
+the exact application candidate through the protected mission/admission route;
+never reuse a receipt for the old head or write through the exposed public API.
+
+Before either shared operation, the release owner must freshly identify current
+main, deployed revision, worker identities, pending OFF duties, irrigation and
+auxiliary ownership, all ROOTLINE settings/schedules and Telegram routing.
+The migration window and shared application restart must be serialized. A source
+merge or configuration-only deploy can replace ROOTLINE's worker. Preserve the
+latest ROOTLINE repair lineage; never deploy this branch's older base over it.
+
+Release the schema before code that requires it. On code rollback retain the
+additive ledger/evidence and access hardening. Verify the exact loaded merge,
+old-worker exit, unchanged ROOTLINE settings/duties, genuine scheduler continuity
+and a later independent cycle. Then prove a genuine Render-bot request,
+delegation, canonical result readback, later status retrieval and same-item
+decision resumption. Hermes and the suspended legacy worker remain untouched;
+their retirement still requires dependency/storage/billing evidence.
 

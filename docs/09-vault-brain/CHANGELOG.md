@@ -1,5 +1,13 @@
 # Vault Brain Changelog
 
+## 2026-12-05 - CHARLIE private delegated work evidence
+
+Reconcile the approved Render CEO first-loop scope with the existing work-ledger
+candidate. Require owner-bound source capture, atomic attempt claims, stale
+result/card rejection, retained status and independent result readback. Keep
+file-scope audit evidence distinct from release authority. Hermes, CORE and farm
+operations retain their separate boundaries; live acceptance remains open.
+
 ## 2026-12-01 - Reuse working Home Assistant control with typed reports
 
 Owner directs the existing HA switch/add-on command path with fresh matching

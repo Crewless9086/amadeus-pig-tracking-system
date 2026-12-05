@@ -1,7 +1,9 @@
 import unittest
+import json
 
 from modules.agents.charlie_release_auditor import REQUIRED_FILES, review_release_pr
 from modules.charlie.admin_work import record_worker_result
+from modules.charlie.private_planner import plan_owner_intent
 
 
 class FakeCursor:
@@ -41,11 +43,43 @@ class FakeConnection:
 
 
 class CharlieAdminWorkCompletionTests(unittest.TestCase):
+    def test_status_question_cannot_close_work_and_release_words_cannot_dispatch(self):
+        item = "AWI-1234567890ABCDEF1234"
+        self.assertEqual(plan_owner_intent(f"Is {item} completed?", environ={})["type"], "read_admin_work_item")
+        self.assertEqual(plan_owner_intent(f"Resume {item}", environ={})["type"], "resume_admin_work_item")
+        self.assertEqual(plan_owner_intent(f"Complete {item}", environ={})["type"], "complete_admin_work_item")
+        for text in ("Deploy the CHARLIE Render release", "Review PR #1498 then merge it"):
+            self.assertNotEqual(plan_owner_intent(text, environ={})["type"], "create_admin_work_item")
+
+    def test_auditor_refuses_moving_revision_partial_file_list_and_foreign_repo(self):
+        class Response:
+            status = 200
+            def __init__(self, body): self.body = json.dumps(body).encode()
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+            def read(self, limit): return self.body
+        metadata = {"number": 1498, "head": {"sha": "a" * 40},
+                    "base": {"sha": "b" * 40, "repo": {"full_name": "Crewless9086/amadeus-pig-tracking-system"}},
+                    "changed_files": len(REQUIRED_FILES)}
+        files = [{"filename": name} for name in REQUIRED_FILES]
+        variants = (
+            (metadata, files, {**metadata, "head": {"sha": "c" * 40}}),
+            (metadata, files[:-1], metadata),
+            ({**metadata, "base": {"repo": {"full_name": "another/repo"}}}, files, metadata),
+            (metadata, files + files[:1], metadata),
+        )
+        for responses in variants:
+            stream = iter(responses)
+            result = review_release_pr({}, http_open=lambda *a, **k: Response(next(stream)))
+            self.assertFalse(result["success"])
+            self.assertNotIn("release_gate_passed", result)
+
     def _save(self, result):
         cursor = FakeCursor()
         saved, code = record_worker_result(
             "OWNER", "AWI-1234567890ABCDEF1234",
             agent_id="charlie-release-auditor", result=result, verified=True,
+            expected_run_id="CLAIM-1",
             connect_factory=lambda _url: FakeConnection(cursor), database_url="postgres://test",
         )
         return saved, code, cursor.params
@@ -68,9 +102,13 @@ class CharlieAdminWorkCompletionTests(unittest.TestCase):
                 return self.body
 
         def audit(paths):
-            patch = "\n".join(f"diff --git a/{path} b/{path}" for path in paths)
-            response = Response(patch.encode("utf-8"))
-            return review_release_pr({}, http_open=lambda _request, timeout: response)
+            metadata = {"number": 1498, "head": {"sha": "a" * 40},
+                        "base": {"sha": "b" * 40, "repo": {"full_name": "Crewless9086/amadeus-pig-tracking-system"}},
+                        "changed_files": len(paths), "state": "open", "merged": False}
+            def opener(request, timeout):
+                body = [{"filename": path} for path in paths] if "/files?" in request.full_url else metadata
+                return Response(json.dumps(body).encode())
+            return review_release_pr({}, http_open=opener)
 
         passed = audit(REQUIRED_FILES)
         self.assertTrue(passed["release_gate_passed"])
@@ -87,16 +125,16 @@ class CharlieAdminWorkCompletionTests(unittest.TestCase):
             ["docs/other-project.md"],
         )
 
-    def test_release_audit_with_failed_gate_stays_open_for_owner(self):
+    def test_release_audit_with_failed_gate_keeps_external_followup(self):
         saved, code, params = self._save({
             "success": True,
             "release_gate_passed": False,
             "direct_answer": "The release gate is not met.",
-            "agent": {"evidence_sufficient": True, "run_id": "RUN-1"},
+            "agent": {"agent_id": "charlie-release-auditor", "evidence_sufficient": True, "run_id": "RUN-1"},
         })
 
         self.assertEqual(code, 200)
-        self.assertEqual(saved["work_item"]["status"], "waiting_owner")
+        self.assertEqual(saved["work_item"]["status"], "waiting_external")
         self.assertFalse(params["verified"])
 
     def test_release_audit_closes_only_when_gate_and_evidence_pass(self):
@@ -104,7 +142,7 @@ class CharlieAdminWorkCompletionTests(unittest.TestCase):
             "success": True,
             "release_gate_passed": True,
             "direct_answer": "The release gate passed.",
-            "agent": {"evidence_sufficient": True, "run_id": "RUN-2"},
+            "agent": {"agent_id": "charlie-release-auditor", "evidence_sufficient": True, "run_id": "RUN-2"},
         })
 
         self.assertEqual(code, 200)
