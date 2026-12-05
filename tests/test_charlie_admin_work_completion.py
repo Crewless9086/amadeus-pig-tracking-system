@@ -67,6 +67,74 @@ class CharlieAdminWorkCompletionTests(unittest.TestCase):
         for text in ("Deploy the CHARLIE Render release", "Review PR #1498 then merge it"):
             self.assertNotEqual(plan_owner_intent(text, environ={})["type"], "create_admin_work_item")
 
+    def test_admin_target_and_intent_family(self):
+        item = "AWI-1234567890ABCDEF1234"
+        other = "AWI-1234567890ABCDEF5678"
+        negative = [f"Mark {item} as waiting for supplier", f"Mark {item} as not done",
+                    f"Complete {item} if the supplier replies", f"Complete {item} and {other}",
+                    f"Is {item} done?", f"Mark {item} complete?", f"Do not complete {item}",
+                    f"Moenie {item} voltooi nie", f"Merk {item} as wagtend", f"Voltooi {item} indien gereed",
+                    f"Voltooi {item} as die verskaffer antwoord", f"Review PR #1498 and complete {item}"]
+        for text in negative:
+            with self.subTest(text=text):
+                plan = plan_owner_intent(text, environ={})
+                self.assertNotIn(plan['type'], {'complete_admin_work_item', 'resume_admin_work_item', 'create_admin_work_item'})
+        positives = {f"Mark {item} as completed": 'complete_admin_work_item',
+                     f"Merk {item} as afgehandel": 'complete_admin_work_item',
+                     f"Voltooi {item} asseblief": 'complete_admin_work_item',
+                     f"Retry {item} review PR #1498": 'resume_admin_work_item',
+                     f"Hervat {item}": 'resume_admin_work_item'}
+        for text, expected in positives.items():
+            with self.subTest(text=text):
+                plan = plan_owner_intent(text, environ={})
+                self.assertEqual(plan['type'], expected)
+                self.assertEqual(plan['args']['work_item_id'], item)
+                self.assertTrue(plan['explicit_owner_command'])
+        context = {'open_context': {'active_subject': {'type': 'admin_work', 'work_item_id': item}}}
+        for text in ('retry it', 'hervat dit', 'continue this task review PR #1498'):
+            plan = plan_owner_intent(text, context, environ={})
+            self.assertEqual(plan['type'], 'resume_admin_work_item')
+            self.assertEqual(plan['args']['work_item_id'], item)
+
+    def test_admin_semantics_cannot_invent_target_effect_or_authority(self):
+        from modules.charlie.private_planner import _validated_admin_semantics
+        item = "AWI-1234567890ABCDEF1234"
+        subject = {'work_item_id': item, 'reference': 'explicit'}
+        proposal = {'type': 'complete_admin_work_item', 'confidence': .99, 'args': {'work_item_id': item},
+                    'administrative_meaning': {'speech_act': 'request', 'polarity': 'affirmative', 'conditional': False, 'desired_state': 'done'}}
+        for text in (f"Mark {item} as waiting", f"Do not close {item}", f"Is {item} done", f"I think {item} is done", f"Complete {item} if ready", f"Moenie {item} voltooi nie"):
+            with self.subTest(text=text):
+                self.assertNotEqual(_validated_admin_semantics(text, subject, proposal)['type'], 'complete_admin_work_item')
+        self.assertEqual(_validated_admin_semantics(f"Please finish up {item}", subject, proposal)['type'], 'complete_admin_work_item')
+        changed = {**proposal, 'args': {'work_item_id': 'AWI-1234567890ABCDEF5678'}}
+        self.assertEqual(_validated_admin_semantics(f"Complete {item}", subject, changed)['type'], 'clarify')
+        for meaning in ({'speech_act': 'question', 'polarity': 'affirmative', 'conditional': False, 'desired_state': 'done'},
+                        {'speech_act': 'request', 'polarity': 'negative', 'conditional': False, 'desired_state': 'done'},
+                        {'speech_act': 'request', 'polarity': 'affirmative', 'conditional': 0, 'desired_state': 'done'}):
+            self.assertNotEqual(_validated_admin_semantics(f"Complete {item}", subject, {**proposal, 'administrative_meaning': meaning})['type'], 'complete_admin_work_item')
+
+    def test_configured_semantic_front_door_retains_target_and_denies_rewritten_meaning(self):
+        item = "AWI-1234567890ABCDEF1234"
+        proposal = {'type': 'resume_admin_work_item', 'confidence': .99,
+                    'args': {'work_item_id': item}, 'administrative_meaning':
+                    {'speech_act': 'request', 'polarity': 'affirmative', 'conditional': False, 'desired_state': 'resume'}}
+        class Response:
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+            def read(self): return json.dumps({'choices':[{'message':{'content':json.dumps(proposal)}}]}).encode()
+        env = {'CHARLIE_LLM_ENABLED':'1','CHARLIE_LLM_MODEL':'fixture','OPENAI_API_KEY':'fixture'}
+        with patch('modules.charlie.private_planner.budgeted_urlopen', return_value=Response()) as call:
+            plan = plan_owner_intent(f'Retry {item} review PR #1498', environ=env)
+            self.assertEqual(plan['type'], 'resume_admin_work_item')
+            self.assertEqual(plan['args']['work_item_id'], item)
+            self.assertEqual(call.call_count, 1)
+        proposal.update(type='complete_admin_work_item')
+        proposal['administrative_meaning']['desired_state']='done'
+        with patch('modules.charlie.private_planner.budgeted_urlopen', return_value=Response()):
+            for text in (f'Mark {item} as waiting', f'Complete {item} once ready', f'Voltooi {item} sodra gereed', f'Complete {item} tomorrow'):
+                with self.subTest(text=text):
+                    self.assertNotEqual(plan_owner_intent(text, environ=env)['type'], 'complete_admin_work_item')
+
     def test_auditor_refuses_moving_revision_partial_file_list_and_foreign_repo(self):
         class Response:
             status = 200

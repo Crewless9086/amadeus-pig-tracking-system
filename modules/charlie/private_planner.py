@@ -5,6 +5,7 @@ from __future__ import annotations
 from modules.oom_sakkie.model_budget import budgeted_urlopen
 
 import json
+import math
 import re
 import urllib.request
 
@@ -28,7 +29,7 @@ def plan_owner_intent(text, context=None, *, environ=None, http_open=None):
     text = str(text or "").strip()
     deterministic = _deterministic_plan(text, context or {})
     policy = private_policy(environ)
-    if deterministic["confidence"] >= 0.92 or not policy["llm_enabled"]:
+    if not policy["llm_enabled"] or (deterministic["confidence"] >= 0.92 and not _admin_subject(text, context or {})):
         return deterministic
     llm = _llm_plan(text, context or {}, policy, environ=environ, http_open=http_open)
     return llm if llm.get("type") in ALLOWED_INTENTS else deterministic
@@ -54,26 +55,16 @@ def _deterministic_plan(text, context):
         amount = min(10080, int(follow_up.group(2)))
         minutes = amount * 60 if follow_up.group(3).lower().startswith("hour") else amount
         return _intent("schedule_follow_up", .99, {"request": follow_up.group(1).strip()[:1000], "delay_minutes": minutes}, explicit=True)
-    if (re.search(r"\b(?:review|check|audit)\b", lower)
+    admin = _admin_subject(text, context)
+    if admin:
+        return _admin_plan(text, admin)
+    if (re.fullmatch(r"(?:please\s+)?(?:review|check|audit)\s+.+", lower)
             and ("charlie render release" in lower or "first real delegated task loop" in lower or "pr #1498" in lower)
-            and not re.search(r"\b(?:deploy|merge|migrate|restart|delete|send|publish|pay)\b", lower)):
+            and not _admin_ambiguous(text)):
         return _intent("create_admin_work_item", .99, {
             "title": "Review PR #1498 against CHARLIE Render Release 1",
             "details": text[:4000], "worker_type": "release_pr_scope_review",
         }, explicit=True)
-    work_id = re.search(r"\bAWI-[A-F0-9]{20}\b", text, re.I)
-    if work_id and re.match(r"^(?:resume|retry|continue)\b", lower):
-        return _intent("resume_admin_work_item", .99, {"work_item_id": work_id.group(0).upper()}, explicit=True)
-    if work_id and re.match(r"^(?:complete|finish|close|mark)\b", lower):
-        return _intent("complete_admin_work_item", .99, {"work_item_id": work_id.group(0).upper()}, explicit=True)
-    if work_id:
-        return _intent("read_admin_work_item", .99, {"work_item_id": work_id.group(0).upper()})
-    if active_subject.get("type") == "admin_work" and active_subject.get("work_item_id"):
-        args = {"work_item_id": active_subject["work_item_id"]}
-        if lower in {"any update", "what happens next", "what next", "is it done", "is it done?", "how is it going"}:
-            return _intent("read_admin_work_item", .99, args)
-        if lower in {"retry it", "continue it", "resume it"}:
-            return _intent("resume_admin_work_item", .99, args, explicit=True)
     if lower in {"my completed work", "my completed tasks", "all my work", "all my tasks"}:
         return _intent("read_admin_work_items", .99, {"include_closed": True})
     if lower in {"my tasks", "my work", "my open work", "show my tasks", "show my work", "what am i tracking", "what work is open", "/tasks", "/work"} or re.search(r"\b(?:show|list|read)\b.*\b(?:my tasks|my work|open work|work items)\b", lower):
@@ -162,12 +153,96 @@ def _deterministic_plan(text, context):
     return _intent("clarify", .45, {"question": "Tell me the outcome or question you want me to investigate."})
 
 
+
+def _admin_subject(text, context):
+    ids = re.findall(r"\bAWI-[A-F0-9]{20}\b", text, re.I)
+    mentions = re.findall(r"\bAWI-[A-Z0-9-]+", text, re.I)
+    if mentions:
+        if len(ids) != len(mentions) or len(set(value.upper() for value in ids)) != 1:
+            return {"ambiguous": True}
+        return {"work_item_id": ids[0].upper(), "reference": "explicit"}
+    active = (context.get("open_context") or {}).get("active_subject") or {}
+    if (active.get("type") == "admin_work" and re.fullmatch(r"AWI-[A-F0-9]{20}", str(active.get("work_item_id") or ""), re.I)
+            and (re.search(r"\b(?:it|this task|that task|this item|dit|hierdie taak|daardie taak)\b", text, re.I)
+                 or text.lower().strip() in {"any update", "what happens next", "what next", "how is it going", "en nou", "enige nuus"})):
+        return {"work_item_id": active["work_item_id"].upper(), "reference": "active"}
+    return None
+
+
+def _admin_ambiguous(text):
+    # Whole utterance safeguards: a command embedded in a condition, negation,
+    # quotation, status question or protected action never becomes a ledger write.
+    return bool(re.search(r"[?\"“”]|\b(?:not|never|don't|dont|do not|if|unless|when|until|before|after|once|provided|assuming|later|tomorrow|sodra|mits|nadat|voordat|nie|moenie|as|indien|tensy|wanneer|eers|deploy|merge|migrate|restart|delete|send|publish|pay)\b", text, re.I))
+
+
+def _admin_plan(text, subject):
+    if subject.get("ambiguous"):
+        return _intent("clarify", .99, {"question": "Which single complete AWI ID should I act on?"})
+    args = {"work_item_id": subject["work_item_id"]}
+    value = text.strip().lower()
+    # 'as' is a completion complement in English, not an Afrikaans condition;
+    # accept it ONLY in the complete positive grammar below, never by prefix.
+    target = re.escape(subject["work_item_id"].lower()) if subject["reference"] == "explicit" else r"(?:it|this task|that task|this item|dit|hierdie taak|daardie taak)"
+    prefix = r"(?:(?:please|asseblief)\s+)?"
+    suffix = r"(?:\s+(?:please|asseblief))?[.!]?"
+    complete = prefix + r"(?:(?:complete|finish|close|voltooi|sluit)\s+" + target + r"|(?:mark|merk)\s+" + target + r"\s+(?:(?:as|als)\s+)?(?:done|complete|completed|finished|klaar|voltooi|afgehandel))" + suffix
+    retry = prefix + r"(?:resume|retry|continue|hervat|herprobeer|probeer weer)\s+" + target + r"(?:\s+(?:review|check|audit|hersien|kontroleer)\s+[^?\"“”]+)?" + suffix
+    if re.fullmatch(complete, value):
+        return _intent("complete_admin_work_item", .99, args, explicit=True)
+    if not _admin_ambiguous(text) and re.fullmatch(retry, value):
+        return _intent("resume_admin_work_item", .99, args, explicit=True)
+    if re.match(prefix + r"(?:mark|merk|complete|finish|close|voltooi|sluit|resume|retry|continue|hervat|herprobeer|probeer weer)\b", value):
+        return _intent("clarify", .99, {"question": "I kept this item unchanged. Should I show its status, retry it, or mark it completed?"})
+    return _intent("read_admin_work_item", .99, args)
+
+
+def _validated_admin_semantics(text, subject, result):
+    safe = _admin_plan(text, subject)
+    if subject.get("ambiguous"):
+        return safe
+    kind = str(result.get("type") or "")
+    writes = {"complete_admin_work_item": "done", "resume_admin_work_item": "resume"}
+    if kind not in writes:
+        return safe if kind == safe["type"] else _intent("read_admin_work_item", .8, {"work_item_id": subject["work_item_id"]})
+    confidence = result.get("confidence", 0)
+    if type(confidence) not in (int, float) or not math.isfinite(confidence) or confidence < .9:
+        return safe
+    meaning = result.get("administrative_meaning")
+    if meaning is None:
+        return safe  # Only the complete positive grammar may authorize fallback.
+    if (not isinstance(meaning, dict) or set(meaning) != {"speech_act", "polarity", "conditional", "desired_state"}
+            or meaning["speech_act"] != "request" or meaning["polarity"] != "affirmative"
+            or meaning["conditional"] is not False or meaning["desired_state"] != writes[kind]):
+        return _intent("read_admin_work_item", .9, {"work_item_id": subject["work_item_id"]})
+    args = result.get("args") if isinstance(result.get("args"), dict) else {}
+    if args.get("work_item_id", subject["work_item_id"]) != subject["work_item_id"]:
+        return _intent("clarify", .99, {"question": "Which single existing work item do you mean?"})
+    # Independent utterance/effect checks reject model-proposed contradictions.
+    contradiction = re.search(r"\b(?:not|never|don't|dont|if|unless|when|until|before|after|once|provided|assuming|later|tomorrow|sodra|mits|nadat|voordat|nie|moenie|indien|tensy|wanneer|waiting|wait|pending|wag|wagtend)\b", text, re.I)
+    request_shape = re.match(r"^(?:(?:please|asseblief)\s+)?(?:complete|finish|close|mark|resume|retry|continue|voltooi|sluit|merk|hervat|herprobeer|probeer|maak|handel|can you|could you|would you|kan jy|sal jy|wil jy|i want you to|i would like you to|ek wil hê)\b", text.strip(), re.I)
+    unsafe = _admin_ambiguous(text) or request_shape is None
+    if safe["type"] == kind and safe["explicit_owner_command"]:
+        unsafe = False  # Full positive grammar proves English 'as' complement.
+    effect_words = (r"\b(?:complete|finish|close|done|completed|finished|voltooi|sluit|klaar|afgehandel|afhandel)\b"
+                    if kind == "complete_admin_work_item" else r"\b(?:resume|retry|continue|hervat|herprobeer|weer)\b")
+    if contradiction or unsafe or not re.search(effect_words, text, re.I):
+        return _intent("clarify", .99, {"question": "I kept the item unchanged. Do you want its status, a retry, or completion?"})
+    return _intent(kind, .95, {"work_item_id": subject["work_item_id"]}, explicit=True)
+
 def _llm_plan(text, context, policy, *, environ=None, http_open=None):
     source = environ or __import__("os").environ
     recent = [{"role": row.get("role"), "content": str(row.get("content") or "")[:500]} for row in (context.get("messages") or [])[-6:]]
     prompt = {
         "owner_text": text[:3000], "recent_context": recent, "allowed_intents": sorted(ALLOWED_INTENTS),
-        "instruction": "Return JSON only: type, confidence 0-1, args object, risk_flags array, explicit_owner_command boolean. Never invent mission ids or authority.",
+        "admin_target": _admin_subject(text, context),
+        "administrative_meaning_contract": {
+            "speech_act": "request, question, report, or conditional",
+            "polarity": "affirmative or negative",
+            "conditional": "boolean",
+            "desired_state": "done, resume, read, or other",
+            "instruction": "For an admin item include administrative_meaning with exactly these four fields. Interpret English/Afrikaans naturally. Preserve target; waiting is never done. An owner's status question/report is not a change request.",
+        },
+        "instruction": "For administrative work preserve the existing item; never create another item for its retry. Questions, negations, conditions and waiting states are not completion commands. Return JSON only: type, confidence 0-1, args object, risk_flags array, explicit_owner_command boolean. Never invent mission ids or authority.",
     }
     body = json.dumps({
         "model": policy["llm_model"], "temperature": 0,
@@ -188,6 +263,11 @@ def _llm_plan(text, context, policy, *, environ=None, http_open=None):
     if intent_type not in ALLOWED_INTENTS:
         intent_type = "clarify"
     args = result.get("args") if isinstance(result.get("args"), dict) else {}
+    admin = _admin_subject(text, context)
+    if admin:
+        return _validated_admin_semantics(text, admin, result)
+    if intent_type in {"complete_admin_work_item", "resume_admin_work_item"}:
+        return _intent("clarify", .99, {"question": "Which existing work item do you mean?"})
     if intent_type == "read_mission":
         exact_mission_id = extract_mission_id(text)
         if not exact_mission_id:
