@@ -619,4 +619,3 @@ def _send_back_mission(args):
         "target_stage": stage,
         "verified": verified,
     }, final_code
-

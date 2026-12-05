@@ -233,4 +233,3 @@ def _farm_domain_question(lower):
     if words & {"sales", "orders", "customer", "marketing", "profit", "revenue"}:
         return False
     return bool(words & farm_terms) and bool(words & question_terms)
-

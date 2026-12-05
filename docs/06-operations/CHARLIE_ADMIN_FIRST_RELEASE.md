@@ -183,6 +183,8 @@ by a local integration into the owner's `codex/charlie-phase-one` branch from
 - Verify live GitHub PR metadata before and after a complete bounded file
   listing. Retain exact base/head and a file-list digest. Changed revisions,
   incomplete listings, duplicate filenames and foreign repositories fail closed.
+  The shared agent runtime permits one bounded read-only evidence-repair pass;
+  persistent failure stays visible without launching an unbounded retry loop.
 - Separate a file-scope result from release readiness. The worker still reviews
   only PR #1498; it cannot perform general life administration or authorize a
   successor PR's release.
@@ -239,4 +241,3 @@ and a later independent cycle. Then prove a genuine Render-bot request,
 delegation, canonical result readback, later status retrieval and same-item
 decision resumption. Hermes and the suspended legacy worker remain untouched;
 their retirement still requires dependency/storage/billing evidence.
-

@@ -34,6 +34,7 @@ CHARLIE_RELEASE_AUDITOR = AgentDefinition(
     capabilities=("render_release_pr_scope",),
     source_contract=(f"GitHub pull request {REPOSITORY}#{PR_NUMBER}",),
     handler=lambda request: review_release_pr(request),
+    repair_handler=lambda request, _result, _gaps: review_release_pr(request),
 )
 
 

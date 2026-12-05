@@ -390,4 +390,3 @@ class _StoreFacade:
     remember_preference = staticmethod(remember_preference)
     update_thread_context = staticmethod(update_thread_context)
     record_capability_outcome = staticmethod(record_capability_outcome)
-

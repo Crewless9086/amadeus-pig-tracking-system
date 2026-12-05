@@ -132,4 +132,3 @@ def _truthy(value):
 
 def _public(policy):
     return {key: value for key, value in policy.items() if key not in {"token", "secret"}}
-

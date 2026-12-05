@@ -81,7 +81,7 @@ def list_work_items(binding_id, *, include_closed=False, limit=20, database_url=
         return {"success": False, "status": "work_item_list_failed", "error_type": type(exc).__name__, "items": []}, 503
     items = [_item(row) for row in rows]
     return {"success": True, "status": "work_items_ready", "items": items,
-            "summary": _summary(items)}, 200
+            "summary": _summary(items, include_closed=include_closed)}, 200
 
 
 def complete_work_item(binding_id, work_item_id, *, completion_note="Completed by owner", database_url=None, connect_factory=None):
@@ -237,9 +237,8 @@ def _item(row):
     }
 
 
-def _summary(items):
+def _summary(items, *, include_closed=False):
     if not items:
-        return "You have no open CHARLIE work items recorded."
+        return "You have no CHARLIE work items recorded." if include_closed else "You have no open CHARLIE work items recorded."
     lines = [f"{item['work_item_id']} | {item['status']} | {item['title']}" for item in items[:20]]
-    return "Open CHARLIE work:\n" + "\n".join(lines)
-
+    return ("Retained CHARLIE work:\n" if include_closed else "Open CHARLIE work:\n") + "\n".join(lines)
