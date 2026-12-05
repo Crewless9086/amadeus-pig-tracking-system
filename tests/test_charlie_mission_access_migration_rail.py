@@ -52,7 +52,16 @@ def seed():
 
 
 @pytest.fixture
-def prefix(ready_zone_containment):
+def isolated_rootline_prefix(request):
+    # Imported historical fixtures call catalogue readers outside their own
+    # run() patches. Construct that history with its actual pre-security scope,
+    # even on a fresh database where CHARLIE relations do not yet exist.
+    with patch.object(rail, "ALLOWLIST", ROOTLINE_PREFIX):
+        return request.getfixturevalue("ready_zone_containment")
+
+
+@pytest.fixture
+def prefix(isolated_rootline_prefix):
     for end in (18,19):
         with patch.object(rail, "ALLOWLIST", ROOTLINE_PREFIX[:end]):
             rail.run(legacy.DATABASE_URL, legacy.ENV)
@@ -190,7 +199,7 @@ def test_stricter_transaction_limits_and_row_lock_contention_are_preserved(prefi
     assert state() == prefix
 
 
-def test_security_tail_requires_latest_rootline_index_receipt_before_any_index_effect(ready_zone_containment):
+def test_security_tail_requires_latest_rootline_index_receipt_before_any_index_effect(isolated_rootline_prefix):
     seed()
     with patch.object(rail.accounting_index, "prepare_index") as prepare:
         with pytest.raises(RuntimeError, match="charlie_access_requires_exact_receipted_index_prefix"):
