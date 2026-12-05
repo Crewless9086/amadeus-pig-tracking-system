@@ -46,9 +46,17 @@ def reassess_rootline(*, owner_user_id: str, chat_id: str, trigger: str,
                 "operating_date": operating_date, "next_due_at": _daily_due(local_now).isoformat(),
                 "evidence_cutoff": str(current.get("evidence_cutoff") or "")}
     # Later observations or unrelated successes cannot conceal older ambiguity.
-    inventory = state_store("load_unresolved", f"{owner_user_id}|{chat_id}", None)
+    inventory = state_store("load_unresolved", f"{owner_user_id}|{chat_id}",
+        {"scope": "operating_day", "operating_date": operating_date})
     if (not isinstance(inventory, Mapping) or inventory.get("complete") is not True
-            or not isinstance(inventory.get("packets"), list)):
+            or not isinstance(inventory.get("packets"), list)
+            or inventory.get("contract_version") != "rootline_operating_day_delivery_inventory.v1"
+            or inventory.get("scope") != {"kind": "operating_day", "operating_date": operating_date, "complete": True}
+            or not isinstance(inventory.get("global_history"), Mapping)
+            or inventory["global_history"].get("complete") is not True
+            or not isinstance(inventory.get("historical_unresolved_identities"), list)
+            or not isinstance(inventory.get("historical_identity_proofs"), Mapping)
+            or set(inventory["historical_identity_proofs"]) != set(inventory["historical_unresolved_identities"])):
         return _contained("rootline_reassessment_delivery_inventory_unavailable")
     unresolved = inventory["packets"]
     if any(not _unresolved_binding(row, owner_user_id, chat_id) for row in unresolved):
@@ -131,12 +139,15 @@ def reassess_rootline(*, owner_user_id: str, chat_id: str, trigger: str,
             "unresolved_delivery_identities": unresolved_ids}
     legacy_identity = "OOM-ROOTLINE-REASSESS-" + hashlib.sha256(
         f"{owner_user_id}|{chat_id}|{material}".encode()).hexdigest()[:24].upper()
-    legacy = state_store("load_identity", legacy_identity, None) or {}
+    historical_proof = inventory["historical_identity_proofs"].get(legacy_identity)
+    legacy = state_store("load_identity", legacy_identity,
+        {"expected_history": historical_proof} if historical_proof is not None else None) or {}
     if legacy and str(legacy.get("operating_date") or "") == operating_date:
         if legacy.get("delivery_state") == "delivered":
             return _result("rootline_reassessment_replayed_noop", material, notify=False)
         return _contained("rootline_reassessment_legacy_delivery_unresolved")
-    if legacy.get("delivery_state") in {"pending", "ambiguous"}:
+    if (legacy.get("delivery_state") in {"pending", "ambiguous"}
+            and legacy_identity not in inventory["historical_unresolved_identities"]):
         return _contained("rootline_reassessment_legacy_delivery_unresolved")
     # Evidence generation is observation identity, not a reason to resend.
     # A confirmed predecessor distinguishes a genuinely recurring incident.
@@ -160,7 +171,9 @@ def reassess_rootline(*, owner_user_id: str, chat_id: str, trigger: str,
         "notification_kind": kind, "control_check_state": check_state,
         "control_check_evidence": dict(current.get("control_check") or {}),
         "language": language, "confirmed_predecessor_identity": predecessor,
-        "unresolved_predecessor_identities": unresolved_ids, "delivery_state": "pending"}
+        "unresolved_predecessor_identities": unresolved_ids, "delivery_state": "pending",
+        "delivery_inventory_scope": dict(inventory["scope"]),
+        "delivery_inventory_history": dict(inventory["global_history"])}
     recorded = state_store("claim_pending", identity, packet)
     if not isinstance(recorded, Mapping) or recorded.get("success") is not True:
         return _contained("rootline_reassessment_persistence_unproven")

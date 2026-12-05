@@ -163,7 +163,7 @@ def gateway(store, transport, *, schedules=None, **kwargs):
     starts = []; messages = []; lifecycle = {}
     def state(action, identity, item):
         if action == "load_unresolved":
-            return {"complete": True, "packets": [row for row in lifecycle.values()
+            return {"contract_version":"rootline_operating_day_delivery_inventory.v1", "scope":{"kind":"operating_day","operating_date":item["operating_date"],"complete":True}, "global_history":{"complete":True}, "historical_unresolved_identities":[], "historical_identity_proofs":{}, "complete": True, "packets": [row for row in lifecycle.values()
                 if row.get("delivery_state") in {"pending", "ambiguous"}]}
         if action == "load_identity": return lifecycle.get(identity)
         if action == "load_delivered": return None

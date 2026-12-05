@@ -724,8 +724,12 @@ def _supervise_owned_devices_unbounded(*, store, transport, energy_reader,
             identity == "FERTILIZER-INJECTION-CH1" and result.get("status") not in {
             "auxiliary_injection_control_completed", "auxiliary_control_pulse_off_verified", "auxiliary_off_command_accepted",
             "auxiliary_recovery_already_terminal", "auxiliary_emergency_off_verified"})
+        # A failed owned deadline check explicitly blocks new camp admission.
+        # Keep that hold for mixers as well as the injector dependency hold;
+        # the existing mandatory refresh still owns shutdown and retry bounds.
         outcomes.append({**result, "managed_device": identity,
-            "managed_device_recovery": True, "blocks_bc": injector_open})
+            "managed_device_recovery": True,
+            "blocks_bc": result.get("blocks_bc") is True or injector_open})
     observed_borehole = None
     if active_borehole and not _same_borehole_stop_checked(
             active_borehole, attempted_borehole_stops, store=store, now=_aware(clock())):
