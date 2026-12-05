@@ -1,5 +1,15 @@
 # Vault Brain Changelog
 
+## 2026-12-05 - Preserve truthful irrigation-plan reporting
+
+Incomplete current weekly-obligation evidence does not replace the last confirmed
+plan with an unavailable-status claim. Safety incidents and recovery retain their
+existing priority and explicitly distinguish retained context from revalidated work.
+A prepared unsent plan can retry only against its exact confirmed predecessor and
+language, so an older packet cannot follow a newer confirmed plan. Delivery history,
+ambiguity containment, hardware limits and operating settings remain unchanged.
+Source qualification does not prove a genuine delivered programme or full autonomy.
+
 ## 2026-12-05 - Conservative closure of uncertain mixer starts
 
 A strictly proven final OFF can close an interrupted mixer start without

@@ -63,6 +63,7 @@ def safe_plan_delivery_diagnostics(result):
         "rootline_reassessment_delivery_ambiguous", "rootline_reassessment_persistence_unproven",
         # These finite lifecycle refusals/replay results precede or replace provider
         # delivery. Preserve their diagnostic identity without changing recovery.
+        'rootline_reassessment_plan_evidence_incomplete',
         'rootline_reassessment_unavailable',
         'rootline_reassessment_observation_unproven',
         'rootline_reassessment_clock_invalid',
