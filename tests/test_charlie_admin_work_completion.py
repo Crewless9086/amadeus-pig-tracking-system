@@ -82,8 +82,11 @@ class CharlieAdminWorkCompletionTests(unittest.TestCase):
         positives = {f"Mark {item} as completed": 'complete_admin_work_item',
                      f"Merk {item} as afgehandel": 'complete_admin_work_item',
                      f"Voltooi {item} asseblief": 'complete_admin_work_item',
+                     f"Could you please complete {item}?": 'complete_admin_work_item',
+                     f"Kan jy {item} voltooi?": 'complete_admin_work_item',
                      f"Retry {item} review PR #1498": 'resume_admin_work_item',
-                     f"Hervat {item}": 'resume_admin_work_item'}
+                     f"Hervat {item}": 'resume_admin_work_item',
+                     f"Kan jy {item} weer probeer?": 'resume_admin_work_item'}
         for text, expected in positives.items():
             with self.subTest(text=text):
                 plan = plan_owner_intent(text, environ={})
@@ -131,7 +134,7 @@ class CharlieAdminWorkCompletionTests(unittest.TestCase):
         proposal.update(type='complete_admin_work_item')
         proposal['administrative_meaning']['desired_state']='done'
         with patch('modules.charlie.private_planner.budgeted_urlopen', return_value=Response()):
-            for text in (f'Mark {item} as waiting', f'Complete {item} once ready', f'Voltooi {item} sodra gereed', f'Complete {item} tomorrow'):
+            for text in (f'Mark {item} as waiting', f'Complete {item} once ready', f'Voltooi {item} sodra gereed', f'Complete {item} tomorrow', f'Can you tell me whether {item} is done', f'Retry {item} review completed work', f'Complete {item} or retry it'):
                 with self.subTest(text=text):
                     self.assertNotEqual(plan_owner_intent(text, environ=env)['type'], 'complete_admin_work_item')
 

@@ -183,13 +183,17 @@ def _admin_plan(text, subject):
     # 'as' is a completion complement in English, not an Afrikaans condition;
     # accept it ONLY in the complete positive grammar below, never by prefix.
     target = re.escape(subject["work_item_id"].lower()) if subject["reference"] == "explicit" else r"(?:it|this task|that task|this item|dit|hierdie taak|daardie taak)"
-    prefix = r"(?:(?:please|asseblief)\s+)?"
-    suffix = r"(?:\s+(?:please|asseblief))?[.!]?"
-    complete = prefix + r"(?:(?:complete|finish|close|voltooi|sluit)\s+" + target + r"|(?:mark|merk)\s+" + target + r"\s+(?:(?:as|als)\s+)?(?:done|complete|completed|finished|klaar|voltooi|afgehandel))" + suffix
+    polite_question = bool(re.match(r"^(?:please\s+|asseblief\s+)?(?:can you|could you|would you|kan jy|sal jy|wil jy)\b", value))
+    prefix = r"(?:(?:please|asseblief)\s+)?(?:(?:can you|could you|would you|kan jy|sal jy|wil jy)\s+(?:(?:please|asseblief)\s+)?)?"
+    suffix = r"(?:\s+(?:please|asseblief))?" + (r"[.!?]?" if polite_question else r"[.!]?")
+    complete = prefix + r"(?:(?:complete|finish(?: up| off)?|close|voltooi|sluit)\s+" + target + r"|(?:mark|merk)\s+" + target + r"\s+(?:(?:as|als)\s+)?(?:done|complete|completed|finished|klaar|voltooi|afgehandel)|maak\s+" + target + r"\s+(?:klaar|af))" + suffix
     retry = prefix + r"(?:resume|retry|continue|hervat|herprobeer|probeer weer)\s+" + target + r"(?:\s+(?:review|check|audit|hersien|kontroleer)\s+[^?\"“”]+)?" + suffix
-    if re.fullmatch(complete, value):
+    af_complete = prefix + target + r"\s+(?:voltooi|klaarmaak|afhandel|sluit)" + suffix
+    if re.fullmatch(complete, value) or (polite_question and re.fullmatch(af_complete, value)):
         return _intent("complete_admin_work_item", .99, args, explicit=True)
-    if not _admin_ambiguous(text) and re.fullmatch(retry, value):
+    coordinated = re.search(r"\b(?:or|and|of|en)\b", value)
+    af_retry = prefix + target + r"\s+(?:weer probeer|hervat|herprobeer)" + suffix
+    if not coordinated and not _admin_ambiguous(text.rstrip("? ") if polite_question else text) and (re.fullmatch(retry, value) or (polite_question and re.fullmatch(af_retry, value))):
         return _intent("resume_admin_work_item", .99, args, explicit=True)
     if re.match(prefix + r"(?:mark|merk|complete|finish|close|voltooi|sluit|resume|retry|continue|hervat|herprobeer|probeer weer)\b", value):
         return _intent("clarify", .99, {"question": "I kept this item unchanged. Should I show its status, retry it, or mark it completed?"})
@@ -217,17 +221,13 @@ def _validated_admin_semantics(text, subject, result):
     args = result.get("args") if isinstance(result.get("args"), dict) else {}
     if args.get("work_item_id", subject["work_item_id"]) != subject["work_item_id"]:
         return _intent("clarify", .99, {"question": "Which single existing work item do you mean?"})
-    # Independent utterance/effect checks reject model-proposed contradictions.
-    contradiction = re.search(r"\b(?:not|never|don't|dont|if|unless|when|until|before|after|once|provided|assuming|later|tomorrow|sodra|mits|nadat|voordat|nie|moenie|indien|tensy|wanneer|waiting|wait|pending|wag|wagtend)\b", text, re.I)
-    request_shape = re.match(r"^(?:(?:please|asseblief)\s+)?(?:complete|finish|close|mark|resume|retry|continue|voltooi|sluit|merk|hervat|herprobeer|probeer|maak|handel|can you|could you|would you|kan jy|sal jy|wil jy|i want you to|i would like you to|ek wil hê)\b", text.strip(), re.I)
-    unsafe = _admin_ambiguous(text) or request_shape is None
-    if safe["type"] == kind and safe["explicit_owner_command"]:
-        unsafe = False  # Full positive grammar proves English 'as' complement.
-    effect_words = (r"\b(?:complete|finish|close|done|completed|finished|voltooi|sluit|klaar|afgehandel|afhandel)\b"
-                    if kind == "complete_admin_work_item" else r"\b(?:resume|retry|continue|hervat|herprobeer|weer)\b")
-    if contradiction or unsafe or not re.search(effect_words, text, re.I):
-        return _intent("clarify", .99, {"question": "I kept the item unchanged. Do you want its status, a retry, or completion?"})
-    return _intent(kind, .95, {"work_item_id": subject["work_item_id"]}, explicit=True)
+    # The source-bound whole command independently fixes BOTH action and target.
+    # Model meaning may explain or clarify a request, never substitute another
+    # effect based on an embedded noun/status question/completion word.
+    if safe["type"] != kind or not safe["explicit_owner_command"]:
+        return safe
+    return safe
+
 
 def _llm_plan(text, context, policy, *, environ=None, http_open=None):
     source = environ or __import__("os").environ
