@@ -942,12 +942,16 @@ def _load(action, payload, *, connection=None):
                 return row[0] if row and isinstance(row[0], dict) else json.loads(row[0]) if row else None
             cursor.execute("""select created_at,review_json->'rootline_execution'
                 from public.sam_live_stock_conversation_review_events
-                where event_source=%s
+                where event_source=%s and event_source='rootline_irrigation_execution'
                   and review_json->'rootline_execution'->>'zone_id'=%s
                   and review_json->'rootline_execution'->>'action'
                       in ('contain_zone','release_zone_containment')
-                order by created_at desc limit 1""", (EVENT_SOURCE, str(payload or "")))
-            row = cursor.fetchone()
+                order by created_at desc limit 2""", (EVENT_SOURCE, str(payload or "")))
+            latest = cursor.fetchall()
+            if len(latest) > 1 and latest[0][0] == latest[1][0]:
+                # Equal ingestion times do not establish which hold/release is newer.
+                raise RootlineExecutionStoreUnavailable("load_zone_containment")
+            row = latest[0] if latest else None
             if not row or row[1].get("action") == "release_zone_containment":
                 return {"contained": False}
             contained_at, evidence = row
