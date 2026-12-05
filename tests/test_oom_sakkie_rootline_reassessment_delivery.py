@@ -29,7 +29,7 @@ def memory_store():
             rows[identity]=payload;return {"success":True,"created":True}
         if action=="load_unresolved":
             owner,chat=identity.split("|",1)
-            return {"complete":True,"packets":[v for v in rows.values()
+            return {"contract_version":"rootline_operating_day_delivery_inventory.v1", "scope":{"kind":"operating_day","operating_date":payload["operating_date"],"complete":True}, "global_history":{"complete":True}, "historical_unresolved_identities":[], "historical_identity_proofs":{}, "complete":True,"packets":[v for v in rows.values()
                 if v.get("delivery_state") in {"pending","ambiguous"}
                 and str(v.get("owner_user_id"))==owner and str(v.get("chat_id"))==chat]}
         if action=="load_delivered":
