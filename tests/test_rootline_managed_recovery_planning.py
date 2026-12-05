@@ -442,7 +442,7 @@ def test_actual_scheduled_gateway_keeps_first_specialist_history_read_but_skips_
             return {"success": True, "created": created}
         def state(action, identity, payload):
             if action == "load_unresolved":
-                return {"complete": True, "packets": [row for row in lifecycle.values()
+                return {"contract_version":"rootline_operating_day_delivery_inventory.v1", "scope":{"kind":"operating_day","operating_date":payload["operating_date"],"complete":True}, "global_history":{"complete":True}, "historical_unresolved_identities":[], "historical_identity_proofs":{}, "complete": True, "packets": [row for row in lifecycle.values()
                     if row.get("delivery_state") in {"pending", "ambiguous"}
                     and f'{row["owner_user_id"]}|{row["chat_id"]}' == identity]}
             if action == "load_delivered": return None

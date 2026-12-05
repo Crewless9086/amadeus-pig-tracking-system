@@ -8,6 +8,21 @@ result/card rejection, retained status and independent result readback. Keep
 file-scope audit evidence distinct from release authority. Hermes, CORE and farm
 operations retain their separate boundaries; live acceptance remains open.
 
+## 2026-12-05 - ROOTLINE reporting history and retained mixer safety hold
+
+The owner-directed reporting repair distinguishes proven earlier operating-day
+packets from current work using complete identity histories. Existing pending
+and ambiguous delivery records remain intact; malformed, conflicting, future or
+incomplete history stays held. The bounded inventory and snapshot concurrency
+limits are explicit. This is not a history-retirement or resend authorization.
+
+Preserve an existing mixer supervision failure hold when aggregating device
+results, so a new camp cannot start before uncertain owned shutdown work is
+reconciled. Existing durations, energy limits, shared-pump exclusion and retry
+bounds remain unchanged. The proposed single reporting index uses the existing
+closed migration rail and requires its own exact production approval. Source
+qualification alone does not establish reliable delivery or physical outcomes.
+
 ## 2026-12-05 - Truthful ROOTLINE plan and configured injection programme
 
 Owner-approved presentation distinguishes target met, not due, scheduled later,

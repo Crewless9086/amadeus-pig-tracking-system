@@ -265,7 +265,7 @@ def test_gateway_scheduled_unchanged_records_receipt_and_zero_io():
     digest = _material_digest(material)
     def state(action, identity, payload):
         if action == "load_unresolved":
-            return {"complete": True, "packets": [v for v in state_rows.values()
+            return {"contract_version":"rootline_operating_day_delivery_inventory.v1", "scope":{"kind":"operating_day","operating_date":payload["operating_date"],"complete":True}, "global_history":{"complete":True}, "historical_unresolved_identities":[], "historical_identity_proofs":{}, "complete": True, "packets": [v for v in state_rows.values()
                 if v.get("delivery_state") in {"pending", "ambiguous"}
                 and f'{v["owner_user_id"]}|{v["chat_id"]}' == identity]}
         if action == "record_observation":
@@ -317,7 +317,7 @@ def test_independent_control_precedes_plan_projection_and_delivery_with_zero_har
         "owner_brief":{"family_fact_needed":""}}
     def state(action, identity, payload):
         if action == "load_unresolved":
-            return {"complete": True, "packets": [v for v in lifecycle.values()
+            return {"contract_version":"rootline_operating_day_delivery_inventory.v1", "scope":{"kind":"operating_day","operating_date":payload["operating_date"],"complete":True}, "global_history":{"complete":True}, "historical_unresolved_identities":[], "historical_identity_proofs":{}, "complete": True, "packets": [v for v in lifecycle.values()
                 if v.get("delivery_state") in {"pending", "ambiguous"}
                 and f'{v["owner_user_id"]}|{v["chat_id"]}' == identity]}
         if action == "load_delivered":
@@ -423,7 +423,7 @@ def test_plan_delivery_failure_and_containment_return_exact_separate_statuses():
         "owner_brief":{"family_fact_needed":""}}
     def state(action, identity, payload):
         if action == "load_unresolved":
-            return {"complete": True, "packets": [v for v in events.values()
+            return {"contract_version":"rootline_operating_day_delivery_inventory.v1", "scope":{"kind":"operating_day","operating_date":payload["operating_date"],"complete":True}, "global_history":{"complete":True}, "historical_unresolved_identities":[], "historical_identity_proofs":{}, "complete": True, "packets": [v for v in events.values()
                 if v.get("delivery_state") in {"pending", "ambiguous"}
                 and f'{v["owner_user_id"]}|{v["chat_id"]}' == identity]}
         if action == "load_delivered": return None
@@ -477,7 +477,7 @@ def test_scheduled_ambiguous_delivery_is_contained_and_never_claimed_complete():
     rows, schedules = memory_store(); state_rows = {}
     def state(action, identity, payload):
         if action == "load_unresolved":
-            return {"complete": True, "packets": [v for v in state_rows.values()
+            return {"contract_version":"rootline_operating_day_delivery_inventory.v1", "scope":{"kind":"operating_day","operating_date":payload["operating_date"],"complete":True}, "global_history":{"complete":True}, "historical_unresolved_identities":[], "historical_identity_proofs":{}, "complete": True, "packets": [v for v in state_rows.values()
                 if v.get("delivery_state") in {"pending", "ambiguous"}
                 and f'{v["owner_user_id"]}|{v["chat_id"]}' == identity]}
         if action == "record_observation":
@@ -540,7 +540,7 @@ def test_material_change_notifies_once_then_next_bucket_is_silent():
                "owner_brief": {"family_fact_needed": "Current storage level?"}}
     def state(action, identity, payload):
         if action == "load_unresolved":
-            return {"complete": True, "packets": [v for v in events.values()
+            return {"contract_version":"rootline_operating_day_delivery_inventory.v1", "scope":{"kind":"operating_day","operating_date":payload["operating_date"],"complete":True}, "global_history":{"complete":True}, "historical_unresolved_identities":[], "historical_identity_proofs":{}, "complete": True, "packets": [v for v in events.values()
                 if v.get("delivery_state") in {"pending", "ambiguous"}
                 and f'{v["owner_user_id"]}|{v["chat_id"]}' == identity]}
         if action == "record_observation":

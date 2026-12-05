@@ -244,3 +244,42 @@ and a later independent cycle. Then prove a genuine Render-bot request,
 delegation, canonical result readback, later status retrieval and same-item
 decision resumption. Hermes and the suspended legacy worker remain untouched;
 their retirement still requires dependency/storage/billing evidence.
+
+
+## Continuation from live ROOTLINE main —5 December2026
+
+The continuing application candidate incorporates ROOTLINE merge
+`65b874e13513861ffa309a32ef648f8b418993ba` through a normal history-preserving
+merge. ROOTLINE independently verified the live revision, replacement singleton,
+old-worker exit, unchanged settings/schedulers/duties, and the governed index
+operation. Its exact19-item prefix is
+`b7b211f67f2e1963b8e6246b6eda1d486a3756b284bba79fdf91829f0d804cd1`,
+ending with `20261205104721_rootline_reassessment_pending_index`. Receipt,
+catalogue, anchors, valid/ready/live index and the full historical prefix were
+read back. No successful operation or consumed journal may be replayed.
+Preserve that complete prefix before proposing CHARLIE security as item20.
+The earlier18-prefix preparation is historical and must not be applied to the
+newer source or catalogue.
+
+The access-before-registration wording above is engineering compatibility
+guidance, not an identified original-owner requirement to harden before any
+first canonical record. The approved plan requires legitimate signed admission
+without bypass. Application/ledger activation still requires legitimately
+applied access hardening. ROOTLINE is reviewing a possible security-only first
+candidate generation of one genuinely new PhaseOne mission, followed by a
+separately bound application generation after hardening/readback. That proposal
+selects no identity and grants no source publication, registration, permission,
+migration, admission or release authority.
+
+The offline paused-registration adapter has passed independent corrective
+review, but remains disposable-only and restricted to the application candidate.
+It is not an implemented production route and cannot register a security-only
+candidate unchanged. Original human-source authentication, legitimate identity,
+exact final candidate and current collision/source pins remain required. Never
+repurpose the paused executive-OS or unrelated Hermes mission, use generic
+intake as an authenticated registrar, or fabricate a signed admission receipt.
+
+CHARLIE's source reconciliation does not change ROOTLINE's files relative to
+this main revision, its operating settings, schedulers, duties or release
+ownership. Shared migration/release and all separate protected CHARLIE holds
+remain in force until explicitly cleared through their exact reviewed gates.

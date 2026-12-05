@@ -50,7 +50,12 @@ CONTAINMENT_INDEX_NAME = 'idx_rootline_zone_containment_created'
 CONTAINMENT_DESCRIPTION = 'Add exact zone containment lookup index; preserve holds, release records and terminal proof resolution.'
 CONTAINMENT_EXPECTED_DEFINITION = "CREATE INDEX idx_rootline_zone_containment_created ON public.sam_live_stock_conversation_review_events USING btree ((((review_json -> 'rootline_execution'::text) ->> 'zone_id'::text)), created_at DESC) WHERE ((event_source = 'rootline_irrigation_execution'::text) AND (((review_json -> 'rootline_execution'::text) ->> 'action'::text) = ANY (ARRAY['contain_zone'::text, 'release_zone_containment'::text])))"
 CONTAINMENT_CREATE_SQL = "CREATE INDEX CONCURRENTLY idx_rootline_zone_containment_created ON public.sam_live_stock_conversation_review_events (((review_json->'rootline_execution'->>'zone_id')),created_at DESC) WHERE event_source='rootline_irrigation_execution' AND review_json->'rootline_execution'->>'action' IN ('contain_zone','release_zone_containment')"
-MIGRATION_IDS = frozenset((MIGRATION_ID, RESTORATION_MIGRATION_ID, CAMP_MIGRATION_ID, AUXILIARY_MIGRATION_ID, NOTIFICATION_MIGRATION_ID, BOREHOLE_MIGRATION_ID, PARENT_HISTORY_MIGRATION_ID, CONTAINMENT_MIGRATION_ID))
+REASSESSMENT_MIGRATION_ID = '20261205104721_rootline_reassessment_pending_index'
+REASSESSMENT_INDEX_NAME = 'idx_rootline_reassessment_pending_created'
+REASSESSMENT_DESCRIPTION = 'Add exact pending reassessment lookup index; preserve pending and ambiguous delivery states and canonical history.'
+REASSESSMENT_EXPECTED_DEFINITION = "CREATE INDEX idx_rootline_reassessment_pending_created ON public.sam_live_stock_conversation_review_events USING btree (created_at DESC, review_event_id DESC) WHERE ((event_source = 'oom_sakkie_rootline_reassessment'::text) AND (((review_json -> 'rootline_reassessment'::text) ->> 'delivery_state'::text) = ANY (ARRAY['pending'::text, 'ambiguous'::text])))"
+REASSESSMENT_CREATE_SQL = "CREATE INDEX CONCURRENTLY idx_rootline_reassessment_pending_created\nON public.sam_live_stock_conversation_review_events (created_at DESC, review_event_id DESC)\nWHERE event_source='oom_sakkie_rootline_reassessment'\n  AND review_json->'rootline_reassessment'->>'delivery_state' IN ('pending','ambiguous')"
+MIGRATION_IDS = frozenset((MIGRATION_ID, RESTORATION_MIGRATION_ID, CAMP_MIGRATION_ID, AUXILIARY_MIGRATION_ID, NOTIFICATION_MIGRATION_ID, BOREHOLE_MIGRATION_ID, PARENT_HISTORY_MIGRATION_ID, CONTAINMENT_MIGRATION_ID, REASSESSMENT_MIGRATION_ID))
 
 
 def _contracts(migration_id):
@@ -73,6 +78,8 @@ def _contracts(migration_id):
         return ((PARENT_HISTORY_INDEX_NAME, PARENT_HISTORY_EXPECTED_DEFINITION, PARENT_HISTORY_CREATE_SQL, "rootline_parent_history_index"),)
     if migration_id == CONTAINMENT_MIGRATION_ID:
         return ((CONTAINMENT_INDEX_NAME, CONTAINMENT_EXPECTED_DEFINITION, CONTAINMENT_CREATE_SQL, "rootline_zone_containment_index"),)
+    if migration_id == REASSESSMENT_MIGRATION_ID:
+        return ((REASSESSMENT_INDEX_NAME, REASSESSMENT_EXPECTED_DEFINITION, REASSESSMENT_CREATE_SQL, "rootline_reassessment_pending_index"),)
     raise ValueError("unregistered_concurrent_index_migration")
 
 
