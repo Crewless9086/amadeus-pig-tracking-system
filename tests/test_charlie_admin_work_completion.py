@@ -1,7 +1,10 @@
 import unittest
 import json
+import urllib.error
+from unittest.mock import patch
 
 from modules.agents.charlie_release_auditor import REQUIRED_FILES, review_release_pr
+from modules.agents.charlie_release_auditor import CHARLIE_RELEASE_AUDITOR
 from modules.charlie.admin_work import record_worker_result
 from modules.charlie.private_planner import plan_owner_intent
 
@@ -43,6 +46,19 @@ class FakeConnection:
 
 
 class CharlieAdminWorkCompletionTests(unittest.TestCase):
+    def test_rate_limit_is_reported_without_an_immediate_repair_request(self):
+        def limited(*args, **kwargs):
+            raise urllib.error.HTTPError("https://api.github.com/", 403, "rate limited",
+                {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1800000000"}, None)
+        result = review_release_pr({}, http_open=limited)
+        self.assertFalse(result["success"])
+        self.assertEqual(result["source_http_status"], 403)
+        self.assertTrue(result["source_rate_limited"])
+        self.assertTrue(result["source_retry_at"].endswith("+00:00"))
+        with patch("modules.agents.charlie_release_auditor.review_release_pr") as retry:
+            self.assertEqual(CHARLIE_RELEASE_AUDITOR.repair_handler({}, result, []), result)
+            retry.assert_not_called()
+
     def test_status_question_cannot_close_work_and_release_words_cannot_dispatch(self):
         item = "AWI-1234567890ABCDEF1234"
         self.assertEqual(plan_owner_intent(f"Is {item} completed?", environ={})["type"], "read_admin_work_item")

@@ -185,6 +185,9 @@ by a local integration into the owner's `codex/charlie-phase-one` branch from
   incomplete listings, duplicate filenames and foreign repositories fail closed.
   The shared agent runtime permits one bounded read-only evidence-repair pass;
   persistent failure stays visible without launching an unbounded retry loop.
+  Exhausted GitHub API allowance suppresses that immediate repair request and
+  retains the provider's reset time. Verify the deployed source allowance or
+  existing authorized read-only connection before genuine live acceptance.
 - Separate a file-scope result from release readiness. The worker still reviews
   only PR #1498; it cannot perform general life administration or authorize a
   successor PR's release.

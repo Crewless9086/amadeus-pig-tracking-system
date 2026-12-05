@@ -128,6 +128,11 @@ def _admin_summary(result):
     item = result.get("work_item") or {}
     if item:
         answer = (item.get("worker_result") or {}).get("direct_answer") or ""
+        source = item.get("worker_result") or {}
+        if source.get("source_rate_limited"):
+            answer = "GitHub's API allowance is exhausted; this review remains open."
+            if source.get("source_retry_at"):
+                answer += f" Provider reset: {source['source_retry_at']}."
         result["summary"] = (f"{item['work_item_id']} | {item['status']} | {item['title']}\n"
                              f"{answer}\nNext: {item['next_action']}").strip()
         if item["status"] in {"waiting_external", "waiting_owner"} and item["assigned_agent"] == "charlie-release-auditor":

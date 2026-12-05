@@ -34,7 +34,7 @@ CHARLIE_RELEASE_AUDITOR = AgentDefinition(
     capabilities=("render_release_pr_scope",),
     source_contract=(f"GitHub pull request {REPOSITORY}#{PR_NUMBER}",),
     handler=lambda request: review_release_pr(request),
-    repair_handler=lambda request, _result, _gaps: review_release_pr(request),
+    repair_handler=lambda request, result, _gaps: result if result.get("source_rate_limited") else review_release_pr(request),
 )
 
 
@@ -73,8 +73,18 @@ def review_release_pr(request, *, http_open=None, environ=None):
         if len(filenames) != len(files):
             raise ValueError("github_duplicate_files")
     except Exception as exc:
+        response_headers = getattr(exc, "headers", None) or {}
+        rate_limited = getattr(exc, "code", None) in {403, 429} and (
+            response_headers.get("X-RateLimit-Remaining") == "0" or getattr(exc, "code", None) == 429)
+        reset = response_headers.get("X-RateLimit-Reset") or ""
+        try:
+            retry_at = datetime.fromtimestamp(int(reset), timezone.utc).isoformat() if rate_limited and reset else None
+        except (ValueError, OverflowError, OSError):
+            retry_at = None
         return {"success": False, "status": "release_audit_source_unavailable",
                 "source_error_type": type(exc).__name__,
+                "source_http_status": getattr(exc, "code", None),
+                "source_rate_limited": rate_limited, "source_retry_at": retry_at,
                 "unresolved_questions": ["GitHub did not provide a complete stable PR revision and file list."]}
     if not filenames:
         return {"success": False, "status": "release_audit_response_invalid",
