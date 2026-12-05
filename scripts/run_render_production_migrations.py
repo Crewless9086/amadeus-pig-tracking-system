@@ -25,6 +25,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 from scripts import rootline_accounting_index as accounting_index
 from scripts import charlie_mission_access as charlie_access
+from scripts import charlie_admin_ledger_contract as charlie_ledger
 
 LOCK_KEY = 8_260_820_000_1
 HEX_COMMIT = re.compile(r"^[0-9a-f]{40}$")
@@ -124,6 +125,7 @@ ALLOWLIST = (
 
 # Exact PR1500 security tail: never reorder or rebaseline the existing prefix.
 ALLOWLIST += (AllowedMigration(charlie_access.MIGRATION_ID, charlie_access.FILENAME, charlie_access.SHA256),)
+ALLOWLIST += (AllowedMigration(charlie_ledger.MIGRATION_ID, charlie_ledger.FILENAME, charlie_ledger.SQL_SHA256),)
 
 # One recorded external migration changed an object already covered by prefix 8.
 # This is a closed transition, not an alternate baseline or a generic drift waiver.
@@ -200,6 +202,7 @@ FARROWING_PREDECESSOR_ACTION_KINDS = tuple(
 )
 EXPECTED_MIGRATION_LOG_DESCRIPTIONS = {
     charlie_access.MIGRATION_ID: charlie_access.DESCRIPTION,
+    charlie_ledger.MIGRATION_ID: charlie_ledger.DESCRIPTION,
     accounting_index.MIGRATION_ID: accounting_index.DESCRIPTION,
     accounting_index.RESTORATION_MIGRATION_ID: accounting_index.RESTORATION_DESCRIPTION,
     accounting_index.CAMP_MIGRATION_ID: accounting_index.CAMP_DESCRIPTION,
@@ -500,7 +503,8 @@ def _rootline_catalog_scope(items=None) -> tuple[list[str], list[str]]:
         [name for name in CATALOG_RELATIONS
          if (has_a or name not in ROOTLINE_CATALOG_RELATIONS)
          and (has_accounting or name != accounting_index.TABLE_NAME)]
-        + (list(charlie_access.RELATIONS) if any(item.migration_id == charlie_access.MIGRATION_ID for item in selected) else []),
+        + (list(charlie_access.RELATIONS) if any(item.migration_id == charlie_access.MIGRATION_ID for item in selected) else [])
+        + (list(charlie_ledger.RELATIONS) if any(item.migration_id == charlie_ledger.MIGRATION_ID for item in selected) else []),
         [name for name in CATALOG_FUNCTIONS
          if has_a or name not in ROOTLINE_CATALOG_FUNCTIONS],
     )
@@ -811,6 +815,8 @@ def _catalog_snapshot(connection, *, relations=None, functions=None) -> tuple[di
     if (any(item.migration_id == charlie_access.MIGRATION_ID for item in ALLOWLIST)
             and set(charlie_access.RELATIONS).issubset(manifest["scope"]["relations"])):
         manifest["charlie_security_custody_v1"] = charlie_access.security_custody(connection)
+    if charlie_ledger.TABLE in manifest["scope"]["relations"]:
+        manifest["charlie_admin_ledger_security_custody_v1"] = charlie_ledger.security_custody(connection)
     return manifest, _json_sha256(manifest)
 
 
@@ -2403,6 +2409,8 @@ def _verify_catalog_checkpoint(connection, *, service_id: str | None = None) -> 
     ]
     if charlie_access.MIGRATION_ID in checkpoint_ids:
         expected_relations += list(charlie_access.RELATIONS)
+    if charlie_ledger.MIGRATION_ID in checkpoint_ids:
+        expected_relations += list(charlie_ledger.RELATIONS)
     expected_functions = [
         name for name in CATALOG_FUNCTIONS if name not in unavailable_functions
     ]
@@ -2558,6 +2566,10 @@ def _verify_migration_precondition(
     *,
     already_applied: bool,
 ) -> str | dict:
+    if item.migration_id == charlie_ledger.MIGRATION_ID:
+        if already_applied:
+            return charlie_ledger.verify(connection, _catalog_snapshot)
+        return charlie_ledger.prepare(connection, _catalog_snapshot)
     if item.migration_id == charlie_access.MIGRATION_ID:
         if already_applied:
             return charlie_access.verify(connection, _catalog_snapshot)
@@ -2713,6 +2725,8 @@ def _verify_migration_precondition(
 
 
 def _verify_migration_readback(connection, item: AllowedMigration, *, preimage=None) -> dict:
+    if item.migration_id == charlie_ledger.MIGRATION_ID:
+        return charlie_ledger.verify(connection, _catalog_snapshot, before=preimage)
     if item.migration_id == charlie_access.MIGRATION_ID:
         return charlie_access.verify(connection, _catalog_snapshot, before=preimage)
     if item.migration_id in accounting_index.MIGRATION_IDS:
@@ -2868,8 +2882,17 @@ def _prepare_accounting_index(connection, runtime_env, *, service_id):
         baseline = _load_baseline(connection)
         baseline_ids = set(baseline["migration_ids"] if baseline else ())
         security_tail = any(item.migration_id == charlie_access.MIGRATION_ID for item in ALLOWLIST)
+        ledger_tail = any(item.migration_id == charlie_ledger.MIGRATION_ID for item in ALLOWLIST)
+        if ledger_tail:
+            if (ALLOWLIST[-1].migration_id != charlie_ledger.MIGRATION_ID
+                    or ALLOWLIST[-2].migration_id != charlie_access.MIGRATION_ID
+                    or ALLOWLIST[-3] != selected):
+                raise RuntimeError("charlie_ledger_requires_exact_receipted_security_prefix")
+            if not connection.execute("select exists(select 1 from app_private.production_migration_receipts where migration_id=%s and outcome='applied')", (charlie_access.MIGRATION_ID,)).fetchone()[0]:
+                raise RuntimeError("charlie_ledger_requires_exact_receipted_security_prefix")
         if security_tail:
-            if ALLOWLIST[-1].migration_id != charlie_access.MIGRATION_ID or ALLOWLIST[-2] != selected:
+            offset = -2 if ledger_tail else -1
+            if ALLOWLIST[offset].migration_id != charlie_access.MIGRATION_ID or ALLOWLIST[offset-1] != selected:
                 raise RuntimeError("charlie_access_requires_exact_receipted_index_prefix")
             if not connection.execute("select exists(select 1 from app_private.production_migration_receipts where migration_id=%s and outcome='applied')", (selected.migration_id,)).fetchone()[0]:
                 raise RuntimeError("charlie_access_requires_exact_receipted_index_prefix")
@@ -2884,7 +2907,10 @@ def _prepare_accounting_index(connection, runtime_env, *, service_id):
             if not exists:
                 # Only this exact security tail may be pending after the entire
                 # ROOTLINE index prefix. It does not grant concurrent DDL authority.
-                if security_tail and item.migration_id == charlie_access.MIGRATION_ID:
+                if ledger_tail and item.migration_id == charlie_ledger.MIGRATION_ID:
+                    _verify_migration_log(connection, item.migration_id, required=False)
+                    continue
+                if security_tail and not ledger_tail and item.migration_id == charlie_access.MIGRATION_ID:
                     _verify_migration_log(connection, item.migration_id, required=False)
                     continue
                 if item.migration_id != selected.migration_id:
@@ -3110,7 +3136,7 @@ def run(database_url: str, environ: dict[str, str] | None = None) -> dict:
                         )
                         connection.execute(sql)
                         readback = (_verify_migration_readback(connection, item, preimage=preimage)
-                                    if item.migration_id == charlie_access.MIGRATION_ID
+                                    if item.migration_id in {charlie_access.MIGRATION_ID, charlie_ledger.MIGRATION_ID}
                                     else _verify_migration_readback(connection, item))
                         receipt_id = str(uuid.uuid4())
                         connection.execute(
