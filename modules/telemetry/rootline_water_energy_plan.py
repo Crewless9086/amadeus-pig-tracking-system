@@ -852,6 +852,7 @@ def project_saved_program_for_execution(saved, evidence, *, now=None):
                     _dict(evidence.get("water_demand")), reserve)
             else:
                 continue
+        task["current_weekly_obligation"] = deepcopy(live.get("weekly_obligation"))
         task["live_adjustment_reason"] = live.get("reason")
         for key in ("zone_decision", "recommendation", "preferred_window", "dependencies",
                     "incomplete_parent_job", "stale_incomplete_parent_jobs", "contained_parent_jobs"):

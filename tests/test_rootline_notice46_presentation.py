@@ -11,7 +11,11 @@ from tests.test_oom_sakkie_rootline_reassessment_delivery import memory_store, E
 def plan():
     return {"success":True,"operating_date":"2026-11-26","result_id":"NOTICE46",
         "generated_at":"2026-11-26T00:00:00+02:00", "evidence_cutoff":"2026-11-26T06:29:00+02:00",
-        "recommendations":[{"subject":zone+"12345","status":"Hold","planned_duration_minutes":60,
+        "recommendations":[{"subject":zone+"12345","status":"Hold","zone_decision":"Run later",
+            "live_adjustment_reason":"saved_serial_slot_not_yet_due",
+            "weekly_obligation":{"status":"available", "ledger_complete_through":"2026-11-26T00:00:00+02:00",
+                "delivery_debt_days":1,"remaining_weekly_obligation_days":1,"completed_days":3,"expected_days_by_now":4, "week_start":"2026-11-23"},
+            "planned_duration_minutes":60,
             "planned_start_at":f"2026-11-26T{hour:02}:00:00+02:00",
             "planned_end_at":f"2026-11-26T{hour+1:02}:00:00+02:00",
             "preferred_window":"stale advisory window"} for zone,hour in [("B",11),("C",12),("A",10),("E",13)]]}
@@ -192,7 +196,7 @@ def test_recovered_stop_does_not_claim_ordinary_programme_completion():
 
 
 @pytest.mark.parametrize("language,label,order", [("en", "Planned", "Planned order:"), ("af", "Beplan", "Beplande volgorde:")])
-def test_completed_results_identify_saved_times_as_planned(language, label, order):
+def test_completed_results_do_not_repromise_saved_start_times(language, label, order):
     value = plan()
     value["irrigation_lifecycle"] = {row["subject"]: {
         "contract_version": "rootline_zone_lifecycle.v1", "zone_id": row["subject"],
@@ -200,12 +204,12 @@ def test_completed_results_identify_saved_times_as_planned(language, label, orde
         "completion_evidence": {"command_job_completed": True}}
         for row in value["recommendations"]}
     text = compose_daily_rootline_plan(value, language=language)
-    assert order in text
-    assert f"{label} 13h00–14h00 · 60 min" in text
+    assert order not in text
+    assert "13h00" not in text and "60 min" not in text
     assert ("Today's camp results" if language == "en" else "Vandag se kampresultate") in text
     assert ("Programme completed" if language == "en" else "Program voltooi") in text
     # A missing window must not turn its remaining planned duration into actual runtime.
     value["recommendations"][3].pop("planned_end_at")
     text = compose_daily_rootline_plan(value, language=language)
-    assert f"{label} 60 min" in text
+    assert "13h00" not in text and "60 min" not in text
     assert "13h00–14h00" not in text

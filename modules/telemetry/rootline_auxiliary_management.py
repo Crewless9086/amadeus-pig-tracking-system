@@ -207,7 +207,12 @@ def build_auxiliary_tasks(*, batch, power=None, verified_mixing=None,
     injection_context = injection_policy_context(injection_context, owner_controls, now=now)
     injection_ready=(batch_ready and injection_context.get("fertilizer_needed") is True
         and _injection_gate(injection_context,now) is None)
-    injection={"contract_version":TASK_CONTRACT,"auxiliary_task_id":
+    from modules.telemetry.rootline_owner_auxiliary_policy import owner_injection_policy
+    configured_program = owner_injection_policy(owner_controls, now=now)
+    injection={"configured_program": configured_program,
+        "active_program": None,  # This advisory does not read a pinned active child claim.
+        "active_program_status": "unavailable_from_advisory",
+        "contract_version":TASK_CONTRACT,"auxiliary_task_id":
         f"ROOTLINE-INJECTION-{today}","collection":"irrigation_auxiliary_tasks",
         "auxiliary_device_id":"FERTILIZER-INJECTION-CH1",
         "device_type":"fertilizer_injection_valve",

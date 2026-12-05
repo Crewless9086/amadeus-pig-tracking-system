@@ -10,12 +10,15 @@ from modules.oom_sakkie.herdmaster_weight_preview import preview_grouped_herd_we
 NOW=datetime(2026,8,4,6,0,tzinfo=timezone.utc)
 
 def rootline(c="Hold"):
-    return {"success":True,"overall_status":"Plan ready","operating_date":"2026-08-04",
+    return {"success":True,"overall_status":"Plan ready","operating_date":"2026-08-04", "generated_at":"2026-08-04T08:00:00+02:00",
         "current_power":{"battery_soc_pct":41,"solar_power_w":0,"load_power_w":776,"grid_power_w":0},
         "battery_policy":{"governing_reserve_soc_pct":63},
         "recommendations":[
             {"subject":"B12345","status":"Hold","reason":"Reserve is below the governing target."},
-            {"subject":"C12345","status":c,"reason":"Fresh evidence supports this C Camp decision."},
+            {"subject":"C12345","status":c,"zone_decision":"Run now" if c == "Recommend" else "Hold",
+             "weekly_obligation":{"status":"available","ledger_complete_through":"2026-08-04T08:00:00+02:00",
+                 "delivery_debt_days":1,"remaining_weekly_obligation_days":1,"completed_days":3,
+                 "expected_days_by_now":4,"week_start":"2026-08-03"},"reason":"Fresh evidence supports this C Camp decision."},
             {"subject":"borehole","status":"Hold","reason":"Current storage does not support pumping."},
             {"subject":"fertilizer_injection","status":"Do Not Run","reason":"Irrigation interlock remains protected."}],
         "owner_brief":{"reassess":"At 10:00 or when material evidence changes.","family_fact_needed":""},
@@ -172,6 +175,10 @@ def test_natural_grouped_weight_lines_resolve_canonically_without_repeating_know
 def store():
     rows={}
     def action(kind,identity,payload):
+        if kind == "load_unresolved":
+            return {"complete": True, "packets": [v for v in rows.values()
+                if v.get("delivery_state") in {"pending", "ambiguous"}
+                and f'{v["owner_user_id"]}|{v["chat_id"]}' == identity]}
         if kind=="load_delivered":
             values=[v for v in rows.values() if v.get("delivery_state")=="delivered" and f'{v["owner_user_id"]}|{v["chat_id"]}'==identity]
             return values[-1] if values else None
@@ -215,7 +222,7 @@ def test_automatic_reassessment_suppresses_unchanged_and_emits_one_material_chan
     assert unchanged["notify_owner"] is False and unchanged["telegram_sends"]==0
     observations=[row for row in rows.values() if row.get("delivery_state")=="observation_only"]
     assert len(observations)==2
-    assert changed["notify_owner"] is True and "C Camp:</b> Needs watering" in changed["answer"]
+    assert changed["notify_owner"] is True and any(text in changed["answer"] for text in ("C Camp:</b> Needs watering", "C Camp:</b> Due; awaiting final checks"))
     assert replay["notify_owner"] is False and len(rows)==4
     assert all(item["hardware_commands"]==0 for item in (first,unchanged,changed,replay))
 
@@ -292,7 +299,7 @@ def test_owner_visible_zone_change_still_emits_one_successor_plan():
 
     assert changed["status"] == "rootline_reassessment_changed"
     assert changed["notify_owner"] is True
-    assert "C Camp:</b> Needs watering" in changed["answer"]
+    assert any(text in changed["answer"] for text in ("C Camp:</b> Needs watering", "C Camp:</b> Due; awaiting final checks"))
 
 
 def test_legacy_digest_cutover_uses_exact_stable_owner_plan_and_stays_silent():

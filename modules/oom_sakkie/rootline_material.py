@@ -113,3 +113,15 @@ def owner_reason_material(value):
             or re.fullmatch(r"[a-z][a-z0-9]*(?:_[a-z0-9]+)+", text) is not None):
         return "canonical_decision_reason"
     return text.casefold().rstrip(".")[:300]
+
+
+def rootline_schedule_material_digest(result: Mapping[str, Any]) -> str:
+    """Schedule comparison only; generic check incidents retain a separate identity.
+
+    Do not alter the historical material digest or any typed shutdown/input,
+    owner-decision, lifecycle or planning content. Only the generic reporting
+    check warning is handled separately by the existing reassessment rail.
+    """
+    schedule = dict(result)
+    schedule.pop("control_observation", None)
+    return rootline_material_digest(schedule)

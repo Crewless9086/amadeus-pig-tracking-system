@@ -12,7 +12,7 @@ from modules.oom_sakkie.rootline_daily_presentation import (
 )
 from modules.oom_sakkie.rootline_material import (
     rootline_material_digest, rootline_exception_material,
-    stable_reassessment,
+    stable_reassessment, rootline_schedule_material_digest,
 )
 
 
@@ -29,27 +29,14 @@ def reassess_rootline(*, owner_user_id: str, chat_id: str, trigger: str,
     if not isinstance(current, Mapping) or current.get("success") is not True:
         return _contained("rootline_reassessment_unavailable")
     material = _material_digest(current)
-    # Material decisions can legitimately recur on a later operating date.
-    # Date-scope the notification identity so a recurring decision cannot
-    # alias an older delivered packet and fail its immutable date binding.
     operating_date = str(current.get("operating_date") or "")
     result_id = str(current.get("result_id") or "")
     evidence_generation = str(current.get("generation") or current.get("evidence_cutoff") or "")
-    binding = hashlib.sha256(
-        f"{owner_user_id}|{chat_id}|{operating_date}|{material}|{result_id}|{evidence_generation}".encode()
-    ).hexdigest()
-    identity = "OOM-ROOTLINE-REASSESS-" + binding[:24].upper()
-    legacy_binding = hashlib.sha256(
-        f"{owner_user_id}|{chat_id}|{material}".encode()
-    ).hexdigest()
-    legacy_identity = "OOM-ROOTLINE-REASSESS-" + legacy_binding[:24].upper()
     observation = _typed_observation(current, owner_user_id, chat_id, material)
     observed = state_store("record_observation", observation["identity"], observation)
     if not isinstance(observed, Mapping) or observed.get("success") is not True:
         return _contained("rootline_reassessment_observation_unproven")
     if routine_plan and not rootline_exception_material(current):
-        # Routine morning publication is separate from observation and urgent notices.
-        # Explicit on-demand callers retain the default ungated behaviour.
         observed_at = now or datetime.now(timezone.utc)
         if observed_at.tzinfo is None:
             return _contained("rootline_reassessment_clock_invalid")
@@ -58,88 +45,246 @@ def reassess_rootline(*, owner_user_id: str, chat_id: str, trigger: str,
             return {**_result("rootline_reassessment_not_due", material, notify=False),
                 "operating_date": operating_date, "next_due_at": _daily_due(local_now).isoformat(),
                 "evidence_cutoff": str(current.get("evidence_cutoff") or "")}
+    # Later observations or unrelated successes cannot conceal older ambiguity.
+    inventory = state_store("load_unresolved", f"{owner_user_id}|{chat_id}", None)
+    if (not isinstance(inventory, Mapping) or inventory.get("complete") is not True
+            or not isinstance(inventory.get("packets"), list)):
+        return _contained("rootline_reassessment_delivery_inventory_unavailable")
+    unresolved = inventory["packets"]
+    if any(not _unresolved_binding(row, owner_user_id, chat_id) for row in unresolved):
+        return _contained("rootline_reassessment_delivery_inventory_unbound")
     delivered = state_store("load_delivered", f"{owner_user_id}|{chat_id}", None) or {}
-    current_identity = state_store("load_identity", identity, None) or {}
-    current_answer = compose_daily_rootline_plan(current, language=language)
-    current_owner_plan_reassessment = _owner_plan_reassessment(
-        current.get("next_reassessment"))
-    current_exceptions = rootline_exception_material(current)
-    current_owner_plan_fingerprint = _owner_plan_fingerprint(
-        current_answer, current_owner_plan_reassessment, current_exceptions)
-    # A fresher generation remains durable observation evidence, but is not
-    # owner-notification material by itself. Daily and change rails share the
-    # date + material identity and stay silent when the supported action did
-    # not change.
-    if (delivered.get("material_digest") == material
-            and str(delivered.get("operating_date") or "") == operating_date
-            and str(delivered.get("provider_message_id") or "")):
+    bound = _exact_predecessor_binding(delivered, owner_user_id, chat_id, operating_date)
+    language = "af" if str(language).casefold().startswith("af") else "en"
+    previous_state = _packet_check_state(delivered) if bound else "unknown"
+    actual_state = _current_check_state(current, now=now)
+    check_state = previous_state if actual_state == "unknown" else actual_state
+    schedule = dict(current)
+    schedule.pop("control_observation", None)
+    schedule_answer = compose_daily_rootline_plan(schedule, language=language)
+    reassessment = _owner_plan_reassessment(current.get("next_reassessment"))
+    exceptions = rootline_exception_material(current)
+    schedule_fingerprint = _owner_plan_fingerprint(schedule_answer, reassessment, exceptions)
+    previous_fingerprint = _packet_schedule_fingerprint(delivered) if bound else ""
+    same_schedule = bool(bound and previous_fingerprint
+        and previous_fingerprint == schedule_fingerprint
+        and (not delivered.get("language") or delivered.get("language") == language))
+    if (bound and not same_schedule
+            and not delivered.get("owner_plan_reassessment")
+            and _delivered_execution_exceptions(delivered) == exceptions
+            and (not delivered.get("language") or delivered.get("language") == language)):
+        legacy_neutral = {**delivered, "answer": _packet_schedule_answer(delivered)}
+        same_schedule = _legacy_volatile_owner_plan_matches(
+            legacy_neutral, schedule_answer, reassessment)
+    kind = "plan"
+    display = dict(current)
+    if check_state == "unconfirmed":
+        display["control_observation"] = "unverified"
+    answer = compose_daily_rootline_plan(display, language=language)
+    if same_schedule:
+        if check_state == "unconfirmed" and previous_state != "unconfirmed":
+            kind = "control_incident"
+            answer = _control_check_notice(kind, language=language)
+        elif actual_state == "confirmed" and previous_state == "unconfirmed":
+            kind = "control_recovery"
+            answer = _control_check_notice(kind, language=language)
+        else:
+            kind = ""
+    relevant = [row for row in unresolved
+                if not str(row.get("operating_date") or "")
+                or str(row.get("operating_date")) == operating_date]
+    unresolved_ids = sorted(row["identity"] for row in unresolved)
+    # Inspect the complete relevant inventory before selecting any retry.
+    # Store order is recency, not authority: an older ambiguous or unknown
+    # packet must not be bypassed by a newer pending packet.
+    compared = [(old, _packet_schedule_fingerprint(old)) for old in relevant]
+    matching = [old for old, fingerprint in compared
+                if fingerprint == schedule_fingerprint]
+    if any(old.get("delivery_state") == "ambiguous" for old in matching):
+        return {**_contained("rootline_reassessment_delivery_ambiguous"),
+                "unresolved_delivery_identities": unresolved_ids}
+    if any(not fingerprint for _, fingerprint in compared):
+        return {**_contained("rootline_reassessment_legacy_delivery_unresolved"),
+                "unresolved_delivery_identities": unresolved_ids}
+    if len(matching) > 1:
+        # Several immutable packets for this schedule need reconciliation;
+        # arbitrarily choosing one could duplicate another pending send.
+        return {**_contained("rootline_reassessment_pending_packet_requires_reconciliation"),
+                "unresolved_delivery_identities": unresolved_ids}
+    if matching:
+        old = matching[0]
+        old_kind = str(old.get("notification_kind") or "plan")
+        if (not kind or old_kind != kind or _packet_check_state(old) != check_state
+                or (old.get("language") and old.get("language") != language)):
+            return {**_contained("rootline_reassessment_pending_packet_requires_reconciliation"),
+                    "unresolved_delivery_identities": unresolved_ids}
+        # The family rail decides proven-unsent retry. Never rewrite a packet.
+        return _pending_result(old, unresolved_ids=unresolved_ids)
+    if not kind:
+        if relevant:
+            return {**_contained("rootline_reassessment_prior_delivery_unresolved"),
+                    "unresolved_delivery_identities": unresolved_ids}
         return {**_result("rootline_reassessment_unchanged", material, notify=False),
-                "operating_date": operating_date,
-                "result_id": result_id,
-                "evidence_generation": evidence_generation,
-                "next_due_at": _declared_next_due(current),
-                "evidence_cutoff": str(current.get("evidence_cutoff") or "")}
-    delivered_owner_plan_fingerprint = _delivered_owner_plan_fingerprint(delivered)
-    if (_exact_predecessor_binding(delivered, owner_user_id, chat_id, operating_date)
-            and delivered_owner_plan_fingerprint
-            and delivered_owner_plan_fingerprint == current_owner_plan_fingerprint):
-        return {**_result("rootline_reassessment_unchanged", material, notify=False),
-                "operating_date": operating_date,
-                "result_id": result_id,
-                "evidence_generation": evidence_generation,
-                "next_due_at": _declared_next_due(current),
-                "evidence_cutoff": str(current.get("evidence_cutoff") or "")}
-    if (_exact_predecessor_binding(delivered, owner_user_id, chat_id, operating_date)
-            and current_exceptions == _delivered_execution_exceptions(delivered)
-            and _legacy_volatile_owner_plan_matches(
-                delivered, current_answer, current_owner_plan_reassessment)):
-        return {**_result("rootline_reassessment_unchanged", material, notify=False),
-                "operating_date": operating_date,
-                "result_id": result_id,
-                "evidence_generation": evidence_generation,
-                "next_due_at": _declared_next_due(current),
-                "evidence_cutoff": str(current.get("evidence_cutoff") or "")}
+            "operating_date": operating_date, "result_id": result_id,
+            "evidence_generation": evidence_generation, "next_due_at": _declared_next_due(current),
+            "evidence_cutoff": str(current.get("evidence_cutoff") or ""),
+            "unresolved_delivery_identities": unresolved_ids}
+    legacy_identity = "OOM-ROOTLINE-REASSESS-" + hashlib.sha256(
+        f"{owner_user_id}|{chat_id}|{material}".encode()).hexdigest()[:24].upper()
     legacy = state_store("load_identity", legacy_identity, None) or {}
-    legacy_state = str(legacy.get("delivery_state") or "")
     if legacy and str(legacy.get("operating_date") or "") == operating_date:
-        identity = legacy_identity
-    elif legacy_state in {"pending", "ambiguous"}:
+        if legacy.get("delivery_state") == "delivered":
+            return _result("rootline_reassessment_replayed_noop", material, notify=False)
         return _contained("rootline_reassessment_legacy_delivery_unresolved")
+    if legacy.get("delivery_state") in {"pending", "ambiguous"}:
+        return _contained("rootline_reassessment_legacy_delivery_unresolved")
+    # Evidence generation is observation identity, not a reason to resend.
+    # A confirmed predecessor distinguishes a genuinely recurring incident.
+    predecessor = str(delivered.get("identity") or "") if bound else ""
+    binding = "|".join(("notice105", owner_user_id, chat_id, operating_date, language,
+                        kind, schedule_fingerprint, check_state, predecessor))
+    identity = "OOM-ROOTLINE-REASSESS-" + hashlib.sha256(binding.encode()).hexdigest()[:24].upper()
     packet = {"identity": identity, "owner_user_id": owner_user_id, "chat_id": chat_id,
-              "trigger": trigger, "material_digest": material,
-              "result_id": str(current.get("result_id") or ""),
-              "operating_date": operating_date,
-              "evidence_generation": str(current.get("generation") or current.get("evidence_cutoff") or ""),
-              "evidence_cutoff": str(current.get("evidence_cutoff") or ""),
-              "next_reassessment_at": _declared_next_due(current),
-              "zones": _typed_zone_projection(current),
-              "answer": current_answer,
-              "owner_plan_fingerprint_version": OWNER_PLAN_FINGERPRINT_VERSION,
-              "owner_plan_fingerprint": current_owner_plan_fingerprint,
-              "owner_plan_reassessment": current_owner_plan_reassessment,
-              "delivery_state": "pending"}
+        "trigger": trigger, "material_digest": material, "result_id": result_id,
+        "operating_date": operating_date, "evidence_generation": evidence_generation,
+        "evidence_cutoff": str(current.get("evidence_cutoff") or ""),
+        "next_reassessment_at": _declared_next_due(current),
+        "zones": _typed_zone_projection(current), "answer": answer,
+        "owner_plan_fingerprint_version": OWNER_PLAN_FINGERPRINT_VERSION,
+        "owner_plan_fingerprint": _owner_plan_fingerprint(answer, reassessment, exceptions),
+        "owner_plan_reassessment": reassessment,
+        "owner_schedule_version": "rootline_owner_schedule.v1",
+        "owner_schedule_answer": schedule_answer,
+        "owner_schedule_fingerprint": schedule_fingerprint,
+        "schedule_material_digest": rootline_schedule_material_digest(current),
+        "notification_kind": kind, "control_check_state": check_state,
+        "control_check_evidence": dict(current.get("control_check") or {}),
+        "language": language, "confirmed_predecessor_identity": predecessor,
+        "unresolved_predecessor_identities": unresolved_ids, "delivery_state": "pending"}
     recorded = state_store("claim_pending", identity, packet)
     if not isinstance(recorded, Mapping) or recorded.get("success") is not True:
         return _contained("rootline_reassessment_persistence_unproven")
     existing = state_store("load_identity", identity, None) or packet
-    if (any(str(existing.get(key) or "") != str(packet.get(key) or "")
-            for key in ("owner_user_id", "chat_id", "material_digest"))
-            or (str(existing.get("operating_date") or "")
-                and str(existing.get("operating_date")) != operating_date)):
+    if any(str(existing.get(key) or "") != str(packet.get(key) or "")
+            for key in ("owner_user_id", "chat_id", "material_digest", "operating_date",
+                        "answer", "notification_kind", "language")):
         return _contained("rootline_reassessment_binding_conflict")
-    delivery_state = str(existing.get("delivery_state") or "pending")
-    if delivery_state == "delivered":
+    if existing.get("delivery_state") == "delivered":
         return _result("rootline_reassessment_replayed_noop", material, notify=False)
-    if delivery_state == "ambiguous":
+    if existing.get("delivery_state") == "ambiguous":
         return _contained("rootline_reassessment_delivery_ambiguous")
-    status = "rootline_reassessment_changed" if recorded.get("created") is not False else "rootline_reassessment_delivery_pending"
-    return {**_result(status, material, notify=True), "notification_identity": identity,
-            "operating_date": operating_date,
-            "result_id": packet["result_id"],
-            "evidence_generation": packet["evidence_generation"],
-            "next_due_at": _declared_next_due(current),
-            "evidence_cutoff": str(current.get("evidence_cutoff") or ""),
-            "answer": packet["answer"]}
+    return {**_pending_result(existing, unresolved_ids=unresolved_ids),
+        "status": "rootline_reassessment_changed" if recorded.get("created") is not False
+                  else "rootline_reassessment_delivery_pending"}
+
+
+# Only these exact historical composer lines are normalized for v4 migration.
+# New schedule packets are rendered from typed source with generic check state
+# separated; no safety/owner/availability/zone text is removed.
+_CONTROL_CHECK_LINES = frozenset((
+    "⏳ The latest equipment check is unconfirmed; ROOTLINE will check again automatically.",
+    "⏳ Die jongste toerustingkontrole is nog onbevestig; ROOTLINE kontroleer weer outomaties.",
+))
+
+
+def _packet_check_state(packet):
+    state = packet.get("control_check_state")
+    if state in {"confirmed", "unconfirmed", "unknown"}:
+        return state
+    return "unconfirmed" if any(line.strip() in _CONTROL_CHECK_LINES
+        for line in str(packet.get("answer") or "").splitlines()) else "unknown"
+
+
+def _current_check_state(current, *, now=None):
+    if current.get("control_observation") in {"unverified", "deadline_deferred"}:
+        return "unconfirmed"
+    proof = current.get("control_check")
+    if (not isinstance(proof, Mapping) or proof.get("contract_version") != "rootline_control_check.v1"
+            or proof.get("source") != "scheduled_rootline_supervision"
+            or proof.get("success") is not True or not str(proof.get("status") or "")
+            or not str(current.get("result_id") or "")
+            or str(proof.get("result_id") or "") != str(current.get("result_id") or "")):
+        return "unknown"
+    try:
+        at = datetime.fromisoformat(str(proof.get("observed_at") or "").replace("Z", "+00:00"))
+        clock = now or datetime.now(timezone.utc)
+        if at.tzinfo is None or clock.tzinfo is None or not 0 <= (clock-at).total_seconds() <= 300:
+            return "unknown"
+    except (TypeError, ValueError):
+        return "unknown"
+    return "confirmed"
+
+
+def _packet_schedule_answer(packet):
+    if not isinstance(packet, Mapping):
+        return ""
+    answer = str(packet.get("owner_schedule_answer") or "")
+    if packet.get("owner_schedule_version") != "rootline_owner_schedule.v1":
+        lines = str(packet.get("answer") or "").splitlines()
+        neutral = []
+        skip_blank = False
+        for line in lines:
+            if line.strip() in _CONTROL_CHECK_LINES:
+                skip_blank = True
+                continue
+            if skip_blank and not line.strip():
+                skip_blank = False
+                continue
+            skip_blank = False
+            neutral.append(line)
+        answer = "\n".join(neutral)
+    return answer
+
+
+def _packet_schedule_fingerprint(packet):
+    answer = _packet_schedule_answer(packet)
+    if not answer:
+        return ""
+    reassessment = packet.get("owner_plan_reassessment")
+    if not isinstance(reassessment, Mapping):
+        reassessment = _owner_plan_reassessment({"trigger": packet.get("trigger"),
+                                                "at": packet.get("next_reassessment_at")})
+    return _owner_plan_fingerprint(answer, reassessment, _delivered_execution_exceptions(packet))
+
+
+def _control_check_notice(kind, *, language):
+    from modules.oom_sakkie.rootline_activity_presentation import IRRIGATION_URL
+    if language == "af":
+        text = ("⏳ <b>ROOTLINE · Toerustingkontrole onbevestig</b>\n"
+                "Die waterprogram het nie verander nie. ROOTLINE kontroleer weer outomaties."
+                if kind == "control_incident" else
+                "✓ <b>ROOTLINE · Outomatiese kontrole voltooi</b>\n"
+                "Die jongste toerustingkontrole het geslaag. Die waterprogram het nie verander nie. "
+                "Dit bevestig nie dat toerusting aangeskakel of afgeskakel het nie.")
+        return text + f'\n<a href="{IRRIGATION_URL}">Huidige plan en uitsonderings</a>'
+    text = ("⏳ <b>ROOTLINE · Equipment check unconfirmed</b>\n"
+            "The watering schedule is unchanged. ROOTLINE will check again automatically."
+            if kind == "control_incident" else
+            "✓ <b>ROOTLINE · Automatic check completed</b>\n"
+            "The latest equipment check completed successfully. The watering schedule is unchanged. "
+            "This does not confirm equipment ON or OFF.")
+    return text + f'\n<a href="{IRRIGATION_URL}">Current plan and exceptions</a>'
+
+
+def _unresolved_binding(packet, owner, chat):
+    return (isinstance(packet, Mapping) and isinstance(packet.get("identity"), str)
+        and bool(packet["identity"]) and str(packet.get("owner_user_id") or "") == owner
+        and str(packet.get("chat_id") or "") == chat
+        and packet.get("delivery_state") in {"pending", "ambiguous"})
+
+
+def _pending_result(packet, *, unresolved_ids):
+    if not str(packet.get("answer") or "") or not str(packet.get("material_digest") or ""):
+        return _contained("rootline_reassessment_pending_packet_unbound")
+    return {**_result("rootline_reassessment_delivery_pending", packet["material_digest"], notify=True),
+        "notification_identity": packet["identity"],
+        "operating_date": str(packet.get("operating_date") or ""),
+        "result_id": str(packet.get("result_id") or ""),
+        "evidence_generation": str(packet.get("evidence_generation") or ""),
+        "next_due_at": str(packet.get("next_reassessment_at") or ""),
+        "evidence_cutoff": str(packet.get("evidence_cutoff") or ""),
+        "notification_kind": str(packet.get("notification_kind") or "plan"),
+        "unresolved_delivery_identities": unresolved_ids, "answer": packet["answer"]}
 
 
 def record_reassessment_delivery(*, identity: str, owner_user_id: str, chat_id: str,

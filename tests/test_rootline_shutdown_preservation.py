@@ -265,6 +265,7 @@ def test_late_off_warning_is_not_duration_or_delivered_volume_claim(language):
 def memory():
     rows={}
     def store(action,identity,payload):
+        if action=="load_unresolved":return {"complete":True,"packets":[v for v in rows.values() if v.get("delivery_state") in {"pending","ambiguous"}]}
         if action=="load_identity":return rows.get(identity)
         if action=="load_delivered":return next((v for v in reversed(list(rows.values())) if v.get("delivery_state")=="delivered"),None)
         if action in {"record_observation","claim_pending"}:

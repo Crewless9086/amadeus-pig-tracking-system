@@ -1,5 +1,17 @@
 # Vault Brain Changelog
 
+## 2026-12-05 - Truthful ROOTLINE plan and configured injection programme
+
+Owner-approved presentation distinguishes target met, not due, scheduled later,
+blocked, running and completed work from canonical eligibility and execution.
+Keep unconfirmed shutdown visible and configured600-second/two-per-hour
+injections separate from active immutable execution. Intermittent warnings
+must not resend an unchanged full plan; real exceptions remain visible.
+This documents the approved correction and does not establish deployed behavior,
+watering completion, mixing or injection acceptance. Existing targets,
+settings, holds, shutdown duties and authority remain unchanged.
+
+
 ## 2026-12-01 - Reuse working Home Assistant control with typed reports
 
 Owner directs the existing HA switch/add-on command path with fresh matching

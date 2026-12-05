@@ -119,20 +119,22 @@
   function renderPlanOverview() {
     const rows=state.rows;const unavailable=!!state.failures.plan;
     const labels={running:'Running · ON accepted',completed:'Done',stopped:'Stopped',pending:'Waiting',unknown:'Status unknown',unavailable:'Status unavailable'};
-    const counts={running:0,completed:0,pending:0,stopped:0,unknown:0,unavailable:0,skipped:0};
+    const counts={running:0,completed:0,pending:0,stopped:0,unknown:0,unavailable:0,skipped:0,not_due_today:0,target_met:0,scheduled_later:0,due_blocked:0,due_now_pending_final_checks:0,requested:0,authorized:0,stop_pending:0};
     el('plan-journey').replaceChildren(...rows.map((row,index)=>{
       const evidence=runEvidence(row);const status=unavailable?'unavailable':Object.hasOwn(labels,evidence.run_status)?evidence.run_status:'unknown';
-      if(row.skip)counts.skipped++;if(Object.hasOwn(counts,status)&&!(row.skip&&status==='pending'))counts[status]++;
+      const currentStatus=unavailable?'unavailable':evidence.plan_status?.state||status;
+      if(row.skip)counts.skipped++;if(Object.hasOwn(counts,currentStatus)&&!row.skip)counts[currentStatus]++;
       const card=button('',()=>openDevice(row.device_id),'rl-run-card');card.dataset.status=status;
       card.setAttribute('aria-label','Open '+row.name+' run details');
       const top=node('span',undefined,'rl-run-top');top.append(node('span',String(index+1).padStart(2,'0'),'rl-run-number'),node('span',row.name,'rl-run-name'));
-      const badge=node('span',evidence.run_status_label&&!unavailable?evidence.run_status_label:labels[status],'rl-run-status');
+      const badge=node('span',!unavailable?(evidence.plan_status_label||evidence.run_status_label||labels[status]):labels[status],'rl-run-status');
       card.append(top,badge,node('span',row.skip?'Skipped in today’s plan':display(row.duration_minutes)+' minutes planned','rl-small'));
-      card.append(node('span',state.planDirty?'Draft · timing checked on review':row.start_at&&row.end_at?at(row.start_at,true)+' – '+at(row.end_at,true):'Window unavailable','rl-small rl-muted'));
+      const due=evidence.plan_status?.state;
+      card.append(node('span',state.planDirty?'Draft · timing checked on review':due==='scheduled_later'&&evidence.plan_status.start_at?'Scheduled '+at(evidence.plan_status.start_at,true)+' · subject to fresh checks':due==='due_now_pending_final_checks'?'Awaiting final checks':'Saved timing can be edited below','rl-small rl-muted'));
       card.append(node('span',unavailable?'Refresh to read current run evidence':evidence.run_observed_at?'Recorded '+at(evidence.run_observed_at):evidence.run_reason||'Current run evidence unavailable','rl-small rl-muted'),node('span','Details →','rl-run-link'));
       return card;
     }));
-    el('plan-progress').textContent=!rows.length?'Today’s run status is not available.':unavailable?'Current plan could not be refreshed.':counts.completed+' done · '+counts.running+' running · '+counts.pending+' waiting'+(counts.skipped?' · '+counts.skipped+' skipped in plan':'')+(counts.stopped?' · '+counts.stopped+' stopped':'')+((counts.unknown+counts.unavailable)?' · '+(counts.unknown+counts.unavailable)+' unknown':'');
+    el('plan-progress').textContent=!rows.length?'Today’s run status is not available.':unavailable?'Current plan could not be refreshed.':counts.completed+' done · '+counts.running+' running · '+counts.not_due_today+' not due today · '+counts.target_met+' targets met · '+counts.scheduled_later+' scheduled later · '+counts.due_blocked+' waiting on conditions · '+(counts.pending+counts.due_now_pending_final_checks+counts.requested+counts.authorized)+' awaiting checks or controller'+(counts.stop_pending?' · '+counts.stop_pending+' stops pending':'')+(counts.skipped?' · '+counts.skipped+' skipped in plan':'')+(counts.stopped?' · '+counts.stopped+' stopped':'')+((counts.unknown+counts.unavailable)?' · '+(counts.unknown+counts.unavailable)+' unknown':'');
   }
   function renderPlan() {
     renderPlanOverview();
@@ -145,11 +147,11 @@
       const tr=document.createElement('tr');tr.dataset.skipped=String(row.skip===true);const editable=canEdit&&row.editable===true;
       const order=document.createElement('td');const wrap=node('div',undefined,'rl-order');
       [['↑',-1],['↓',1]].forEach(([label,delta])=>{const b=button(label,()=>{const j=i+delta;[state.rows[i],state.rows[j]]=[state.rows[j],state.rows[i]];state.rows.forEach((r,k)=>r.order=k+1);markPlanDirty();renderPlan();});b.disabled=!editable||i+delta<0||i+delta>=state.rows.length||state.rows[i+delta]?.editable!==true;b.setAttribute('aria-label','Move '+row.name+(delta<0?' earlier':' later'));wrap.append(b);});order.append(wrap);
-      const window=node('td',row.skip?'Skipped':state.planDirty?'Rechecked on review':row.start_at&&row.end_at?at(row.start_at,true)+' – '+at(row.end_at,true):'When eligible','rl-window');
+      const window=node('td',row.skip?'Skipped':state.planDirty?'Rechecked on review':row.start_at&&row.end_at?'Saved plan '+at(row.start_at,true)+' – '+at(row.end_at,true):'When eligible','rl-window');
       const duration=document.createElement('td');const number=document.createElement('input');number.type='number';number.min='1';number.step='1';if(known(row.maximum_duration_minutes))number.max=row.maximum_duration_minutes;number.value=known(row.duration_minutes)?row.duration_minutes:'';number.disabled=!editable;number.required=true;number.className='rl-duration';number.setAttribute('aria-label',row.name+' duration in minutes');number.oninput=()=>{row.duration_minutes=number.value===''?null:Number(number.value);markPlanDirty();};duration.append(number);
       const priority=document.createElement('td');const select=document.createElement('select');select.disabled=!editable;select.setAttribute('aria-label',row.name+' priority');if(!known(row.priority)){const option=node('option','Unavailable');option.value='';option.disabled=true;select.append(option);}['high','normal','low'].forEach(value=>{const option=node('option',human(value));option.value=value;select.append(option);});select.value=row.priority||'';select.onchange=()=>{row.priority=select.value;markPlanDirty();};priority.append(select);
       const reason=document.createElement('td');const input=document.createElement('input');input.className='rl-reason';input.maxLength=500;input.value=row.reason||'';input.disabled=!editable;input.required=true;input.setAttribute('aria-label',row.name+' reason');input.oninput=()=>{row.reason=input.value;markPlanDirty();};reason.append(input);
-      const today=document.createElement('td');const skip=button(row.skip?'Include':'Skip',()=>{row.skip=!row.skip;markPlanDirty();renderPlan();});skip.disabled=!editable;skip.setAttribute('aria-label',(row.skip?'Include ':'Skip ')+row.name+' today');today.append(skip);const camp=node('td',undefined,'rl-plan-camp');camp.append(node('span',row.name));const evidence=runEvidence(row);const status=state.failures.plan?'unavailable':evidence.run_status||'unknown';const badge=node('span',state.failures.plan?'Status unavailable':evidence.run_status_label||'Status unknown','rl-run-status');badge.dataset.status=status;camp.append(badge);tr.append(order,camp,window,duration,priority,reason,today);return tr;
+      const today=document.createElement('td');const skip=button(row.skip?'Include':'Skip',()=>{row.skip=!row.skip;markPlanDirty();renderPlan();});skip.disabled=!editable;skip.setAttribute('aria-label',(row.skip?'Include ':'Skip ')+row.name+' today');today.append(skip);const camp=node('td',undefined,'rl-plan-camp');camp.append(node('span',row.name));const evidence=runEvidence(row);const status=state.failures.plan?'unavailable':evidence.run_status||'unknown';const badge=node('span',state.failures.plan?'Status unavailable':evidence.plan_status_label||evidence.run_status_label||'Status unknown','rl-run-status');badge.dataset.status=status;camp.append(badge);tr.append(order,camp,window,duration,priority,reason,today);return tr;
     }));
     const included=state.rows.filter(r=>!r.skip);el('plan-total').textContent=(included.every(r=>Number.isFinite(r.duration_minutes))?included.reduce((sum,r)=>sum+r.duration_minutes,0)+' planned camp minutes':'Planned duration unavailable')+' · actual starts depend on availability';
   }

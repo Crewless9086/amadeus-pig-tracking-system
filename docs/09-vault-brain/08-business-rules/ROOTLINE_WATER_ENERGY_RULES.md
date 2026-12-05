@@ -1,5 +1,35 @@
 # ROOTLINE Water And Energy Rules
 
+## Owner-directed truthful watering status and material notices — 5 December 2026
+
+The owner approved aligning the application and Telegram plan with actual
+execution eligibility. Distinguish a satisfied weekly target, no watering due
+today with a remaining weekly allocation, due work scheduled for later, due
+work blocked by a current condition, and verified running/completed work.
+Remaining weekly allocation alone does not establish that watering is due today.
+Do not present a start time for non-due work or a confident start promise for
+blocked work. A valid future scheduled slot is not itself an equipment fault.
+Use the existing canonical obligation, current eligibility and execution records;
+this presentation correction does not change watering targets or safety policy.
+
+Send one daily status through the existing owner channel, then useful actual
+schedule changes, verified starts/stops and meaningful exceptions. Intermittent
+equipment-check warnings and recoveries must not repeatedly resend an unchanged
+watering schedule. Keep real unresolved shutdown and safety exceptions visible,
+with their existing ownership, delivery deduplication and ambiguity safeguards.
+Fertilizer readiness and its configured programme must remain distinct from
+water-only irrigation eligibility. This records approved behavior, not proof of
+implementation, deployment or successful equipment operation.
+
+The current owner-requested verification is two ten-minute injections. Display
+the effective saved programme, including its configured camps and injections
+per60minutes; do not fall back to the historical120-second presentation when
+the effective owner setting is600seconds. Show configured next-run settings
+separately from an active execution's immutable pinned programme. A setting
+does not prove that a pulse ran, and a new setting never resizes an existing
+or uncertain command duty. Preserve the existing parent, preflow, spacing,
+flush, shared-pump and shutdown checks.
+
 ## Owner-directed controller recovery and truthful shutdown - 27 November 2026
 
 The owner requested the shared repair after a mixer remained running following
