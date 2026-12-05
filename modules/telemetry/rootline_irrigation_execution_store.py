@@ -2821,7 +2821,7 @@ def _auxiliary_containment_state(cursor, auxiliary_id):
                 resolved = row
     if pending and auxiliary_id in {"FERTILIZER-MIXER-CH2", "FERTILIZER-INJECTION-CH1"}:
         from modules.telemetry.rootline_mixer_reservations import (
-            closed_no_send_command_session, closed_recovered_command_session)
+            closed_no_send_command_session, closed_recovered_command_session, closed_unknown_interrupted_session)
         cursor.execute("select clock_timestamp()")
         now = cursor.fetchone()[0]
         histories = {}
@@ -2833,6 +2833,7 @@ def _auxiliary_containment_state(cursor, auxiliary_id):
                 rows = _managed_edge_rows(cursor, execution_id)
                 closed = (closed_no_send_command_session(rows, now=now)
                     or closed_recovered_command_session(rows, now=now)
+                    or closed_unknown_interrupted_session(rows, now=now)
                     if auxiliary_id == "FERTILIZER-MIXER-CH2" else None)
                 local = next((r for r in rows if r.get("terminal_contract") in {"rootline_local_mixer_no_dispatch.v1", "rootline_backend_auxiliary_no_send.v1"} and _verified_not_dispatched(r, rows)), None)
                 histories[execution_id] = (rows, closed or ({"terminal":local} if local else None))

@@ -765,3 +765,296 @@ def test_task_label_uses_real_command_accounting_without_physical_credit(last_el
     else:
         assert task["command_shortfall_seconds_today"] == 1
     assert rows == original
+
+# Final OFF after an attempted ambiguous ON is closure, never accepted mixing.
+UNKNOWN_CAPTURE = json.loads((Path(__file__).parent/'fixtures/rootline_mixer_closed_unknown.json').read_text())
+UNKNOWN_NOW = datetime.fromisoformat(UNKNOWN_CAPTURE['observed_at'])
+
+
+def unknown_chain(*, at=NOW-timedelta(seconds=700), duration=41, exposure=362,
+                  attempts=2, earlier_outcomes=False, session=None, identity='SYNTHETIC-UNKNOWN'):
+    claim = chain(at=at,duration=duration,session=session,identity=identity)[0]
+    on = {'status':'provider_outcome_ambiguous','provider':'home_assistant',
+        'accepted_unambiguous':False,'provider_command_attempted':True,
+        'command_attempted_at':(at+timedelta(seconds=1)).isoformat()}
+    rows = [claim,event('claim_auxiliary_dispatch',mixer._body(claim)),
+        event('record_auxiliary_on_outcome',{**mixer._body(claim),'on_attempts':1,'on_outcome':on})]
+    for attempt in range(1,attempts+1):
+        stamp = at+timedelta(seconds=2+attempt)
+        barrier = {'execution_id':identity,'attempt':attempt,'shutdown_retry_contract':'rootline_controller_shutdown.v1',
+            'shutdown_attempt_claimed_at':stamp.isoformat()}
+        rows.append(event('claim_auxiliary_off_attempt',barrier))
+        if attempt==attempts:
+            off = receipt(claim,'OFF',at=at+timedelta(seconds=exposure),attempt=attempt)
+            rows.append(event('record_auxiliary_off_outcome',{**barrier,'outcome':off}))
+        elif earlier_outcomes:
+            rows.append(event('record_auxiliary_off_outcome',{**barrier,'outcome':{'status':'provider_outcome_ambiguous',
+                'accepted_unambiguous':False,'provider_command_attempted':True,'command_attempted_at':stamp.isoformat()}}))
+        if attempt==1 and attempts>1:
+            rows.append(event('contain_auxiliary_device',{**claim,'state':'claimed_recovery_required',
+                'reason':'off_command_failed_or_unknown','shutdown_verified':False,'command_duty_closed':False}))
+    terminal = ca.terminal(claim,off,now=at+timedelta(seconds=exposure-1),reason='interrupted_start_or_invalid_deadline')
+    terminal.update(command_program_completed=False,control_completed=False,physical_outcome='Unknown',
+        fertilizer_delivery_verified=False,accounted_mixing_seconds=0,command_accounted_mixing_seconds=0)
+    rows.append(event('record_auxiliary_completed',terminal))
+    return rows
+
+
+def rehash_unknown(rows):
+    claim = next((r for r in rows if r['action']=='claim_auxiliary_before_on'),None)
+    result = []
+    for row in rows:
+        action = row['action']; body = mixer._body(row)
+        if action in {'contain_auxiliary_device','record_auxiliary_completed'} and claim:
+            body.update(action=claim['action'],event_id=store._event_id(claim['action'],mixer._body(claim)))
+        result.append(event(action,body))
+    return result
+
+
+def test_saved_closed_unknown_child_charges_shared_root_excess_without_credit_or_refund():
+    history = deepcopy(UNKNOWN_CAPTURE['history']); original = deepcopy(history)
+    target = [r for r in history if r.get('execution_id')==UNKNOWN_CAPTURE['unknown_execution_id']]
+    closure = mixer.closed_unknown_interrupted_session(target,now=UNKNOWN_NOW)
+    assert closure['uncertain_microseconds']==362_422_205
+    assert ca.duty_closed(closure['terminal']) and ca.terminal_matches_rows(closure['terminal'],target)
+    assert ca.command_seconds(closure['terminal'])==0
+    assert mixer.closed_command_session(target,now=UNKNOWN_NOW) is None
+    assert mixer.closed_no_send_command_session(target,now=UNKNOWN_NOW) is None
+    result = mixing_daily_accounting(history,now=UNKNOWN_NOW)
+    assert result['history_valid'] and result['session_history_valid']
+    assert result['command_accounted_microseconds']==1_239_682_406
+    assert result['command_shortfall_microseconds']==560_317_594
+    assert result['session_reserved_microseconds']==1_602_104_611
+    assert result['session_count']==3 and result['known_residual_microseconds']==0
+    assert result['mixer_session']['kind']=='reservation'
+    assert result['mixer_session']['maximum_duration_seconds']==197
+    assert result['mixer_session']['root_execution_id'] is None
+    assert result['physical_outcome']=='Unknown' and not result['premix_command_accepted']
+    assert mixing_daily_accounting(history,now=UNKNOWN_NOW)==result and history==original
+    later = mixing_daily_accounting(history,now=UNKNOWN_NOW+timedelta(days=1))
+    assert later['session_history_valid'] and later['session_count']==0
+    assert later['session_reserved_microseconds']==0 and later['mixer_session']['session_number']==1
+
+
+@pytest.mark.parametrize('attempts',[1,2,3,15])
+@pytest.mark.parametrize('earlier_outcomes',[False,True])
+def test_closed_unknown_missing_earlier_off_outcomes_or_canonical_unknown_outcomes(attempts,earlier_outcomes):
+    rows = unknown_chain(attempts=attempts,earlier_outcomes=earlier_outcomes)
+    before = deepcopy(rows)
+    result = mixer.project_mixer_sessions(rows,now=NOW)
+    assert result['session_history_valid'] and result['session_count']==1
+    assert result['session_reserved_microseconds']==362_000_000
+    assert result['command_accounted_microseconds']==result['known_residual_microseconds']==0
+    assert result['mixer_session']['kind']=='reservation' and rows==before
+
+
+@pytest.mark.parametrize('action',['claim_auxiliary_before_on','claim_auxiliary_dispatch','record_auxiliary_on_outcome',
+    'claim_auxiliary_off_attempt','record_auxiliary_off_outcome','record_auxiliary_completed'])
+@pytest.mark.parametrize('defect',['missing','duplicate','forged','reordered'])
+def test_closed_unknown_requires_every_unique_ordered_canonical_edge(action,defect):
+    rows=unknown_chain(); selected=next(r for r in rows if r['action']==action)
+    if defect=='missing':rows.remove(selected)
+    elif defect=='duplicate':rows.append(deepcopy(selected))
+    elif defect=='forged':selected['event_id']='FORGED'
+    else:rows.remove(selected);rows.insert(0,selected) if action!='claim_auxiliary_before_on' else rows.append(selected)
+    assert mixer.closed_unknown_interrupted_session(rows,now=NOW) is None
+    result=mixer.project_mixer_sessions(rows,now=NOW)
+    assert not result['session_history_valid'] and result['mixer_session'] is None
+
+
+@pytest.mark.parametrize('defect',['active','accepted_on','not_attempted','on_too_late','on_foreign_target',
+    'manual_hold','manual_flag','wrong_hold_hash','late_hold','duplicate_hold','wrong_terminal_reason',
+    'terminal_credit','terminal_numeric_false','on_bool_attempts','barrier_bool_attempt','changed_dispatch',
+    'missing_retry','outcome_wrong_attempt','outcome_before_barrier','future_off','off_foreign_target',
+    'unconfirmed_off','accepted_earlier_off','outcome_foreign_identity','extra_on','trailing_obligation'])
+def test_closed_unknown_semantic_adversaries_with_recomputed_event_hashes(defect):
+    rows=unknown_chain(earlier_outcomes=True);claim=rows[0];on=rows[2]
+    hold=next(r for r in rows if r['action']=='contain_auxiliary_device')
+    barriers=[r for r in rows if r['action']=='claim_auxiliary_off_attempt']
+    outcomes=[r for r in rows if r['action']=='record_auxiliary_off_outcome'];terminal=rows[-1]
+    if defect=='active':rows.insert(3,event('mark_auxiliary_active',{**mixer._body(claim),'state':'Active'}))
+    elif defect=='accepted_on':on['on_outcome']['accepted_unambiguous']=True
+    elif defect=='not_attempted':on['on_outcome']['provider_command_attempted']=False
+    elif defect=='on_too_late':on['on_outcome']['command_attempted_at']=claim['primary_stop_deadline']
+    elif defect=='on_foreign_target':on['on_outcome']['device_id']='OTHER'
+    elif defect=='manual_hold':hold['reason']='manual_off'
+    elif defect=='manual_flag':hold['manual_isolation_active']=True
+    elif defect=='wrong_hold_hash':hold['event_id']='FORGED'
+    elif defect=='late_hold':rows.remove(hold);rows.append(hold)
+    elif defect=='duplicate_hold':rows.insert(5,deepcopy(hold))
+    elif defect=='wrong_terminal_reason':terminal['reason']='primary_deadline_reached'
+    elif defect=='terminal_credit':terminal['command_accounted_mixing_seconds']=41
+    elif defect=='terminal_numeric_false':terminal['control_completed']=0
+    elif defect=='on_bool_attempts':on['on_attempts']=True
+    elif defect=='barrier_bool_attempt':barriers[0]['attempt']=True
+    elif defect=='changed_dispatch':rows[1]['maximum_duration_seconds']=42
+    elif defect=='missing_retry':rows.remove(barriers[0]);rows.remove(outcomes[0])
+    elif defect=='outcome_wrong_attempt':outcomes[-1]['attempt']=3
+    elif defect=='outcome_before_barrier':rows.remove(outcomes[-1]);rows.insert(3,outcomes[-1])
+    elif defect=='future_off':outcomes[-1]['outcome']['accepted_at']=(NOW+timedelta(seconds=1)).isoformat()
+    elif defect=='off_foreign_target':outcomes[-1]['outcome']['device_id']='OTHER'
+    elif defect=='unconfirmed_off':outcomes[-1]['outcome'].pop('controller_acceptance')
+    elif defect=='accepted_earlier_off':outcomes[0]['outcome']['accepted_unambiguous']=True
+    elif defect=='outcome_foreign_identity':outcomes[-1]['execution_id']='OTHER'
+    elif defect=='extra_on':rows.append(deepcopy(on))
+    else:rows.append(event('claim_auxiliary_off_attempt',{**mixer._body(barriers[-1]),'attempt':3}))
+    if defect!='wrong_hold_hash':rows=rehash_unknown(rows)
+    original=deepcopy(rows)
+    assert mixer.closed_unknown_interrupted_session(rows,now=NOW) is None
+    result=mixer.project_mixer_sessions(rows,now=NOW)
+    assert not result['session_history_valid'] and result['mixer_session'] is None and rows==original
+
+
+@pytest.mark.parametrize('exposure',[1_799,1_800,1_801,3_600])
+def test_closed_unknown_same_day_ceiling_cannot_be_waived_by_off(exposure):
+    at=NOW-timedelta(seconds=4_000)
+    rows=unknown_chain(at=at,duration=41,exposure=exposure)
+    result=mixer.project_mixer_sessions(rows,now=NOW)
+    assert result['session_history_valid'] and result['session_reserved_microseconds']==exposure*1_000_000
+    assert result['mixer_session'] is None  # <=1 second spare is below managed start window.
+    assert result['command_accounted_microseconds']==0
+
+
+def test_closed_unknown_cross_midnight_charges_only_current_overlap_and_later_clears():
+    at=datetime.fromisoformat('2026-12-05T21:59:30+00:00')
+    rows=unknown_chain(at=at,duration=30,exposure=50)
+    result=mixer.project_mixer_sessions(rows,now=at+timedelta(seconds=60))
+    assert result['session_history_valid'] and result['session_reserved_microseconds']==20_000_000
+    assert result['session_count']==1 and result['command_accounted_microseconds']==0
+    assert result['known_residual_microseconds']==0
+    assert result['mixer_session']['remaining_microseconds']==1_780_000_000
+    later=mixer.project_mixer_sessions(rows,now=at+timedelta(days=2))
+    assert later['session_history_valid'] and later['session_reserved_microseconds']==0
+    assert later['session_count']==0
+    assert not mixer.project_mixer_sessions(rows,now=at+timedelta(seconds=25))['session_history_valid']
+
+
+def test_closed_unknown_consumes_six_session_limit_and_cannot_reuse_burned_child():
+    at=NOW-timedelta(seconds=2_000);rows=[]
+    for index in range(6):
+        proposal=mixer.project_mixer_sessions(rows,now=at)['mixer_session']
+        rows.extend(unknown_chain(at=at,duration=41,exposure=42,attempts=1,session=proposal,identity='UNKNOWN-'+str(index)))
+        at+=timedelta(seconds=50)
+    result=mixer.project_mixer_sessions(rows,now=NOW)
+    assert result['session_history_valid'] and result['session_count']==6
+    assert result['mixer_session'] is None and result['session_reserved_microseconds']==252_000_000
+    history=deepcopy(UNKNOWN_CAPTURE['history'])
+    burned=next(r['mixer_session'] for r in history if r.get('execution_id')==UNKNOWN_CAPTURE['unknown_execution_id'] and r['action']=='claim_auxiliary_before_on')
+    history.extend(chain(at=UNKNOWN_NOW,duration=41,session=burned,identity='REPLAY-BURNED-ROOT'))
+    blocked=mixer.project_mixer_sessions(history,now=UNKNOWN_NOW+timedelta(seconds=50))
+    assert not blocked['session_history_valid'] and blocked['mixer_session'] is None
+
+
+@pytest.mark.parametrize('defect',['transition','notification_identity','inherited_hash','terminal_field','foreign_execution'])
+def test_closed_unknown_saved_notification_must_link_exact_terminal(defect):
+    rows=[deepcopy(r) for r in UNKNOWN_CAPTURE['history'] if r.get('execution_id')==UNKNOWN_CAPTURE['unknown_execution_id']]
+    notification=rows[-1]
+    if defect=='transition':notification['transition_event_id']='OTHER'
+    elif defect=='notification_identity':notification['notification_identity']='OTHER:Completed'
+    elif defect=='inherited_hash':notification['event_id']='FORGED'
+    elif defect=='terminal_field':notification['physical_outcome']='Verified'
+    else:notification['execution_id']='OTHER'
+    assert mixer.closed_unknown_interrupted_session(rows,now=UNKNOWN_NOW) is None
+
+
+@pytest.mark.parametrize('defect',['manual_numeric_zero','manual_string','manual_null','carried_old_off',
+    'hidden_claim_on','hold_numeric_false','hold_float_attempts'])
+def test_closed_unknown_rejects_malformed_or_hidden_command_fields(defect):
+    rows=unknown_chain();claim=rows[0];hold=next(r for r in rows if r['action']=='contain_auxiliary_device')
+    if defect=='manual_numeric_zero':claim['manual_off_active']=0
+    elif defect=='manual_string':claim['manual_off_active']='false'
+    elif defect=='manual_null':claim['manual_off_active']=None
+    elif defect=='carried_old_off':claim['command_off_receipt']=rows[-1]['command_off_receipt']
+    elif defect=='hidden_claim_on':claim['on_outcome']={'accepted_unambiguous':True}
+    elif defect=='hold_numeric_false':hold['shutdown_verified']=0
+    else:hold['on_attempts']=0.0
+    rows=rehash_unknown(rows)
+    assert mixer.closed_unknown_interrupted_session(rows,now=NOW) is None
+
+
+def test_closed_unknown_remaining_ceiling_is_not_accepted_shortfall_or_full_programme():
+    history=deepcopy(UNKNOWN_CAPTURE['history'])
+    before=mixer.project_mixer_sessions(history,now=UNKNOWN_NOW)
+    proposal=before['mixer_session']
+    assert before['command_shortfall_microseconds']==560_317_594
+    assert proposal['remaining_microseconds']==197_895_389
+    assert proposal['maximum_duration_seconds']==197  # floor, never round upward
+    history.extend(chain(at=UNKNOWN_NOW,duration=197,session=proposal,identity='SYNTHETIC-FRESH-REMAINDER'))
+    after=mixer.project_mixer_sessions(history,now=UNKNOWN_NOW+timedelta(seconds=198))
+    assert after['session_history_valid'] and after['session_count']==4
+    assert after['session_reserved_microseconds']==1_799_104_611
+    assert after['command_accounted_microseconds']==1_436_682_406
+    assert after['command_shortfall_microseconds']==363_317_594
+    assert mixer.DAY_CAP-after['session_reserved_microseconds']==895_389
+    assert after['mixer_session'] is None  # fraction cannot become a new ON
+    assert after['physical_outcome']=='Unknown'
+
+
+def closed_unknown_containment(rows,monkeypatch,*,holds=None,device=mixer.DEVICE):
+    holds=holds if holds is not None else [r for r in rows if r['action']=='contain_auxiliary_device']
+    statements=[]
+    class Read:
+        def execute(self,sql,params=None):
+            assert sql.strip().lower().startswith('select')
+            statements.append(sql)
+        def fetchall(self):return [(r,) for r in holds]
+        def fetchone(self):return (UNKNOWN_NOW,)
+    monkeypatch.setattr(store,'_managed_edge_rows',lambda cur,identity:[r for r in rows if r.get('execution_id')==identity])
+    result=store._auxiliary_containment_state(Read(),device)
+    assert statements
+    return result
+
+
+def test_saved_closed_unknown_resolves_exact_automatic_hold_through_canonical_store(monkeypatch):
+    rows=[deepcopy(r) for r in UNKNOWN_CAPTURE['history'] if r.get('execution_id')==UNKNOWN_CAPTURE['unknown_execution_id']]
+    before=deepcopy(rows); accounting=mixer.project_mixer_sessions(rows,now=UNKNOWN_NOW)
+    assert closed_unknown_containment(rows,monkeypatch)=={'contained':False,
+        'resolution_evidence':next(r for r in rows if r['action']=='record_auxiliary_completed')}
+    assert mixer.project_mixer_sessions(rows,now=UNKNOWN_NOW)==accounting and rows==before
+
+
+@pytest.mark.parametrize('defect',['missing_terminal','bad_terminal_hash','missing_final_off','ambiguous_final_off',
+    'manual_hold','foreign_hold','separate_hold','injection_device','unknown_hold_identity'])
+def test_closed_unknown_store_does_not_clear_unproven_or_unrelated_holds(defect,monkeypatch):
+    rows=[deepcopy(r) for r in UNKNOWN_CAPTURE['history'] if r.get('execution_id')==UNKNOWN_CAPTURE['unknown_execution_id']]
+    held=next(r for r in rows if r['action']=='contain_auxiliary_device');holds=[held];device=mixer.DEVICE
+    terminal=next(r for r in rows if r['action']=='record_auxiliary_completed')
+    off=next(r for r in rows if r['action']=='record_auxiliary_off_outcome')
+    if defect=='missing_terminal':rows.remove(terminal)
+    elif defect=='bad_terminal_hash':terminal['event_id']='FORGED'
+    elif defect=='missing_final_off':rows.remove(off)
+    elif defect=='ambiguous_final_off':off['outcome']['accepted_unambiguous']=False
+    elif defect=='manual_hold':held['manual_off_active']=True
+    elif defect=='foreign_hold':holds=[{**held,'reason':'manual_isolation'}]
+    elif defect=='separate_hold':holds.append({**held,'execution_id':'OTHER','event_id':'OTHER','reason':'manual_isolation'})
+    elif defect=='injection_device':device='FERTILIZER-INJECTION-CH1'
+    else:held['execution_id']=None
+    original=deepcopy(rows)
+    assert closed_unknown_containment(rows,monkeypatch,holds=holds,device=device)['contained'] is True
+    assert rows==original
+
+
+def test_closed_unknown_canonical_planner_and_eligibility_keep_current_safety_and_shortfall():
+    rows=deepcopy(UNKNOWN_CAPTURE['history']);original=deepcopy(rows)
+    power={'observed_at':UNKNOWN_NOW.isoformat(),'battery_soc_pct':90,'solar_power_w':5000,
+        'load_power_w':1000,'grid_power_w':0,'battery_power_w':-3000}
+    def planned(history,now,power):
+        with ca.scope(ENV),timed_control_scope(ENV):
+            return build_auxiliary_tasks(batch={},verified_mixing=history,mixing_history_complete_through=now.isoformat(),
+                now=now,power=power)['irrigation_auxiliary_tasks'][0]
+    task=planned(rows,UNKNOWN_NOW,power)
+    assert task['decision']=='Run now' and task['planned_seconds']==197
+    assert task['command_shortfall_seconds_today']==560.317594
+    assert planned(rows,UNKNOWN_NOW,{})['decision']=='Needs Data'
+    value,ctx,safety=artifact(rows,now=UNKNOWN_NOW)
+    assert value['eligible'] and value['maximum_duration_seconds']==197
+    with ca.scope(ENV),timed_control_scope(ENV):
+        assert validate_auxiliary_eligibility(value,now=UNKNOWN_NOW)
+        assert revalidate_auxiliary_execution_edge(value,current_context=ctx,current_safety=safety,now=UNKNOWN_NOW)
+    assert not artifact(rows,now=UNKNOWN_NOW,duration=198)[0]['eligible']
+    session=mixer.project_mixer_sessions(rows,now=UNKNOWN_NOW)['mixer_session']
+    rows.extend(chain(at=UNKNOWN_NOW,duration=197,session=session,identity='SYNTHETIC-PLAN-REMAINDER'))
+    task=planned(rows,UNKNOWN_NOW+timedelta(seconds=198),power)
+    assert task['decision']=='Budget reserved' and task['planned_seconds']==0
+    assert task['command_shortfall_seconds_today']==363.317594
+    assert task['physical_mixing_outcome']=='Unknown' and original==UNKNOWN_CAPTURE['history']
