@@ -1,5 +1,19 @@
 # Vault Brain Changelog
 
+## 2026-12-05 - Complete mixer history and camp-scoped plan explanations
+
+The continued owner-directed repair retains every mixer execution event while
+classifying narrow identity metadata before fetching its complete evidence in
+the same SQL snapshot. No history cutoff, new index, larger deadline or changed
+equipment allowance is introduced. Unknown and conflicting evidence retains
+its existing reservation and safety behavior.
+
+When displayed camps have different outcomes, identify the camp that owns the
+closing explanation, including retained lifecycle without a recommendation.
+Existing delivery identity, duplicate suppression and physical-evidence wording
+remain unchanged. Source tests and read-only query qualification do not establish
+release or genuine mixer completion; those acceptance gates remain separate.
+
 ## 2026-12-05 - ROOTLINE reporting history and retained mixer safety hold
 
 The owner-directed reporting repair distinguishes proven earlier operating-day
