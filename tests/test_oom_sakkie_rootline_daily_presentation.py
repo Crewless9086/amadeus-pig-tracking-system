@@ -451,3 +451,193 @@ def test_distinct_typed_rootline_owner_decisions_are_not_collapsed_by_daily_conc
     assert run("water_continuity_need", "Is the water need urgent?")["status"] == "daily_manager_presented"
     assert len(memory.sends) == 2 and "Is the water need urgent?" in memory.sends[-1][1]
     assert run("water_continuity_need", "Is the water need urgent?")["status"] == "daily_manager_unchanged_silent"
+
+
+def mixed_command_plan110():
+    return {'success': True,
+ 'generated_at': '2026-12-05T15:38:34+02:00',
+ 'evidence_cutoff': '2026-12-05T15:38:34+02:00',
+ 'operating_date': '2026-12-05',
+ 'recommendations': [{'subject': 'A12345',
+                      'status': 'Not Due',
+                      'reason': 'The command programme for this operating day completed; physical '
+                                'state and water delivery remain unverified.',
+                      'planned_duration_minutes': 60},
+                     {'subject': 'B12345',
+                      'status': 'Not Due',
+                      'reason': 'The command programme for this operating day completed; physical '
+                                'state and water delivery remain unverified.',
+                      'planned_duration_minutes': 60},
+                     {'subject': 'C12345',
+                      'status': 'Not Due',
+                      'reason': 'The command programme for this operating day completed; physical '
+                                'state and water delivery remain unverified.',
+                      'planned_duration_minutes': 60},
+                     {'subject': 'E12345',
+                      'status': 'Run',
+                      'reason': 'Current irrigation need and dry observed weather support the '
+                                'scheduled irrigation run.',
+                      'planned_duration_minutes': 60}],
+ 'irrigation_lifecycle': {'A12345': {'state': 'Completed',
+                                     'reason': 'The planned ON/OFF command programme completed. '
+                                               'Physical switch state and water delivery are '
+                                               'unverified.',
+                                     'zone_id': 'A12345',
+                                     'next_action': 'Reassess at the next governed due time.',
+                                     'plan_status': {'state': 'completed',
+                                                     'reason': 'bound_programme_completion',
+                                                     'contract_version': 'rootline_zone_plan_status.v1',
+                                                     'execution_authority': False},
+                                     'physical_state': 'Unverified',
+                                     'acceptance_mode': 'command_accepted',
+                                     'contract_version': 'rootline_zone_lifecycle.v1',
+                                     'supported_states': ['Recommended',
+                                                          'Revalidating',
+                                                          'Eligible',
+                                                          'Authorized',
+                                                          'Started',
+                                                          'Requested',
+                                                          'Completed',
+                                                          'Held',
+                                                          'Failed'],
+                                     'next_action_owner': 'ROOTLINE',
+                                     'completion_evidence': {'zone_id': 'A12345',
+                                                             'physical_state': 'Unverified',
+                                                             'shutdown_evidence': {},
+                                                             'shutdown_verified': False,
+                                                             'objective_satisfied': False,
+                                                             'command_job_completed': True,
+                                                             'qualifies_as_completed_watering': False},
+                                     'execution_exceptions': []},
+                          'B12345': {'state': 'Completed',
+                                     'reason': 'The planned ON/OFF command programme completed. '
+                                               'Physical switch state and water delivery are '
+                                               'unverified.',
+                                     'zone_id': 'B12345',
+                                     'next_action': 'Reassess at the next governed due time.',
+                                     'plan_status': {'state': 'completed',
+                                                     'reason': 'bound_programme_completion',
+                                                     'contract_version': 'rootline_zone_plan_status.v1',
+                                                     'execution_authority': False},
+                                     'physical_state': 'Unverified',
+                                     'acceptance_mode': 'command_accepted',
+                                     'contract_version': 'rootline_zone_lifecycle.v1',
+                                     'supported_states': ['Recommended',
+                                                          'Revalidating',
+                                                          'Eligible',
+                                                          'Authorized',
+                                                          'Started',
+                                                          'Requested',
+                                                          'Completed',
+                                                          'Held',
+                                                          'Failed'],
+                                     'next_action_owner': 'ROOTLINE',
+                                     'completion_evidence': {'zone_id': 'B12345',
+                                                             'physical_state': 'Unverified',
+                                                             'shutdown_evidence': {},
+                                                             'shutdown_verified': False,
+                                                             'objective_satisfied': False,
+                                                             'command_job_completed': True,
+                                                             'qualifies_as_completed_watering': False},
+                                     'execution_exceptions': []},
+                          'C12345': {'state': 'Completed',
+                                     'reason': 'The planned ON/OFF command programme completed. '
+                                               'Physical switch state and water delivery are '
+                                               'unverified.',
+                                     'zone_id': 'C12345',
+                                     'next_action': 'Reassess at the next governed due time.',
+                                     'plan_status': {'state': 'completed',
+                                                     'reason': 'bound_programme_completion',
+                                                     'contract_version': 'rootline_zone_plan_status.v1',
+                                                     'execution_authority': False},
+                                     'physical_state': 'Unverified',
+                                     'acceptance_mode': 'command_accepted',
+                                     'contract_version': 'rootline_zone_lifecycle.v1',
+                                     'supported_states': ['Recommended',
+                                                          'Revalidating',
+                                                          'Eligible',
+                                                          'Authorized',
+                                                          'Started',
+                                                          'Requested',
+                                                          'Completed',
+                                                          'Held',
+                                                          'Failed'],
+                                     'next_action_owner': 'ROOTLINE',
+                                     'completion_evidence': {'zone_id': 'C12345',
+                                                             'physical_state': 'Unverified',
+                                                             'shutdown_evidence': {},
+                                                             'shutdown_verified': False,
+                                                             'objective_satisfied': False,
+                                                             'command_job_completed': True,
+                                                             'qualifies_as_completed_watering': False},
+                                     'execution_exceptions': []},
+                          'E12345': {'state': 'Started',
+                                     'reason': 'Current irrigation need and dry observed weather '
+                                               'support the scheduled irrigation run.',
+                                     'zone_id': 'E12345',
+                                     'next_action': 'Controller reported ON; ROOTLINE owns the '
+                                                    'scheduled stop.',
+                                     'plan_status': {'state': 'running',
+                                                     'reason': 'Current irrigation need and dry '
+                                                               'observed weather support the '
+                                                               'scheduled irrigation run.',
+                                                     'contract_version': 'rootline_zone_plan_status.v1',
+                                                     'execution_authority': False},
+                                     'physical_state': 'Unverified',
+                                     'acceptance_mode': 'command_accepted',
+                                     'contract_version': 'rootline_zone_lifecycle.v1',
+                                     'supported_states': ['Recommended',
+                                                          'Revalidating',
+                                                          'Eligible',
+                                                          'Authorized',
+                                                          'Started',
+                                                          'Requested',
+                                                          'Completed',
+                                                          'Held',
+                                                          'Failed'],
+                                     'next_action_owner': 'ROOTLINE',
+                                     'execution_exceptions': []}}}
+
+@pytest.mark.parametrize("language,label", [("en", "A Camp: "), ("af", "A Kamp: ")])
+def test_mixed_command_completion_reason_names_its_camp110(language, label):
+    text = compose_daily_rootline_plan(mixed_command_plan110(), language=language)
+    assert label + "The command programme for this operating day completed" in text
+    assert "physical state and water delivery remain unverified" in text
+    if language == "en":
+        assert "E Camp:</b> Programme running" in text
+    assert "\n\nThe command programme for this operating day completed" not in text
+
+
+def test_reason_origin_follows_selected_zone_not_display_order110():
+    value = mixed_command_plan110()
+    value["recommendations"].reverse()
+    assert "C Camp: The command programme" in compose_daily_rootline_plan(value)
+
+
+def test_homogeneous_completed_reason_keeps_existing_wording110():
+    value = mixed_command_plan110()
+    from copy import deepcopy
+    value["irrigation_lifecycle"]["E12345"] = deepcopy(value["irrigation_lifecycle"]["A12345"])
+    value["irrigation_lifecycle"]["E12345"]["zone_id"] = "E12345"
+    value["irrigation_lifecycle"]["E12345"]["completion_evidence"]["zone_id"] = "E12345"
+    value["recommendations"][3] = {**value["recommendations"][0], "subject": "E12345"}
+    text = compose_daily_rootline_plan(value)
+    assert "E Camp:</b> Programme completed" in text
+    assert "\n\nThe command programme for this operating day completed" in text
+
+
+def test_mixed_exception_reason_is_scoped_and_html_escaped110():
+    value = mixed_command_plan110()
+    value["recommendations"][0]["reason"] = "Inspection needed: valve <A> remains unverified."
+    assert "A Camp: Inspection needed: valve &lt;A&gt; remains unverified." in compose_daily_rootline_plan(value)
+
+
+@pytest.mark.parametrize("language,label,running", [("en", "A Camp: ", "Programme running"), ("af", "A Kamp: ", "Program loop")])
+def test_missing_recommendation_retained_running_lifecycle_keeps_reason_scoped110(language,label,running):
+    value = mixed_command_plan110()
+    value["recommendations"] = value["recommendations"][:3]
+    text = compose_daily_rootline_plan(value, language=language)
+    assert label + "The command programme for this operating day completed" in text
+    assert "\n\nThe command programme for this operating day completed" not in text
+    assert "E " + ("Kamp" if language == "af" else "Camp") + ":</b> " in text
+    assert running in text

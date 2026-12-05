@@ -59,6 +59,7 @@ jobs:
           tests/test_rootline_home_assistant.py
           tests/test_rootline_controller_shutdown_postgres.py
           tests/test_rootline_command_mode_postgres.py
+          tests/test_rootline_mixer_history_query_postgres.py
           tests/test_rootline_controller_availability.py
           tests/test_rootline_controller_recovery_journey.py
           tests/test_rootline_injector_two_cycle.py
