@@ -1,5 +1,18 @@
 # Vault Brain Changelog
 
+## 2026-12-05 - Conservative closure of uncertain mixer starts
+
+A strictly proven final OFF can close an interrupted mixer start without
+claiming accepted ON or mixing credit. Preserve the original history, consume
+the uncertain reservation conservatively through final OFF, burn its remaining
+allowance and retain the daily ceiling and session limit. Manual holds,
+conflicting evidence and unclosed duties continue to block reuse.
+
+Preserve recognized plan-delivery refusal labels in scheduler evidence instead
+of collapsing them into a generic result. This does not resend or clear pending
+messages. Full programme and genuine delivery acceptance remain separate from
+source qualification.
+
 ## 2026-12-05 - Complete mixer history and camp-scoped plan explanations
 
 The continued owner-directed repair retains every mixer execution event while

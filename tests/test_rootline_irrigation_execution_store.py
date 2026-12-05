@@ -27,6 +27,31 @@ def _disposable_irrigation_schema(connection):
                  "202605230001_create_irrigation_tables.sql",
                  "202607070001_create_sam_live_stock_conversation_review_events.sql"):
         connection.execute(Path("supabase/migrations", name).read_text(encoding="utf-8"))
+    # Owner-start admission reads the canonical daily plan even with no edits.
+    # This migration is not idempotent: require a consistent empty or installed
+    # prerequisite set, rather than masking partially prepared test databases.
+    plan_prerequisites = connection.execute("""select
+        to_regclass('public.rootline_tank_observations') is not null,
+        to_regclass('public.rootline_water_energy_plan_identities') is not null,
+        to_regclass('public.rootline_water_energy_plan_generations') is not null,
+        exists(select 1 from app_private.migration_log
+            where migration_id='202607280001_create_rootline_water_energy_plans')
+        """).fetchone()
+    if not any(plan_prerequisites):
+        # Match the canonical disposable plan tests' prerequisite roles only;
+        # retain existing roles and do not alter default grants or role options.
+        connection.execute("""
+            do $$ begin create role anon nologin;
+            exception when duplicate_object then null; end $$;
+            do $$ begin create role authenticated nologin;
+            exception when duplicate_object then null; end $$;
+            do $$ begin create role service_role nologin bypassrls;
+            exception when duplicate_object then null; end $$;
+        """)
+        connection.execute(Path("supabase/migrations",
+            "202607280001_create_rootline_water_energy_plans.sql").read_text(encoding="utf-8"))
+    elif not all(plan_prerequisites):
+        raise AssertionError("disposable plan migration prerequisites are inconsistent")
 
 
 def test_zone_stopping_recovery_never_aliases_borehole_or_auxiliary_loader():
