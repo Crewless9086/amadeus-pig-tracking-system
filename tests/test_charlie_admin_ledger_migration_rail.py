@@ -10,6 +10,7 @@ for name,obj in vars(security).items():
 ALL=rail.ALLOWLIST
 @pytest.fixture(autouse=True)
 def clear_new_disposable_relation():
+ if not security.legacy.DATABASE_URL:pytest.skip('Explicit disposable migration database is not configured in this non-PG job')
  with security.db() as db:db.execute("drop table if exists public.charlie_admin_work_items")
 
 @pytest.fixture
