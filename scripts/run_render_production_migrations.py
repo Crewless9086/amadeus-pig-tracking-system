@@ -116,7 +116,8 @@ ALLOWLIST = (
         sha256="c2c0495038579c0d2685b90c327c9deb48a70d127292e5f55b4c307b064315f8",
     ),
     AllowedMigration(migration_id='20261203090000_rootline_borehole_inventory_index', filename='20261203090000_rootline_borehole_inventory_index.sql', sha256='7cfb252ebb31c1648187021b5972d0353b9f540a627513f7699e756c4edd2eb4'),
-    AllowedMigration(migration_id='20261203155813_rootline_parent_history_index', filename='20261203155813_rootline_parent_history_index.sql', sha256='4f85688ee40d99a14cc09620c1101cc73a6f612ff54a7507bd2267d0fb10b97f'),)
+    AllowedMigration(migration_id='20261203155813_rootline_parent_history_index', filename='20261203155813_rootline_parent_history_index.sql', sha256='4f85688ee40d99a14cc09620c1101cc73a6f612ff54a7507bd2267d0fb10b97f'),
+    AllowedMigration(migration_id='20261205073141_rootline_zone_containment_index', filename='20261205073141_rootline_zone_containment_index.sql', sha256='01b34df5afc059be8c90ac9641f3e1b8f4acd5371b8d4c0ed5f16c81fe9ef230'),)
 
 
 # One recorded external migration changed an object already covered by prefix 8.
@@ -200,6 +201,7 @@ EXPECTED_MIGRATION_LOG_DESCRIPTIONS = {
     accounting_index.NOTIFICATION_MIGRATION_ID: accounting_index.NOTIFICATION_DESCRIPTION,
     accounting_index.BOREHOLE_MIGRATION_ID: accounting_index.BOREHOLE_DESCRIPTION,
     accounting_index.PARENT_HISTORY_MIGRATION_ID: accounting_index.PARENT_HISTORY_DESCRIPTION,
+    accounting_index.CONTAINMENT_MIGRATION_ID: accounting_index.CONTAINMENT_DESCRIPTION,
     PURPOSE_MIGRATION.migration_id: (
         "Admit exact-preview HERDMASTER purpose review and correction claims; "
         "no farm facts or delegated permissions are changed."
@@ -2428,6 +2430,10 @@ def _verify_catalog_checkpoint(connection, *, service_id: str | None = None) -> 
     if borehole_id not in checkpoint_ids and any(item.migration_id == borehole_id for item in ALLOWLIST):
         manifest = _prior_catalog_without_prepared_restoration(connection, manifest, migration_id=borehole_id)
         digest = _json_sha256(manifest)
+    containment_id = accounting_index.CONTAINMENT_MIGRATION_ID
+    if containment_id not in checkpoint_ids and any(item.migration_id == containment_id for item in ALLOWLIST):
+        manifest = _prior_catalog_without_prepared_restoration(connection, manifest, migration_id=containment_id)
+        digest = _json_sha256(manifest)
     parent_history_id = accounting_index.PARENT_HISTORY_MIGRATION_ID
     if parent_history_id not in checkpoint_ids and any(item.migration_id == parent_history_id for item in ALLOWLIST):
         manifest = _prior_catalog_without_prepared_restoration(connection, manifest, migration_id=parent_history_id)
@@ -2897,7 +2903,9 @@ def run(database_url: str, environ: dict[str, str] | None = None) -> dict:
     with psycopg.connect(database_url, connect_timeout=10, autocommit=True) as connection:
         _acquire_migration_lock(connection)
         try:
-            preparation_key = ("parent_history_index_preparation" if any(
+            preparation_key = ("zone_containment_index_preparation" if any(
+                item.migration_id == accounting_index.CONTAINMENT_MIGRATION_ID for item in ALLOWLIST) else
+                "parent_history_index_preparation" if any(
                 item.migration_id == accounting_index.PARENT_HISTORY_MIGRATION_ID for item in ALLOWLIST) else
                 "borehole_inventory_index_preparation" if any(
                 item.migration_id == accounting_index.BOREHOLE_MIGRATION_ID for item in ALLOWLIST)

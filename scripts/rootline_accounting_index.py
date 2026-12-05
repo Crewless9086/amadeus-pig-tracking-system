@@ -45,7 +45,12 @@ PARENT_HISTORY_INDEX_NAME = 'idx_rootline_parent_history_created'
 PARENT_HISTORY_DESCRIPTION = 'Add exact parent irrigation history partial index; preserve all accounting rows, receipt proofs and chronological ordering.'
 PARENT_HISTORY_EXPECTED_DEFINITION = "CREATE INDEX idx_rootline_parent_history_created ON public.sam_live_stock_conversation_review_events USING btree (created_at, review_event_id) WHERE ((event_source = 'rootline_irrigation_execution'::text) AND (((review_json -> 'rootline_execution'::text) ->> 'action'::text) = ANY (ARRAY['record_eligibility'::text, 'claim_before_on'::text, 'mark_active'::text, 'record_completed'::text, 'record_job_resolution'::text, 'contain_zone'::text, 'record_ambiguous_shutdown'::text, 'record_claim_recovery'::text, 'record_execution_not_dispatched'::text, 'record_on_outcome'::text])))"
 PARENT_HISTORY_CREATE_SQL = "CREATE INDEX CONCURRENTLY idx_rootline_parent_history_created on public.sam_live_stock_conversation_review_events (created_at,review_event_id) where event_source='rootline_irrigation_execution' and review_json->'rootline_execution'->>'action'=any(ARRAY['record_eligibility','claim_before_on','mark_active','record_completed','record_job_resolution','contain_zone','record_ambiguous_shutdown','record_claim_recovery','record_execution_not_dispatched','record_on_outcome']::text[])"
-MIGRATION_IDS = frozenset((MIGRATION_ID, RESTORATION_MIGRATION_ID, CAMP_MIGRATION_ID, AUXILIARY_MIGRATION_ID, NOTIFICATION_MIGRATION_ID, BOREHOLE_MIGRATION_ID, PARENT_HISTORY_MIGRATION_ID))
+CONTAINMENT_MIGRATION_ID = '20261205073141_rootline_zone_containment_index'
+CONTAINMENT_INDEX_NAME = 'idx_rootline_zone_containment_created'
+CONTAINMENT_DESCRIPTION = 'Add exact zone containment lookup index; preserve holds, release records and terminal proof resolution.'
+CONTAINMENT_EXPECTED_DEFINITION = "CREATE INDEX idx_rootline_zone_containment_created ON public.sam_live_stock_conversation_review_events USING btree ((((review_json -> 'rootline_execution'::text) ->> 'zone_id'::text)), created_at DESC) WHERE ((event_source = 'rootline_irrigation_execution'::text) AND (((review_json -> 'rootline_execution'::text) ->> 'action'::text) = ANY (ARRAY['contain_zone'::text, 'release_zone_containment'::text])))"
+CONTAINMENT_CREATE_SQL = "CREATE INDEX CONCURRENTLY idx_rootline_zone_containment_created ON public.sam_live_stock_conversation_review_events (((review_json->'rootline_execution'->>'zone_id')),created_at DESC) WHERE event_source='rootline_irrigation_execution' AND review_json->'rootline_execution'->>'action' IN ('contain_zone','release_zone_containment')"
+MIGRATION_IDS = frozenset((MIGRATION_ID, RESTORATION_MIGRATION_ID, CAMP_MIGRATION_ID, AUXILIARY_MIGRATION_ID, NOTIFICATION_MIGRATION_ID, BOREHOLE_MIGRATION_ID, PARENT_HISTORY_MIGRATION_ID, CONTAINMENT_MIGRATION_ID))
 
 
 def _contracts(migration_id):
@@ -66,6 +71,8 @@ def _contracts(migration_id):
         return ((BOREHOLE_INDEX_NAME, BOREHOLE_EXPECTED_DEFINITION, BOREHOLE_CREATE_SQL, "rootline_borehole_inventory_index"),)
     if migration_id == PARENT_HISTORY_MIGRATION_ID:
         return ((PARENT_HISTORY_INDEX_NAME, PARENT_HISTORY_EXPECTED_DEFINITION, PARENT_HISTORY_CREATE_SQL, "rootline_parent_history_index"),)
+    if migration_id == CONTAINMENT_MIGRATION_ID:
+        return ((CONTAINMENT_INDEX_NAME, CONTAINMENT_EXPECTED_DEFINITION, CONTAINMENT_CREATE_SQL, "rootline_zone_containment_index"),)
     raise ValueError("unregistered_concurrent_index_migration")
 
 

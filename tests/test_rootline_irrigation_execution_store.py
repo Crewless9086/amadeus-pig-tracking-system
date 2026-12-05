@@ -85,8 +85,12 @@ def test_zone_containment_loader_uses_later_exact_terminal_readback(monkeypatch)
         def __enter__(self): return self
         def __exit__(self,*_args): return False
         def execute(self,query,params): self.calls.append((query,params)); return self
-        def fetchone(self): return (contained_at,containment)
-        def fetchall(self): return [(completed,)]
+        def fetchall(self):
+            query = self.calls[-1][0]
+            if "select created_at,review_json->'rootline_execution'" in query:
+                return [(contained_at, containment)]
+            assert "created_at>%s" in query
+            return [(completed,)]
     cursor=Cursor()
     class Connection:
         def __enter__(self): return self
