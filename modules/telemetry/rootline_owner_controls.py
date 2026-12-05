@@ -467,12 +467,17 @@ def get_owner_plan(connection, now, *, include_activity=False, database_url=None
     if include_activity:
         from modules.telemetry.rootline_owner_control_projection import read_plan_run_projection
         activity = read_plan_run_projection(plan, now, database_url=database_url)
+    from modules.telemetry.rootline_irrigation_lifecycle import project_zone_plan_status, zone_plan_status_text
+    current_tasks = {task.get("task_id"): task for task in plan.get("candidate_tasks", [])}
     rows = []
     for task in plan["daily_program"].get("base_tasks", []):
         key = next((k for k, v in DEVICES.items() if task.get("task_id") == "irrigation_" + v), None)
         if key is None:
             continue
+        plan_status = project_zone_plan_status(current_tasks.get(task["task_id"], {}),
+            now=now, activity=activity.get(task["task_id"]))
         rows.append({"id": task["task_id"], "device_id": key, "name": NAMES[key],
+            "plan_status": plan_status, "plan_status_label": zone_plan_status_text(plan_status),
             "order": len(rows) + 1, "duration_minutes": task.get("planned_duration_minutes"),
             "maximum_duration_minutes": min(task.get("max_execution_minutes") or MAX_IRRIGATION_SECONDS // 60, MAX_IRRIGATION_SECONDS // 60),
             "priority": task.get("owner_priority", "normal"), "reason": task.get("reason") or "Saved daily programme",

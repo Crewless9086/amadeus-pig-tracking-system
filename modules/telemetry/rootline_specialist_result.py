@@ -78,12 +78,13 @@ def build_rootline_specialist_result(
     owner_questions = _owner_questions(plan, evidence, recommendations)
     overall = _overall_status(recommendations)
     cutoff = _evidence_cutoff(plan, generated_at)
-    irrigation_lifecycle = _irrigation_lifecycle(recommendations, evidence.get("irrigation_history"))
+    irrigation_lifecycle = _irrigation_lifecycle(recommendations, evidence.get("irrigation_history"), generated_at)
     identity_material = {
         "contract": CONTRACT_VERSION,
         "operating_date": selected_date,
         "evidence_generation": plan["evidence_generation"],
         "recommendations": recommendations,
+        "irrigation_auxiliary_tasks": deepcopy(plan.get("irrigation_auxiliary_tasks") or []),
     }
     exceptions = _lifecycle_exceptions(irrigation_lifecycle)
     if exceptions:
@@ -112,6 +113,7 @@ def build_rootline_specialist_result(
         "battery_policy": deepcopy(plan["battery_reserve"]),
         "water_observations": deepcopy(plan["tank_evidence"]),
         "recommendations": recommendations,
+        "irrigation_auxiliary_tasks": deepcopy(plan.get("irrigation_auxiliary_tasks") or []),
         "irrigation_lifecycle": irrigation_lifecycle,
         "next_reassessment": reassessment,
         "owner_questions": owner_questions,
@@ -129,7 +131,7 @@ def build_rootline_specialist_result(
     return result
 
 
-def _irrigation_lifecycle(recommendations, irrigation_history):
+def _irrigation_lifecycle(recommendations, irrigation_history, now=None):
     histories = ((irrigation_history or {}).get("zones") or {}
                  if isinstance(irrigation_history, dict) else {})
     indexed = {str(row.get("subject") or ""): row for row in recommendations
@@ -137,7 +139,7 @@ def _irrigation_lifecycle(recommendations, irrigation_history):
     return {zone: project_zone_lifecycle(zone_id=zone,
         recommendation=indexed.get(zone), history=histories.get(zone),
         execution=(histories.get(zone) or {}).get("latest_execution"),
-        evidence_cutoff=(irrigation_history or {}).get("snapshot_cutoff"))
+        evidence_cutoff=(irrigation_history or {}).get("snapshot_cutoff"), presentation_at=now)
         for zone in IRRIGATION_ZONE_IDS}
 
 
@@ -404,7 +406,7 @@ def project_water_energy_plan(plan, now=None):
 
 def _project_existing_plan(plan, now):
     recommendations = _recommendations_from_tasks(plan.get("candidate_tasks", []))
-    irrigation_lifecycle = _irrigation_lifecycle(recommendations, plan.get("recent_irrigation_history"))
+    irrigation_lifecycle = _irrigation_lifecycle(recommendations, plan.get("recent_irrigation_history"), now)
     generation = plan.get("evidence_generation") or UNAVAILABLE
     exceptions = _lifecycle_exceptions(irrigation_lifecycle)
     if exceptions:
@@ -444,6 +446,7 @@ def _project_existing_plan(plan, now):
         "battery_policy": deepcopy(plan.get("battery_reserve") or {}),
         "water_observations": deepcopy(plan.get("tank_evidence") or {}),
         "recommendations": recommendations,
+        "irrigation_auxiliary_tasks": deepcopy(plan.get("irrigation_auxiliary_tasks") or []),
         "irrigation_lifecycle": irrigation_lifecycle,
         "next_reassessment": (
             {
@@ -855,7 +858,7 @@ def _recommendations_from_tasks(tasks):
     result = []
     for identity, task_id in _RECOMMENDATION_TASKS:
         task = indexed.get(task_id, {})
-        reason = task.get("reason") or "Canonical task evidence is unavailable."
+        reason = task.get("live_adjustment_reason") or task.get("reason") or "Canonical task evidence is unavailable."
         if identity == "solar_transfer_dependency":
             reason += " The solar transfer pump is not controllable by ROOTLINE."
         result.append({
@@ -876,6 +879,9 @@ def _recommendations_from_tasks(tasks):
 
 def _task_plan_projection(task):
     return {
+        **{key: deepcopy(task[key]) for key in ("weekly_obligation", "current_weekly_obligation",
+            "live_adjustment_reason", "eligibility_blocker", "incomplete_parent_job",
+            "stale_incomplete_parent_jobs", "contained_parent_jobs", "owner_skip") if key in task},
         "zone_decision": task.get("zone_decision"),
         "planned_start_at": task.get("planned_start_at"),
         "planned_end_at": task.get("planned_end_at"),

@@ -99,6 +99,9 @@ class Path:
         return not (self.revoke and len(self.authority_calls) > 1)
 
     def state(self, action, identity, item):
+        if action == "load_unresolved":
+            return {"complete": True, "packets": [row for row in self.observations.values()
+                if row.get("delivery_state") in {"pending", "ambiguous"}]}
         if action.startswith("load_"):
             return self.observations.get(identity)
         self.clock.spend("observation " + action, .7)

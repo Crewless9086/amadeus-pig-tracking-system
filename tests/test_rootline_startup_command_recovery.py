@@ -103,10 +103,14 @@ def test_reducer_resolves_only_this_exact_hold_and_reopens_on_late_history():
     held = next(r for r in history if r['action'] == 'contain_auxiliary_device')
     other = {**held, 'event_id': 'unrelated-hold', 'execution_id': 'unrelated-execution'}
     class Cursor:
-        def execute(self, sql, args):
+        def execute(self, sql, args=None):
+            if "clock_timestamp()" in sql:
+                self.result = [(datetime.now(timezone.utc),)]
+                return
             self.result = ([(r,) for r in history] if "execution_id'=%s" in sql
                 else [(other,), (held,), (terminal,)])
         def fetchall(self): return self.result
+        def fetchone(self): return self.result[0]
     result = store._auxiliary_containment_state(Cursor(), held['auxiliary_device_id'])
     assert result['contained'] and result['evidence'] == other
     history.append(event('record_auxiliary_on_outcome', {**held, 'on_outcome': {'accepted_unambiguous': False}}))

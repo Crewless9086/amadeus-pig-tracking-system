@@ -162,6 +162,9 @@ def reports(monkeypatch):
 def gateway(store, transport, *, schedules=None, **kwargs):
     starts = []; messages = []; lifecycle = {}
     def state(action, identity, item):
+        if action == "load_unresolved":
+            return {"complete": True, "packets": [row for row in lifecycle.values()
+                if row.get("delivery_state") in {"pending", "ambiguous"}]}
         if action == "load_identity": return lifecycle.get(identity)
         if action == "load_delivered": return None
         if action in {"claim_pending", "record_observation"}:

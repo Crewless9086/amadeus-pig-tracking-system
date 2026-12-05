@@ -167,6 +167,14 @@ def project_next_action(device, identity, control_state, plan, now):
     if task:
         if task.get("owner_skip"):
             return "Skipped in today's saved plan"
+        if str(task.get("task_id") or "").startswith("irrigation_"):
+            from modules.telemetry.rootline_irrigation_lifecycle import project_zone_plan_status, zone_plan_status_text
+            status = project_zone_plan_status(task, now=now)
+            label = zone_plan_status_text(status)
+            if status["state"] == "scheduled_later":
+                local = datetime.fromisoformat(status["start_at"]).astimezone(ZA)
+                label += " · " + local.strftime("%d %b %H:%M")
+            return label
         start = task.get("planned_start_at")
         if start:
             try:
@@ -276,8 +284,8 @@ def project_plan_run(task, operating_date, records, *, truncated=False, unavaila
     """Project command evidence for this day's automatic task, never a physical state."""
     from modules.telemetry.rootline_command_acceptance import job_completed
     from modules.telemetry.rootline_irrigation_job_contract import build_irrigation_job
-    def result(status, label, at=None, reason=None):
-        return {"run_status": status, "run_status_label": label,
+    def result(status, label, at=None, reason=None, *, kind=None):
+        return {**({"run_status_kind": kind} if kind else {}), "run_status": status, "run_status_label": label,
                 "run_observed_at": _iso(at), "run_reason": reason}
     if unavailable:
         return result("unavailable", "Status unavailable", reason="Run history could not be read.")
@@ -330,7 +338,7 @@ def project_plan_run(task, operating_date, records, *, truncated=False, unavaila
         return result("stopped", "Stopped", at, "The command duty closed; full programme completion is not proven.")
     if accepted(row.get("command_on_receipt"), row, "ON"):
         if any(word in action for word in ("stopping", "contain", "ambiguous", "completed")):
-            return result("unknown", "Stop pending", at, "A later stop outcome is not yet confirmed.")
+            return result("unknown", "Stop pending", at, "A later stop outcome is not yet confirmed.", kind="stop_pending")
         if action == "mark_active":
             from modules.telemetry.rootline_camp_confirmation import camp_command, confirmed
             if camp_command(row):

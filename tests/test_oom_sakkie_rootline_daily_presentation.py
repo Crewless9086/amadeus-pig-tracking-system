@@ -85,8 +85,8 @@ def test_delayed_refresh_waits_without_claim_then_sends_when_fresh():
 
 def test_rain_hold_is_clean_and_power_does_not_rank_gravity_fed_zones():
     text = compose_daily_rootline_plan(result())
-    assert "<b>B Camp:</b> Plan on hold" in text
-    assert "<b>C Camp:</b> Plan on hold" in text
+    assert "<b>B Camp:</b> Current plan status unavailable" in text
+    assert "<b>C Camp:</b> Current plan status unavailable" in text
     assert "Lifecycle:" not in text and "ROOTLINE must claim" not in text
     assert "Started: no" not in text and "Completed: no" not in text
     assert "Observed rain supports Hold" in text
@@ -96,7 +96,7 @@ def test_rain_hold_is_clean_and_power_does_not_rank_gravity_fed_zones():
 
 def test_recommendation_never_claims_irrigation_executed():
     text = compose_daily_rootline_plan(result(b="Recommend", c="Run"))
-    assert "Needs watering" in text
+    assert "Current plan status unavailable" in text
     assert ">Run<" not in text and ":</b> Run" not in text
 
 

@@ -1477,6 +1477,16 @@ def handle_rootline_reassessment_trigger(payload, headers=None, environ=None, *,
                 return {"success": False, "status": "scheduled_rootline_plan_evidence_stale",
                     "telegram_sends": 0, "writes_farm_data": False,
                     "plan_delivery_status": "current_irrigation_plan_delivery_unconfirmed"}
+            # A missing warning is not proof of recovery. This records only
+            # the check outcome, never relay state, watering or resumed work.
+            current = {**current, "control_check": {
+                "contract_version": "rootline_control_check.v1",
+                "source": "scheduled_rootline_supervision",
+                "success": supervision.get("success") is True,
+                "status": str(supervision.get("execution_status") or supervision.get("status") or ""),
+                "observed_at": (scheduler_now or datetime.now(timezone.utc)).isoformat(),
+                "result_id": str(current.get("result_id") or ""),
+            }}
             if supervision.get("success") is not True:
                 text = str(supervision.get("execution_status") or supervision.get("status") or "")
                 current = {**current, "control_observation": (

@@ -6,7 +6,7 @@ EVENT_SOURCE = "oom_sakkie_rootline_reassessment"
 
 
 def rootline_reassessment_state_store(action, identity, payload):
-    if action in {"load_delivered", "load_identity"}:
+    if action in {"load_delivered", "load_identity", "load_unresolved"}:
         return _load(action, identity)
     from modules.sales.sam_live_stock_launch_control import build_sam_live_stock_review_event, record_sam_live_stock_review_event
     event_payload = dict(payload or {})
@@ -28,6 +28,9 @@ def rootline_reassessment_state_store(action, identity, payload):
 def _load(action, identity):
     with connect_bounded_read() as connection:
         with connection.cursor() as cursor:
+            if action == "load_unresolved":
+                owner, chat = identity.split("|", 1)
+                return _load_unresolved(cursor, owner, chat)
             if action == "load_identity":
                 cursor.execute("""select review_json->'rootline_reassessment'
                     from public.sam_live_stock_conversation_review_events
@@ -99,3 +102,65 @@ def _merge_missing(latest, history):
             if key not in merged or merged.get(key) in (None, "", [], {}):
                 merged[key] = value
     return merged
+
+
+# Keep the existing source/time scan and indexed exact-conversation read. There
+# is no intermediate history cutoff: newer observations or another packet's
+# confirmation cannot hide an old unresolved send. The limit is an overflow
+# sentinel, never permission to treat a partial result as complete.
+_UNRESOLVED_LIMIT = 100
+_UNRESOLVED_SQL = """select pending.body,pending.chatwoot_conversation_id
+from (
+    select review_json->'rootline_reassessment' as body,
+           chatwoot_conversation_id,created_at,review_event_id
+    from public.sam_live_stock_conversation_review_events
+    where event_source=%s
+    order by created_at desc,review_event_id desc offset 0
+) pending
+where pending.body->>'owner_user_id'=%s and pending.body->>'chat_id'=%s
+  and pending.body->>'delivery_state' in ('pending','ambiguous')
+  and not exists (
+      select 1 from public.sam_live_stock_conversation_review_events confirmed
+      where confirmed.chatwoot_conversation_id=pending.chatwoot_conversation_id
+        and confirmed.event_source=%s
+        and confirmed.review_json->'rootline_reassessment'->>'identity'=pending.body->>'identity'
+        and confirmed.review_json->'rootline_reassessment'->>'owner_user_id'=%s
+        and confirmed.review_json->'rootline_reassessment'->>'chat_id'=%s
+        and confirmed.review_json->'rootline_reassessment'->>'delivery_state'='delivered'
+        and jsonb_typeof(confirmed.review_json->'rootline_reassessment'->'provider_message_id')='string'
+        and confirmed.review_json->'rootline_reassessment'->>'provider_message_id'<>''
+        and (coalesce(pending.body->>'operating_date','')=''
+             or coalesce(confirmed.review_json->'rootline_reassessment'->>'operating_date','')=''
+             or confirmed.review_json->'rootline_reassessment'->>'operating_date'=pending.body->>'operating_date')
+  )
+order by pending.created_at desc,pending.review_event_id desc limit %s"""
+
+
+def _load_unresolved(cursor, owner, chat):
+    cursor.execute(_UNRESOLVED_SQL,
+        (EVENT_SOURCE, owner, chat, EVENT_SOURCE, owner, chat, _UNRESOLVED_LIMIT + 1))
+    rows = cursor.fetchall()
+    if len(rows) > _UNRESOLVED_LIMIT:
+        raise RuntimeError("rootline_unresolved_delivery_inventory_exceeded")
+    grouped = {}
+    for body, conversation in rows:
+        if (not isinstance(body, dict) or not isinstance(body.get("identity"), str)
+                or not body["identity"] or body["identity"] != conversation
+                or str(body.get("owner_user_id") or "") != owner
+                or str(body.get("chat_id") or "") != chat
+                or body.get("delivery_state") not in {"pending", "ambiguous"}):
+            raise RuntimeError("rootline_unresolved_delivery_inventory_unbound")
+        grouped.setdefault(body["identity"], []).append(body)
+    packets = []
+    for history in grouped.values():
+        dates = {str(row.get("operating_date")) for row in history if row.get("operating_date")}
+        if len(dates) > 1:
+            raise RuntimeError("rootline_unresolved_delivery_date_conflict")
+        packet = _merge_missing(history[0], history[1:])
+        if any(row.get("delivery_state") == "ambiguous" for row in history):
+            packet["delivery_state"] = "ambiguous"
+        # Unconfirmed rows never become provider proof through enrichment.
+        packet.pop("provider_message_id", None)
+        packet.pop("provider_timestamp", None)
+        packets.append(packet)
+    return {"complete": True, "packets": packets}

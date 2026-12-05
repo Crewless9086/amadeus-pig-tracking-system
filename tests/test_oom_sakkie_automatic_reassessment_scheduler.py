@@ -264,6 +264,10 @@ def test_gateway_scheduled_unchanged_records_receipt_and_zero_io():
     from modules.oom_sakkie.rootline_reassessment_lifecycle import _material_digest
     digest = _material_digest(material)
     def state(action, identity, payload):
+        if action == "load_unresolved":
+            return {"complete": True, "packets": [v for v in state_rows.values()
+                if v.get("delivery_state") in {"pending", "ambiguous"}
+                and f'{v["owner_user_id"]}|{v["chat_id"]}' == identity]}
         if action == "record_observation":
             created = identity not in state_rows
             state_rows.setdefault(identity, payload)
@@ -272,7 +276,8 @@ def test_gateway_scheduled_unchanged_records_receipt_and_zero_io():
             return {"owner_user_id": "42", "chat_id": "42", "material_digest": digest,
                     "operating_date": "", "result_id": "R1",
                     "evidence_generation": "G1", "delivery_state": "delivered",
-                    "provider_message_id": "3240"}
+                    "provider_message_id": "3240", "identity": "PRIOR", "owner_plan_reassessment": {},
+                    "answer": __import__("modules.oom_sakkie.rootline_daily_presentation", fromlist=["compose_daily_rootline_plan"]).compose_daily_rootline_plan(material)}
         return state_rows.get(identity)
     env = {"OOM_SAKKIE_TELEGRAM_GATEWAY_ENABLED": "true",
            "OOM_SAKKIE_TELEGRAM_GATEWAY_TOKEN": "x" * 40,
@@ -284,7 +289,7 @@ def test_gateway_scheduled_unchanged_records_receipt_and_zero_io():
         payload, {"X-Oom-Sakkie-Telegram-Token": "x" * 40}, env,
         specialist_loader=lambda: material, state_store=state, schedule_store=schedules,
         scheduler_now=NOW, family_delivery=lambda *a, **k: (_ for _ in ()).throw(AssertionError("send")))
-    assert status == 200 and result["status"] == "rootline_reassessment_unchanged"
+    assert status == 200 and result["status"] == "rootline_reassessment_unchanged", str(result)
     assert result["telegram_sends"] == result["hardware_commands"] == 0
     assert result["writes_farm_data"] is False and len(rows) == 2
 
@@ -311,6 +316,10 @@ def test_independent_control_precedes_plan_projection_and_delivery_with_zero_har
         "recommendations":[{"subject":"B12345","status":"Hold","reason":"Contained."}],
         "owner_brief":{"family_fact_needed":""}}
     def state(action, identity, payload):
+        if action == "load_unresolved":
+            return {"complete": True, "packets": [v for v in lifecycle.values()
+                if v.get("delivery_state") in {"pending", "ambiguous"}
+                and f'{v["owner_user_id"]}|{v["chat_id"]}' == identity]}
         if action == "load_delivered":
             delivered = [row for row in lifecycle.values() if row.get("delivery_state") == "delivered"]
             return delivered[-1] if delivered else None
@@ -413,6 +422,10 @@ def test_plan_delivery_failure_and_containment_return_exact_separate_statuses():
         "evidence_cutoff":"2026-08-05T10:14:00+02:00","recommendations":[],
         "owner_brief":{"family_fact_needed":""}}
     def state(action, identity, payload):
+        if action == "load_unresolved":
+            return {"complete": True, "packets": [v for v in events.values()
+                if v.get("delivery_state") in {"pending", "ambiguous"}
+                and f'{v["owner_user_id"]}|{v["chat_id"]}' == identity]}
         if action == "load_delivered": return None
         if action == "load_identity": return events.get(identity)
         if action in {"record_observation","claim_pending"}:
@@ -463,6 +476,10 @@ def test_scheduler_denies_unknown_or_configured_family_before_load_delivery_or_e
 def test_scheduled_ambiguous_delivery_is_contained_and_never_claimed_complete():
     rows, schedules = memory_store(); state_rows = {}
     def state(action, identity, payload):
+        if action == "load_unresolved":
+            return {"complete": True, "packets": [v for v in state_rows.values()
+                if v.get("delivery_state") in {"pending", "ambiguous"}
+                and f'{v["owner_user_id"]}|{v["chat_id"]}' == identity]}
         if action == "record_observation":
             created = identity not in state_rows
             state_rows.setdefault(identity, payload)
@@ -522,6 +539,10 @@ def test_material_change_notifies_once_then_next_bucket_is_silent():
                                      "at": "2026-08-05T10:30:00+02:00"},
                "owner_brief": {"family_fact_needed": "Current storage level?"}}
     def state(action, identity, payload):
+        if action == "load_unresolved":
+            return {"complete": True, "packets": [v for v in events.values()
+                if v.get("delivery_state") in {"pending", "ambiguous"}
+                and f'{v["owner_user_id"]}|{v["chat_id"]}' == identity]}
         if action == "record_observation":
             created = identity not in events
             events.setdefault(identity, payload)
