@@ -60,7 +60,37 @@ def safe_plan_delivery_diagnostics(result):
         "family_message_provider_confirmed_receipt_unavailable", "family_message_card_updated",
         "family_message_visible_text_required", "recipient_language_render_unrecognized",
         "rootline_reassessment_unchanged", "rootline_reassessment_replayed_noop",
-        "rootline_reassessment_delivery_ambiguous", "rootline_reassessment_persistence_unproven"}
+        "rootline_reassessment_delivery_ambiguous", "rootline_reassessment_persistence_unproven",
+        # These finite lifecycle refusals/replay results precede or replace provider
+        # delivery. Preserve their diagnostic identity without changing recovery.
+        'rootline_reassessment_unavailable',
+        'rootline_reassessment_observation_unproven',
+        'rootline_reassessment_clock_invalid',
+        'rootline_reassessment_delivery_inventory_unavailable',
+        'rootline_reassessment_delivery_inventory_unbound',
+        'rootline_reassessment_legacy_delivery_unresolved',
+        'rootline_reassessment_pending_packet_requires_reconciliation',
+        'rootline_reassessment_prior_delivery_unresolved',
+        'rootline_reassessment_binding_conflict',
+        'rootline_reassessment_not_due',
+        'rootline_reassessment_changed',
+        'rootline_reassessment_delivery_pending',
+        'rootline_reassessment_pending_packet_unbound',
+        'family_message_immutable_card_binding_conflict',
+        'family_message_immutable_card_replayed_noop',
+        'family_message_provider_replay_binding_unavailable',
+        'family_message_provider_replay_binding_conflict',
+        'family_message_completion_replayed_noop',
+        'family_message_provider_replay_noop',
+        'family_message_replayed_noop',
+        'family_message_notification_ambiguous',
+        'family_message_update_delivery_ambiguous',
+        'family_message_update_contained',
+        'family_message_completion_card_updated',
+        'family_message_notification_contained',
+        'family_message_notification_provider_confirmed_receipt_unavailable',
+        'family_message_card_updated_and_notified',
+    }
     return {"plan_delivery_underlying_status": value if isinstance(value, str)
         and value in allowed else "other"}
 
