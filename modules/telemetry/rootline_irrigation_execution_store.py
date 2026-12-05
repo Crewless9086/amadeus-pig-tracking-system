@@ -2470,22 +2470,33 @@ def _mixer_reservation_rows(cursor):
     rows by execution identity. No date, action or row limit can hide a claim,
     an ambiguous attempt, or a child from another planning generation.
     """
+    # Keep full JSON evidence out of the all-history materialization and sort.
+    # jsonb_to_record extracts the binding fields together; non-object bodies
+    # have no named binding/identity, just as with the original ->> predicates.
+    # Fetch complete selected bodies by their existing primary key in this same
+    # statement, preserving the caller's transaction snapshot and row ordering.
     cursor.execute("""with source_events as materialized (
-            select review_json->'rootline_execution' as body, created_at, review_event_id
-            from public.sam_live_stock_conversation_review_events
-            where event_source=%s
-        ), classified as (
-            select body, created_at, review_event_id,
-                body->>'execution_id' as execution_id,
-                bool_or(body->>'auxiliary_device_id'='FERTILIZER-MIXER-CH2'
-                    or body->>'device_type'='fertilizer_mixer'
-                    or (body->>'device_id'='100204d497' and body->>'channel'='2'))
-                    over (partition by body->>'execution_id') as mixer_execution
-            from source_events
-        )
-        select body from classified
-        where execution_id is not null and mixer_execution
-        order by created_at,review_event_id""", (EVENT_SOURCE,))
+    select events.review_event_id, events.created_at, binding.execution_id,
+        (binding.auxiliary_device_id='FERTILIZER-MIXER-CH2'
+        or binding.device_type='fertilizer_mixer'
+        or (binding.device_id='100204d497' and binding.channel='2')) as mixer_binding
+    from public.sam_live_stock_conversation_review_events events
+    cross join lateral jsonb_to_record(case
+        when jsonb_typeof(events.review_json->'rootline_execution')='object'
+        then events.review_json->'rootline_execution' else '{}'::jsonb end)
+        as binding(execution_id text, auxiliary_device_id text, device_type text, device_id text, channel text)
+    where events.event_source=%s
+), mixer_executions as (
+    select distinct execution_id from source_events
+    where execution_id is not null and mixer_binding
+), selected_events as materialized (
+    select source_events.review_event_id, source_events.created_at
+    from source_events join mixer_executions using (execution_id)
+)
+select events.review_json->'rootline_execution'
+from selected_events join public.sam_live_stock_conversation_review_events events using (review_event_id)
+where events.event_source=%s
+order by selected_events.created_at, selected_events.review_event_id""", (EVENT_SOURCE, EVENT_SOURCE))
     return [row[0] if isinstance(row[0], dict) else json.loads(row[0]) for row in cursor.fetchall()]
 
 

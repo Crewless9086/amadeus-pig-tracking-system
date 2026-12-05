@@ -234,12 +234,18 @@ def compose_daily_rootline_plan(result: Mapping[str, Any], *, language="en") -> 
                 label = (f"Inspuiting ingestel: {minutes:g} min, {count} per uur, kampe {camps}; wag op geskikte besproeiing." if af else
                     f"Configured injection: {minutes:g} min, {count} per hour, camps {camps}; subject to eligible irrigation.")
                 lines.append(html.escape(label))
-    reasons = [str(row.get("reason") or "") for row in recommendations.values() if row.get("subject") in IRRIGATION_ZONE_IDS]
+    reasons = [(row["subject"], str(row.get("reason") or "")) for row in recommendations.values()
+        if row.get("subject") in IRRIGATION_ZONE_IDS]
     generic = "Current irrigation need and dry observed weather support the scheduled irrigation run."
-    useful_reasons = [reason for reason in reasons if " ".join(reason.split()) != generic]
+    useful_reasons = [(zone, reason) for zone, reason in reasons if reason and " ".join(reason.split()) != generic]
     fallback = str(result.get("reason") or "")
-    raw_reason = next((reason for reason in useful_reasons if reason), fallback if " ".join(fallback.split()) != generic else "")
+    reason_zone, raw_reason = next(iter(useful_reasons),
+        (None, fallback if " ".join(fallback.split()) != generic else ""))
     why = _short_reason(raw_reason, af) if raw_reason else ""
+    # A per-zone explanation must not read as a whole-day outcome when other
+    # camps have a different status. Keep homogeneous summaries unchanged.
+    if why and reason_zone and len(set(decisions.values())) > 1:
+        why = reason_zone[0] + (" Kamp: " if af else " Camp: ") + why
     if why: lines.extend(["", html.escape(why)])
     brief = result.get("owner_brief") if isinstance(result.get("owner_brief"), Mapping) else {}
     question = _localized_owner_question(result, brief, af)
