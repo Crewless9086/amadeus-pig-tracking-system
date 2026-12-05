@@ -19,7 +19,7 @@ def project_zone_lifecycle(*, zone_id: str, recommendation: Mapping[str, Any] | 
                            history: Mapping[str, Any] | None = None,
                            execution: Mapping[str, Any] | None = None,
                            eligibility: Mapping[str, Any] | None = None,
-                           evidence_cutoff=None) -> dict[str, Any]:
+                           evidence_cutoff=None, presentation_at=None) -> dict[str, Any]:
     recommendation = recommendation if isinstance(recommendation, Mapping) else {}
     history = history if isinstance(history, Mapping) else {}
     execution = execution if isinstance(execution, Mapping) else {}
@@ -131,6 +131,7 @@ def project_zone_lifecycle(*, zone_id: str, recommendation: Mapping[str, Any] | 
             "shutdown_evidence": completed.get("shutdown_evidence") or
                 completed.get("provider_final_off_evidence") or {},
         }
+    result["plan_status"] = project_zone_plan_status(recommendation, now=presentation_at or evidence_cutoff, lifecycle=result)
     return result
 
 
@@ -480,3 +481,141 @@ def _reason(*values):
                     "recommend", "run", "completed", "hold", "needs data", "do not run"}:
                 return text
     return "Unknown"
+
+
+def project_zone_plan_status(task, *, now, lifecycle=None, activity=None):
+    """Read-only due presentation. This confers no execution eligibility."""
+    import math
+    task = task if isinstance(task, Mapping) else {}
+    lifecycle = lifecycle if isinstance(lifecycle, Mapping) else {}
+    activity = activity if isinstance(activity, Mapping) else {}
+    def result(state, reason, **facts):
+        return {"contract_version": "rootline_zone_plan_status.v1", "state": state,
+                "reason": reason, "execution_authority": False, **facts}
+    if activity.get("run_status") == "unknown" and activity.get("run_status_kind") == "stop_pending":
+        return result("stop_pending", "scheduled_shutdown_unconfirmed")
+    if activity and activity.get("run_status") != "pending":
+        state = activity.get("run_status")
+        return result(state if state in {"running", "completed", "stopped"} else "unknown",
+                      activity.get("run_reason"), label=activity.get("run_status_label"))
+    if activity.get("run_status_label") == "Requested":
+        return result("requested", activity.get("run_reason"))
+    zone = str(task.get("subject") or task.get("task_id") or lifecycle.get("zone_id") or "").removeprefix("irrigation_")
+    if any(row.get("controller_off_verified") is False for row in validated_shutdown_exceptions(lifecycle, zone_id=zone)):
+        return result("due_blocked", "unverified_shutdown")
+    bound_lifecycle = validate_zone_lifecycle(lifecycle, zone_id=zone) or {}
+    if bound_lifecycle.get("state") in {"Started", "Requested", "Authorized"}:
+        return result({"Started": "running", "Requested": "requested", "Authorized": "authorized"}[lifecycle["state"]], lifecycle.get("reason"))
+    if any(task.get(key) for key in ("contained_parent_jobs", "stale_incomplete_parent_jobs")) or lifecycle.get("state") == "Failed":
+        return result("due_blocked", "unresolved_parent_or_execution")
+    completion = bound_lifecycle.get("completion_evidence")
+    if (bound_lifecycle.get("state") == "Completed" and isinstance(completion, Mapping)
+            and not task.get("incomplete_parent_job")
+            and (completion.get("command_job_completed") is True
+                 or completion.get("shutdown_verified") is True and completion.get("objective_satisfied") is True)):
+        return result("completed", "bound_programme_completion")
+    if task.get("owner_skip"):
+        return result("due_blocked", "owner_skipped_today")
+    if task.get("live_adjustment_reason") == "owner_automatic_start_paused":
+        return result("due_blocked", "owner_automatic_start_paused")
+    obligation = task.get("current_weekly_obligation", task.get("weekly_obligation"))
+    if not isinstance(obligation, Mapping):
+        return result("unknown", "weekly_obligation_unavailable")
+    at = _aware_timestamp(obligation.get("ledger_complete_through"))
+    current = _aware_timestamp(now)
+    if (obligation.get("status") != "available" or at is None or current is None
+            or not 0 <= (current-at).total_seconds() <= 900):
+        return result("unknown", "weekly_obligation_not_current")
+    need_based = obligation.get("mode") == "need_based"
+    if need_based:
+        # This canonical A/E contract has no weekly target/counts. Its zero
+        # remaining-weekly field is a schema placeholder, never target completion.
+        debt = obligation.get("delivery_debt_days")
+        if (zone not in {"A12345", "E12345"}
+                or obligation.get("coverage_scope") != "current_commissioning_epoch"
+                or obligation.get("target_days_per_week") is not None
+                or type(debt) is not int or debt not in {0, 1}
+                or type(obligation.get("remaining_weekly_obligation_days")) is not int
+                or obligation["remaining_weekly_obligation_days"] != 0):
+            return result("unknown", "need_based_obligation_invalid")
+        facts = {"obligation_mode": "need_based"}
+    else:
+        if obligation.get("mode") is not None:
+            return result("unknown", "obligation_mode_unavailable")
+        from zoneinfo import ZoneInfo
+        from datetime import timedelta
+        local_day = current.astimezone(ZoneInfo("Africa/Johannesburg")).date()
+        if obligation.get("week_start") != (local_day-timedelta(days=local_day.weekday())).isoformat():
+            return result("unknown", "weekly_obligation_wrong_week")
+        keys = ("delivery_debt_days", "remaining_weekly_obligation_days", "completed_days", "expected_days_by_now")
+        if any(type(obligation.get(k)) is not int or not math.isfinite(obligation[k]) or obligation[k] < 0 for k in keys):
+            return result("unknown", "weekly_obligation_invalid")
+        debt, remaining, completed, expected = (obligation[k] for k in keys)
+        if debt != max(0, expected-completed) or debt > remaining:
+            return result("unknown", "weekly_obligation_conflicting")
+        facts = {"remaining_weekly_days": remaining}
+    original = task.get("weekly_obligation")
+    if "current_weekly_obligation" in task and isinstance(original, Mapping) and any(
+            original.get(key) != obligation.get(key) for key in ("status", "mode", "coverage_scope",
+                "target_days_per_week", "delivery_debt_days", "remaining_weekly_obligation_days", "week_start")):
+        return result("unknown", "execution_obligation_differs_from_current_evidence", **facts)
+    # Whole-day accounting cannot erase a remaining partial parent.
+    if task.get("incomplete_parent_job"):
+        return result("due_blocked", "remaining_parent_requires_fresh_checks", **facts)
+    if not need_based and remaining == 0:
+        return result("target_met", "weekly_target_met", **facts)
+    if not need_based and debt == 0:
+        return result("not_due_today", "no_delivery_debt_today", **facts)
+    blocker = task.get("eligibility_blocker")
+    if blocker and blocker not in {"execution_eligible", "eligible_candidate", "zone_decision_not_run_now"}:
+        return result("due_blocked", blocker, **facts)
+    decision = task.get("zone_decision") or task.get("recommendation") or task.get("status")
+    reason = task.get("live_adjustment_reason") or task.get("reason")
+    # The need-based reducer also emits debt0 for unknown current need. Without
+    # typed no-need proof, keep the existing hold/unknown rather than inventing
+    # an agronomic satisfied state or a weekly target.
+    if need_based and (decision == "Needs Data" or debt == 0 and decision != "Hold"):
+        return result("unknown", "current_need_not_established", **facts)
+    start = _aware_timestamp(task.get("planned_start_at"))
+    if decision == "Run later" and reason == "saved_serial_slot_not_yet_due" and start and start > current:
+        return result("scheduled_later", reason, start_at=start.isoformat(), **facts)
+    if decision != "Run now":
+        return result("due_blocked", reason or "current_conditions_not_ready", **facts)
+    return result("due_now_pending_final_checks", "fresh_execution_checks_required", **facts)
+
+
+def zone_plan_status_text(status, *, language="en"):
+    af = str(language).casefold().startswith("af")
+    state = (status or {}).get("state")
+    labels = {
+        "target_met": ("Weekly target met", "Weekteiken bereik"),
+        "not_due_today": ("Not due today", "Nie vandag verskuldig nie"),
+        "scheduled_later": ("Scheduled later, subject to fresh checks", "Later beplan, onderhewig aan nuwe kontroles"),
+        "due_blocked": ("Waiting on current conditions", "Wag op huidige toestande"),
+        "due_now_pending_final_checks": ("Due; awaiting final checks", "Verskuldig; wag op finale kontroles"),
+        "unknown": ("Current plan status unavailable", "Huidige planstatus onbekend"),
+        "running": ("Programme running", "Program loop"),
+        "requested": ("Requested; awaiting controller", "Aangevra; wag vir beheerder"),
+        "authorized": ("Claimed; awaiting controller", "Opgeeis; wag vir beheerder"),
+        "completed": ("Programme completed", "Program voltooi"),
+        "stopped": ("Stopped; completion unproven", "Gestop; voltooiing onbevestig"),
+        "stop_pending": ("Stop pending; shutdown unconfirmed", "Stop hangende; afskakeling onbevestig"),
+    }
+    text = labels.get(state, labels["unknown"])[int(af)]
+    if state == "due_blocked":
+        reasons = {
+            "owner_skipped_today": ("skipped today", "vandag oorgeslaan"),
+            "owner_automatic_start_paused": ("automatic starts paused", "outomatiese begin onderbreek"),
+            "unverified_shutdown": ("shutdown unverified", "afskakeling onbevestig"),
+            "unresolved_parent_or_execution": ("previous run needs reconciliation", "vorige lopie moet nagegaan word"),
+            "remaining_parent_requires_fresh_checks": ("remaining segment needs checks", "oorblywende segment benodig kontroles"),
+            "current_local_weather_release_unproven": ("current weather release unproven", "huidige weervrystelling onbevestig"),
+        }
+        detail = reasons.get(status.get("reason"))
+        if detail: text += ": " + detail[int(af)]
+        elif status.get("reason"): text += ": " + str(status["reason"]).replace("_", " ")
+    if state == "not_due_today":
+        days = status['remaining_weekly_days']
+        unit = ("dag" if days == 1 else "dae") if af else ("day" if days == 1 else "days")
+        text += (f"; {days:g} {unit} oor hierdie week" if af else f"; {days:g} {unit} remaining this week")
+    return text

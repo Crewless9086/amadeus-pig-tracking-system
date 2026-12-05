@@ -151,6 +151,7 @@ def test_real_gateway_idle_recovery_refreshes_canonical_plan_with_25s_evidence(m
     def state(action,identity,body):
         if action=="load_identity":return state_rows.get(identity)
         if action=="load_delivered":return None
+        if action=="load_unresolved":return {"complete":True,"packets":[deepcopy(row) for row in state_rows.values() if row.get("delivery_state") in {"pending","ambiguous"}]}
         created=identity not in state_rows;state_rows.setdefault(identity,deepcopy(body or {}));return {"success":True,"created":created}
     def store(action,body):
         if action in {"load_active","load_active_auxiliaries","load_active_borehole"}:

@@ -12,7 +12,7 @@ from tests.test_rootline_camp_inventory_index import db, connection, NOW
 def ledger(db,monkeypatch):
     with connection() as c:
         c.execute(db.query('alter table public.sam_live_stock_conversation_review_events add column chatwoot_conversation_id text'))
-        c.execute(db.query('create index idx_packet on public.sam_live_stock_conversation_review_events(chatwoot_conversation_id,event_source,created_at)'))
+        c.execute(db.query('create index idx_packet on public.sam_live_stock_conversation_review_events(chatwoot_conversation_id,created_at desc)'))
     queries=[]
     class Cursor:
         def __init__(self,c):self.c=c
@@ -97,7 +97,8 @@ def test_actual_lifecycle_replay_unchanged_after_many_observations(ledger):
     from modules.oom_sakkie.rootline_reassessment_lifecycle import reassess_rootline
     value=current();material=rootline_material_digest(value)
     ledger.add('confirmed',packet(provider_message_id='confirmed',material_digest=material,
-        operating_date=value.get('operating_date','')),0)
+        operating_date=value.get('operating_date',''), owner_plan_reassessment={},
+        answer=__import__('modules.oom_sakkie.rootline_daily_presentation', fromlist=['compose_daily_rootline_plan']).compose_daily_rootline_plan(value)),0)
     for n in range(40):ledger.add('obs'+str(n),packet('OBS'+str(n),'observation_only'),n+1)
     writes=[]
     def state(action,identity,body):
@@ -138,3 +139,81 @@ def test_same_packet_metadata_never_supplies_unknown_delivery_proof(ledger,state
     for field in ('provider_message_id','provider_timestamp'):
         assert (field in result)==(field in selected)
         assert result.get(field)==selected.get(field)
+
+
+def test_complete_unresolved_inventory_survives_later_success_and_observations(ledger):
+    ledger.add('old-pending',packet('OLD','pending',operating_date='2026-12-05',answer='immutable'))
+    ledger.add('old-ambiguous',packet('OLD','ambiguous',operating_date='2026-12-05'),1)
+    ledger.add('new-success',packet('NEW',provider_message_id='new'),2)
+    for n in range(160):
+        ledger.add('observation'+str(n),packet('OBS'+str(n),'observation_only'),n+3)
+    result=store._load('load_unresolved','42|42')
+    assert result['complete'] is True
+    assert len(result['packets'])==1
+    old=result['packets'][0]
+    assert old['identity']=='OLD' and old['delivery_state']=='ambiguous' and old['answer']=='immutable'
+
+
+@pytest.mark.parametrize('proof',[None,'',False,7])
+def test_invalid_provider_proof_never_clears_pending(ledger,proof):
+    ledger.add('pending',packet('OLD','pending',operating_date='2026-12-05'))
+    ledger.add('bad-proof',packet('OLD',provider_message_id=proof),1)
+    assert store._load('load_unresolved','42|42')['packets'][0]['identity']=='OLD'
+
+
+def test_exact_confirmed_receipt_clears_only_bound_packet(ledger):
+    ledger.add('pending',packet('OLD','pending',operating_date='2026-12-05'))
+    ledger.add('other-owner',packet('OLD',owner='99',provider_message_id='wrong'),1)
+    ledger.add('other-date',packet('OLD',operating_date='2026-12-04',provider_message_id='wrong'),2)
+    assert len(store._load('load_unresolved','42|42')['packets'])==1
+    ledger.add('right',packet('OLD',operating_date='2026-12-05',provider_message_id='right'),3)
+    assert store._load('load_unresolved','42|42')=={'complete':True,'packets':[]}
+
+
+def test_unresolved_overflow_fails_closed(ledger):
+    for n in range(101):ledger.add(str(n),packet(str(n),'pending'),n)
+    with pytest.raises(RuntimeError,match='inventory_exceeded'):
+        store._load('load_unresolved','42|42')
+
+
+def test_unresolved_conflicting_dates_and_envelope_fail_closed(ledger):
+    ledger.add('pending',packet('OLD','pending',operating_date='2026-12-05'))
+    ledger.add('conflict',packet('OLD','ambiguous',operating_date='2026-12-04'),1)
+    with pytest.raises(RuntimeError,match='date_conflict'):
+        store._load('load_unresolved','42|42')
+    ledger.add('bad-envelope',packet('BAD','pending'),2,conversation='OTHER')
+    with pytest.raises(RuntimeError,match='inventory_unbound'):
+        store._load('load_unresolved','42|42')
+
+
+def test_unresolved_lookup_existing_indexes_and_three_second_bound(ledger,db):
+    import time, os
+    from pathlib import Path
+    ledger.add('old',packet('OLD','ambiguous',answer='unchanged historical packet'))
+    with connection() as c:
+        for start in range(1,60001,10000):
+            c.execute(db.query("""insert into public.sam_live_stock_conversation_review_events
+                select 'noise-'||i,%s,%s::timestamptz+i*interval '1 second',
+                jsonb_build_object('rootline_reassessment',jsonb_build_object('identity','OBS-'||i,
+                    'owner_user_id','42','chat_id','42','delivery_state','observation_only',
+                    'detail',repeat(md5(i::text),16))),'OBS-'||i
+                from generate_series(%s::integer,%s::integer) i"""),
+                (store.EVENT_SOURCE,NOW,start,start+9999))
+        c.execute(db.query('analyze public.sam_live_stock_conversation_review_events'))
+    params=(store.EVENT_SOURCE,'42','42',store.EVENT_SOURCE,'42','42',101)
+    measurements=[]; plans={}
+    for mode in ('force_custom_plan','force_generic_plan'):
+        with connection() as c:
+            c.execute('set transaction read only')
+            c.execute('set plan_cache_mode='+mode)
+            started=time.perf_counter()
+            found=c.execute(db.query(store._UNRESOLVED_SQL),params,prepare=True).fetchall()
+            measurements.append(time.perf_counter()-started)
+            assert len(found)==1 and found[0][0]['identity']=='OLD'
+            plan=c.execute('explain (analyze,buffers,format json) '+db.query(store._UNRESOLVED_SQL),params).fetchone()[0][0]
+            plans[mode]=plan
+            assert plan['Execution Time']<3000
+    assert max(measurements)<3
+    target=Path(os.environ['ROOTLINE_INDEX69_REPORT'])
+    target.write_text(json.dumps({'rows':60001,'seconds':measurements,'plans':plans,
+        'indexes':'existing source/time and conversation/time only','statement_timeout_ms':3000},indent=2),encoding='utf-8')

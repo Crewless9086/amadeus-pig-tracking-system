@@ -441,6 +441,10 @@ def test_actual_scheduled_gateway_keeps_first_specialist_history_read_but_skips_
             created = key not in schedules; schedules.setdefault(key, dict(payload))
             return {"success": True, "created": created}
         def state(action, identity, payload):
+            if action == "load_unresolved":
+                return {"complete": True, "packets": [row for row in lifecycle.values()
+                    if row.get("delivery_state") in {"pending", "ambiguous"}
+                    and f'{row["owner_user_id"]}|{row["chat_id"]}' == identity]}
             if action == "load_delivered": return None
             if action == "load_identity": return lifecycle.get(identity)
             if action in {"record_observation", "claim_pending"}:

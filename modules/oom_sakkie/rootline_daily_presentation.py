@@ -14,6 +14,7 @@ from modules.oom_sakkie.rootline_material import (
 from modules.oom_sakkie.delivery_retry_authority import issue_delivery_retry_authority
 from modules.telemetry.rootline_irrigation_lifecycle import (
     project_zone_lifecycle, validate_zone_lifecycle, validated_shutdown_exceptions,
+    project_zone_plan_status, zone_plan_status_text,
 )
 
 SAST = ZoneInfo("Africa/Johannesburg")
@@ -28,7 +29,8 @@ def owner_zone_decision(result: Mapping[str, Any], recommendation: Mapping[str, 
     af = str(language).casefold().startswith("af")
     lifecycle = (validate_zone_lifecycle(
         (result.get("irrigation_lifecycle") or {}).get(zone), zone_id=zone)
-        or project_zone_lifecycle(zone_id=zone, recommendation=recommendation))
+        or project_zone_lifecycle(zone_id=zone, recommendation=recommendation,
+            evidence_cutoff=result.get("generated_at")))
     return _lifecycle_decision(lifecycle, recommendation, af, zone=zone, daily_plan=daily_plan)
 
 
@@ -183,9 +185,13 @@ def compose_daily_rootline_plan(result: Mapping[str, Any], *, language="en") -> 
     if result.get("control_observation") in {"deadline_deferred", "unverified"}:
         lines.extend(["⏳ Die jongste toerustingkontrole is nog onbevestig; ROOTLINE kontroleer weer outomaties." if af else
             "⏳ The latest equipment check is unconfirmed; ROOTLINE will check again automatically.", ""])
-    # Only publish an order when every scheduled camp has a canonical start time.
+    def current_status(row):
+        lifecycle = (result.get("irrigation_lifecycle") or {}).get(row.get("subject"), {})
+        return project_zone_plan_status(row, now=result.get("generated_at"), lifecycle=lifecycle)
+    # Only supported due slots are a current order; saved editing intent stays separate.
     planned = [row for row in recommendations.values() if row.get("subject") in IRRIGATION_ZONE_IDS
-        and row.get("planned_duration_minutes")]
+        and row.get("planned_duration_minutes")
+        and current_status(row)["state"] in {"scheduled_later", "due_now_pending_final_checks"}]
     def planned_time(row):
         try:
             value = datetime.fromisoformat(str(row.get("planned_start_at")).replace("Z", "+00:00"))
@@ -196,17 +202,18 @@ def compose_daily_rootline_plan(result: Mapping[str, Any], *, language="en") -> 
         planned.sort(key=planned_time)
         lines.append(("Beplande volgorde: " if af else "Planned order: ")+" → ".join(html.escape(row["subject"][0]) for row in planned))
     ordered_zones = [row["subject"] for row in sorted(planned, key=lambda row: (planned_time(row) is None, planned_time(row) or datetime.max.replace(tzinfo=timezone.utc)))]
-    ordered_zones += [zone for zone in IRRIGATION_ZONE_IDS if zone not in ordered_zones]
+    ordered_zones += [zone for zone in sorted(IRRIGATION_ZONE_IDS) if zone not in ordered_zones]
     for zone in ordered_zones:
         row = recommendations.get(zone, {})
         label = zone[0]+(" Kamp" if af else " Camp")
         decision = decisions[zone]
         icon = "✅" if decision in {"Programme completed", "Program voltooi"} else "•"
-        window = _planned_window(row)
+        show_slot = current_status(row)["state"] in {"scheduled_later", "due_now_pending_final_checks"}
+        window = _planned_window(row) if show_slot else ""
         planned_label = "Beplan" if af else "Planned"
         suffix = f" · {planned_label} {html.escape(window)}" if window else ""
         minutes = row.get("planned_duration_minutes")
-        if isinstance(minutes, (int, float)) and not isinstance(minutes, bool) and minutes > 0:
+        if show_slot and isinstance(minutes, (int, float)) and not isinstance(minutes, bool) and minutes > 0:
             suffix += f" · {minutes:g} min" if window else f" · {planned_label} {minutes:g} min"
         lines.append(f"{icon} <b>{label}:</b> {html.escape(decision)}{suffix}")
     for identity, label in (("fertilizer_mixing", "Menger" if af else "Mixer"),
@@ -216,6 +223,17 @@ def compose_daily_rootline_plan(result: Mapping[str, Any], *, language="en") -> 
         # Run/stop results arrive through the canonical activity-notice rail.
         if row and row.get("status") == "Hold" and row.get("owner_action_required") is True:
             lines.append(f"⚠️ <b>{label}:</b> {html.escape(_short_reason(str(row.get('reason') or ''), af))}")
+    for auxiliary in result.get("irrigation_auxiliary_tasks") or []:
+        programme = auxiliary.get("configured_program")
+        if auxiliary.get("device_type") == "fertilizer_injection_valve" and isinstance(programme, Mapping):
+            from modules.telemetry.rootline_owner_auxiliary_policy import valid_injection_policy
+            if valid_injection_policy(dict(programme)):
+                camps = "/".join(zone[0] for zone in programme["zone_ids"])
+                minutes = programme["pulse_seconds"] / 60
+                count = programme["pulses_per_60_minutes"]
+                label = (f"Inspuiting ingestel: {minutes:g} min, {count} per uur, kampe {camps}; wag op geskikte besproeiing." if af else
+                    f"Configured injection: {minutes:g} min, {count} per hour, camps {camps}; subject to eligible irrigation.")
+                lines.append(html.escape(label))
     reasons = [str(row.get("reason") or "") for row in recommendations.values() if row.get("subject") in IRRIGATION_ZONE_IDS]
     generic = "Current irrigation need and dry observed weather support the scheduled irrigation run."
     useful_reasons = [reason for reason in reasons if " ".join(reason.split()) != generic]
@@ -351,6 +369,8 @@ def _lifecycle_decision(lifecycle: Mapping[str, Any], recommendation: Mapping[st
         return "Loop tans" if af else "Currently running"
     if state == "Authorized":
         return "Gereed — begin veilig" if af else "Ready — starting safely"
+    if daily_plan and state not in {"Completed", "Failed"} and lifecycle.get("plan_status"):
+        return zone_plan_status_text(lifecycle["plan_status"], language="af" if af else "en")
     if state == "Eligible":
         reason = str(recommendation.get("reason") or "").casefold()
         held_recommendation = any(str(recommendation.get(key) or "").casefold() in {

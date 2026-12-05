@@ -2782,7 +2782,7 @@ def _verified_unstarted_auxiliary_reconciliation(row, history):
 
 
 def _auxiliary_containment_state(cursor, auxiliary_id):
-    """Resolve only exact reconciliation, runtime abort or proven unsent mixer closure."""
+    """Resolve exact reconciliation, abort or canonically proven mixer closure."""
     cursor.execute("""select review_json->'rootline_execution'
         from public.sam_live_stock_conversation_review_events
         where event_source=%s and review_json->'rootline_execution'->>'auxiliary_device_id'=%s
@@ -2809,7 +2809,8 @@ def _auxiliary_containment_state(cursor, auxiliary_id):
                 del pending[row["containment_event_id"]]
                 resolved = row
     if pending and auxiliary_id in {"FERTILIZER-MIXER-CH2", "FERTILIZER-INJECTION-CH1"}:
-        from modules.telemetry.rootline_mixer_reservations import closed_no_send_command_session
+        from modules.telemetry.rootline_mixer_reservations import (
+            closed_no_send_command_session, closed_recovered_command_session)
         cursor.execute("select clock_timestamp()")
         now = cursor.fetchone()[0]
         histories = {}
@@ -2819,7 +2820,9 @@ def _auxiliary_containment_state(cursor, auxiliary_id):
                 continue
             if execution_id not in histories:
                 rows = _managed_edge_rows(cursor, execution_id)
-                closed = closed_no_send_command_session(rows, now=now) if auxiliary_id == "FERTILIZER-MIXER-CH2" else None
+                closed = (closed_no_send_command_session(rows, now=now)
+                    or closed_recovered_command_session(rows, now=now)
+                    if auxiliary_id == "FERTILIZER-MIXER-CH2" else None)
                 local = next((r for r in rows if r.get("terminal_contract") in {"rootline_local_mixer_no_dispatch.v1", "rootline_backend_auxiliary_no_send.v1"} and _verified_not_dispatched(r, rows)), None)
                 histories[execution_id] = (rows, closed or ({"terminal":local} if local else None))
             rows, closed = histories[execution_id]

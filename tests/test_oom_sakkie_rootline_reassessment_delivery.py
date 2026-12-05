@@ -10,10 +10,15 @@ ENV={"OOM_SAKKIE_TELEGRAM_GATEWAY_ENABLED":"true",
 HEADERS={"X-Oom-Sakkie-Telegram-Token":"x"*40}
 
 def current(status="Hold", operating_date="2026-08-04"):
+    from datetime import date, timedelta
+    day = date.fromisoformat(operating_date)
+    obligation = {"status":"available", "ledger_complete_through":operating_date+"T08:00:00+02:00",
+        "delivery_debt_days":1,"remaining_weekly_obligation_days":1,"completed_days":3,
+        "expected_days_by_now":4,"week_start":(day-timedelta(days=day.weekday())).isoformat()}
     return {"success":True,"overall_status":"Plan ready","result_id":"R1","generation":"G1",
-        "operating_date":operating_date,
+        "operating_date":operating_date, "generated_at":operating_date+"T08:00:00+02:00",
         "current_power":{"battery_soc_pct":50},"battery_policy":{"governing_reserve_soc_pct":63},
-        "recommendations":[{"subject":"C12345","status":status,"reason":"Fresh evidence supports this C Camp decision."}],
+        "recommendations":[{"subject":"C12345","status":status,"zone_decision":"Run now" if status == "Recommend" else "Hold","weekly_obligation":obligation,"reason":"Fresh evidence supports this C Camp decision."}],
         "owner_brief":{"family_fact_needed":"","reassess":"At 10:00 or when material evidence changes."}}
 
 def memory_store():
@@ -22,6 +27,11 @@ def memory_store():
         if action=="record_observation":
             if identity in rows:return {"success":True,"created":False}
             rows[identity]=payload;return {"success":True,"created":True}
+        if action=="load_unresolved":
+            owner,chat=identity.split("|",1)
+            return {"complete":True,"packets":[v for v in rows.values()
+                if v.get("delivery_state") in {"pending","ambiguous"}
+                and str(v.get("owner_user_id"))==owner and str(v.get("chat_id"))==chat]}
         if action=="load_delivered":
             found=[v for v in rows.values() if v.get("delivery_state")=="delivered" and f'{v["owner_user_id"]}|{v["chat_id"]}'==identity]
             return found[-1] if found else None
@@ -163,6 +173,9 @@ def test_production_shaped_3986_to_3987_clock_only_change_is_silent():
     # Its stored trigger is the runtime invocation, not the plan schedule mode.
     predecessor = next(row for row in rows.values()
         if row.get("provider_message_id") == "3986")
+    for key in tuple(predecessor):
+        if key.startswith("owner_schedule_"):
+            predecessor.pop(key)
     predecessor.pop("owner_plan_reassessment", None)
     predecessor.pop("owner_plan_fingerprint", None)
     predecessor.pop("owner_plan_fingerprint_version", None)
@@ -215,6 +228,9 @@ def test_production_shaped_3997_to_4000_refresh_clock_only_change_is_silent():
         state_store=store, family_delivery=deliver)
     predecessor = next(row for row in rows.values()
         if row.get("provider_message_id") == "3997")
+    for key in tuple(predecessor):
+        if key.startswith("owner_schedule_"):
+            predecessor.pop(key)
     predecessor.pop("owner_plan_reassessment", None)
     predecessor.pop("owner_plan_fingerprint", None)
     predecessor.pop("owner_plan_fingerprint_version", None)

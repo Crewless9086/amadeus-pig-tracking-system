@@ -166,7 +166,8 @@ def test_owner_next_action_local_time_and_clean_reason_separator():
     from modules.telemetry.rootline_owner_control_projection import project_next_action
     text = project_next_action("camp_a", "A12345", {}, {"candidate_tasks": [
         {"task_id": "irrigation_A12345", "planned_start_at": NOW.isoformat()}]}, NOW)
-    assert "SAST" not in text and "18:00" in text
+    assert text == "Current plan status unavailable"
+    # A saved clock without current due evidence is not a start promise.
     projected = project_execution_event("x", NOW, {"action": "claim_before_on",
         "zone_id": "A12345", "reason": "weather_hold"})
     assert " - weather hold" in projected["summary"] and "Ã" not in projected["summary"]

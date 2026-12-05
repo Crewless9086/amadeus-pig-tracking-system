@@ -231,7 +231,7 @@ test('recorded ON emphasis and canonical day progress are accessible on desktop 
  await expect(page.locator('.rl-tile[data-on="true"]')).toHaveCount(3);
  await expect(page.locator('[data-device="borehole"]')).toContainText('Last recorded');
  await expect(page.locator('[data-device="mixer"]')).toHaveAttribute('data-on','false');
- await expect(page.locator('#rl-plan-progress')).toHaveText('1 done · 1 running · 1 waiting · 1 unknown');
+ await expect(page.locator('#rl-plan-progress')).toHaveText('1 done · 1 running · 0 not due today · 0 targets met · 0 scheduled later · 0 waiting on conditions · 1 awaiting checks or controller · 1 unknown');
  await expect(page.locator('#rl-plan-journey [data-status="completed"]')).toContainText('Done');
  await expect(page.locator('body')).not.toContainText('SAST');
  await noOverflow(page);await page.screenshot({path:info.outputPath('ui54-desktop.png'),fullPage:true});
@@ -272,4 +272,39 @@ test('refresh updates canonical run status while retaining unsaved plan draft',a
  await expect(page.locator('#rl-plan-badge')).toContainText('Unsaved');
  await expect(page.locator('#rl-plan-journey [data-status="running"]')).toContainText('Camp A');
  await expect(page.locator('#rl-plan-rows tr').first()).toContainText('Running · ON accepted');
+});
+
+
+test('current due cards separate saved editing intent from supported future starts',async({page},info)=>{
+ const {requests}=await setup(page,{data:data=>{
+  const states=['not_due_today','target_met','scheduled_later','due_blocked'];
+  const labels=['Not due today; 1 day remaining this week','Weekly target met','Scheduled later, subject to fresh checks','Waiting on current conditions: current weather release unproven'];
+  data.plan.rows.forEach((row,i)=>Object.assign(row,{run_status:'pending',run_status_label:'Not started',
+   plan_status:{contract_version:'rootline_zone_plan_status.v1',state:states[i],execution_authority:false,...(i===2?{start_at:'2026-11-25T12:00:00+02:00'}:{})},plan_status_label:labels[i]}));
+ }});
+ const cards=page.locator('#rl-plan-journey .rl-run-card');
+ await expect(cards.nth(0)).toContainText('Not due today');await expect(cards.nth(1)).toContainText('Weekly target met');
+ await expect(cards.nth(2)).toContainText('Scheduled 12:00');await expect(cards.nth(3)).toContainText('current weather release unproven');
+ await expect(cards.nth(0)).not.toContainText('07:00');await expect(cards.nth(1)).not.toContainText('08:00');await expect(cards.nth(3)).not.toContainText('10:00');
+ await expect(page.locator('#rl-plan-rows')).toContainText('Saved plan 07:00');
+ await expect(page.getByLabel('Camp A duration in minutes')).toBeEnabled();
+ await expect(page.locator('#rl-plan-progress')).toContainText('1 not due today · 1 targets met · 1 scheduled later · 1 waiting on conditions');
+ await page.screenshot({path:info.outputPath('plan104-desktop.png'),fullPage:true});
+ await page.setViewportSize({width:390,height:844});await noOverflow(page);
+ await page.screenshot({path:info.outputPath('plan104-mobile.png'),fullPage:true});
+ expect(requests.filter(row=>row.method==='POST')).toHaveLength(0);
+});
+
+
+test('typed unconfirmed stop remains explicit in overview and editor',async({page})=>{
+ await setup(page,{data:data=>Object.assign(data.plan.rows[0],{
+  run_status:'unknown',run_status_kind:'stop_pending',run_status_label:'Stop pending',
+  run_observed_at:data.observed_at,run_reason:'A later stop outcome is not yet confirmed.',editable:false,
+  plan_status:{contract_version:'rootline_zone_plan_status.v1',state:'stop_pending',reason:'scheduled_shutdown_unconfirmed',execution_authority:false},
+  plan_status_label:'Stop pending; shutdown unconfirmed'})});
+ await expect(page.locator('#rl-plan-journey .rl-run-card').first()).toContainText('Stop pending; shutdown unconfirmed');
+ await expect(page.locator('#rl-plan-rows tr').first()).toContainText('Stop pending; shutdown unconfirmed');
+ await expect(page.locator('#rl-plan-progress')).toContainText('1 stops pending');
+ await expect(page.getByLabel('Camp A duration in minutes')).toBeDisabled();
+ await expect(page.locator('#rl-plan-journey .rl-run-card').first()).not.toContainText('07:00');
 });
