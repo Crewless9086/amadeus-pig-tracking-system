@@ -122,7 +122,7 @@ def _handle_message(payload, binding, store, sender, environ, *, event_sink=None
         return intent_record, intent_status
     authority = authority_for_intent(intent["type"], intent.get("risk_flags"), explicit_owner_command=intent.get("explicit_owner_command", False))
     if intent["type"] == "help":
-        reply = "I am CHARLIE, your private executive interface. Ask me for a CORE status, morning brief, blocked missions, owner decisions, ANALYST, workforce, or a specific mission. You can also explicitly create, approve, pause, reject, or send back a CORE mission."
+        reply = "I am CHARLIE, your private executive interface. Ask me for a CORE status, morning brief, blocked missions, owner decisions, ANALYST, workforce, a specific mission, or your open work list. Say `track ...` to save a commitment, then `complete AWI-ID` to close it."
         return _reply(binding, reply, store, sender, update_id, [], environ)
     if intent["type"] == "clarify":
         return _reply(binding, intent["args"].get("question") or "What outcome do you want?", store, sender, update_id, [], environ)
@@ -149,6 +149,28 @@ def _handle_message(payload, binding, store, sender, environ, *, event_sink=None
         result = {"success": updated_status < 400, "status": updated.get("status"), "summary": f"I will check {follow_up['request']} again in {delay} minute(s) and report through your private CHARLIE channel.", "follow_up": follow_up}
         store.record_tool_execution(intent_record["intent_id"], "schedule_follow_up", authority["tier"], intent.get("args") or {}, result, status="succeeded" if updated_status < 400 else "failed")
         return _reply(binding, result["summary"], store, sender, update_id, [], environ, status_code=updated_status)
+    if intent["type"] in {"read_admin_work_items", "read_admin_work_item", "create_admin_work_item", "complete_admin_work_item", "resume_admin_work_item"}:
+        if not authority["allowed"]:
+            return _reply(binding, "That work-list action needs an explicit owner instruction.", store, sender, update_id, [], environ, status_code=403)
+        result, status = execute_private_tool(intent["type"], intent.get("args") or {}, {
+            "binding_id": binding.get("binding_id"), "source_message_id": owner_message.get("message_id"),
+            "intent_id": intent_record.get("intent_id"), "recorder": store.record_tool_execution,
+            "event_sink": event_sink,
+        })
+        store.record_tool_execution(
+            intent_record["intent_id"], TOOL_FOR_INTENT.get(intent["type"], intent["type"]),
+            authority["tier"], intent.get("args") or {}, result,
+            status="succeeded" if status < 400 else "failed",
+        )
+        item = result.get("work_item") or {}
+        if item.get("work_item_id"):
+            durable_context = dict(context.get("open_context") or {})
+            durable_context.update({"active_subject": {"type": "admin_work", "work_item_id": item["work_item_id"]},
+                                    "last_intent": intent["type"]})
+            store.update_thread_context(binding["thread_id"], durable_context)
+        reply = result.get("summary") or "I could not update your CHARLIE work list safely."
+        return _reply(binding, reply, store, sender, update_id, [], environ, status_code=status,
+                      reply_markup=result.get("reply_markup"))
     if intent["type"].startswith("read_") or intent["type"] in {"investigate", "executive_brief"}:
         plan = build_executive_plan(text, intent, context)
         evidence = run_executive_plan(plan, intent_record["intent_id"], recorder=store.record_tool_execution, event_sink=event_sink)
@@ -194,6 +216,32 @@ def _handle_message(payload, binding, store, sender, environ, *, event_sink=None
 
 def _handle_callback(callback, binding, store, callback_answerer, sender, environ):
     data = str(callback.get("data") or "")
+    if data.startswith("aw:"):
+        import re
+        match = re.fullmatch(r"aw:(AWI-[A-F0-9]{20}):([A-F0-9]{12})", data)
+        if not match:
+            return {"success": False, "status": "private_callback_invalid"}, 400
+        answer = callback_answerer or answer_private_callback
+        answer(str(callback.get("id") or ""), environ=environ)
+        message, status = store.record_message(binding["thread_id"], "owner", f"Retry read-only review {match[1]}",
+            update_id=f"callback-{callback.get('id')}")
+        if status >= 400:
+            return message, status
+        args = {
+            "work_item_id": match[1], "expected_version": match[2],
+        }
+        intent, status = store.record_intent(binding["thread_id"], message["message_id"], {
+            "type": "resume_admin_work_item", "args": args, "confidence": 1,
+        })
+        if status >= 400:
+            return intent, status
+        result, status = execute_private_tool("resume_admin_work_item", args, {
+            "binding_id": binding["binding_id"], "intent_id": intent["intent_id"],
+            "recorder": store.record_tool_execution,
+        })
+        return _reply(binding, result.get("summary") or "That work decision is stale or unavailable; no new review was started.",
+                      store, sender, f"callback-{callback.get('id')}", [], environ,
+                      status_code=status, reply_markup=result.get("reply_markup"))
     if data.startswith("cm:"):
         return _handle_mission_callback(callback, binding, store, callback_answerer, sender, environ)
     if not data.startswith(CALLBACK_PREFIX):

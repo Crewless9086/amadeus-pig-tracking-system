@@ -10,6 +10,14 @@ language, so an older packet cannot follow a newer confirmed plan. Delivery hist
 ambiguity containment, hardware limits and operating settings remain unchanged.
 Source qualification does not prove a genuine delivered programme or full autonomy.
 
+## 2026-12-05 - CHARLIE private delegated work evidence
+
+Reconcile the approved Render CEO first-loop scope with the existing work-ledger
+candidate. Require owner-bound source capture, atomic attempt claims, stale
+result/card rejection, retained status and independent result readback. Keep
+file-scope audit evidence distinct from release authority. Hermes, CORE and farm
+operations retain their separate boundaries; live acceptance remains open.
+
 ## 2026-12-05 - Conservative closure of uncertain mixer starts
 
 A strictly proven final OFF can close an interrupted mixer start without
