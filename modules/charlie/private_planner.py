@@ -29,10 +29,13 @@ def plan_owner_intent(text, context=None, *, environ=None, http_open=None):
     text = str(text or "").strip()
     deterministic = _deterministic_plan(text, context or {})
     policy = private_policy(environ)
-    if not policy["llm_enabled"] or (deterministic["confidence"] >= 0.92 and not _admin_subject(text, context or {})):
+    admin_family = bool(_admin_subject(text, context or {}) or "admin_work" in deterministic["type"])
+    if not policy["llm_enabled"]:
+        return _admin_clarification() if admin_family else deterministic
+    if deterministic["confidence"] >= 0.92 and not admin_family:
         return deterministic
     llm = _llm_plan(text, context or {}, policy, environ=environ, http_open=http_open)
-    return llm if llm.get("type") in ALLOWED_INTENTS else deterministic
+    return llm if llm.get("type") in ALLOWED_INTENTS else (_admin_clarification() if admin_family else deterministic)
 
 
 def _deterministic_plan(text, context):
@@ -207,13 +210,13 @@ def _validated_admin_semantics(text, subject, result):
     kind = str(result.get("type") or "")
     writes = {"complete_admin_work_item": "done", "resume_admin_work_item": "resume"}
     if kind not in writes:
-        return safe if kind == safe["type"] else _intent("read_admin_work_item", .8, {"work_item_id": subject["work_item_id"]})
+        return safe if kind == safe["type"] and kind == "read_admin_work_item" else _admin_clarification()
     confidence = result.get("confidence", 0)
     if type(confidence) not in (int, float) or not math.isfinite(confidence) or confidence < .9:
-        return safe
+        return _admin_clarification()
     meaning = result.get("administrative_meaning")
     if meaning is None:
-        return safe  # Only the complete positive grammar may authorize fallback.
+        return _admin_clarification()
     if (not isinstance(meaning, dict) or set(meaning) != {"speech_act", "polarity", "conditional", "desired_state"}
             or meaning["speech_act"] != "request" or meaning["polarity"] != "affirmative"
             or meaning["conditional"] is not False or meaning["desired_state"] != writes[kind]):
@@ -225,8 +228,54 @@ def _validated_admin_semantics(text, subject, result):
     # Model meaning may explain or clarify a request, never substitute another
     # effect based on an embedded noun/status question/completion word.
     if safe["type"] != kind or not safe["explicit_owner_command"]:
-        return safe
+        return _admin_clarification()
     return safe
+
+
+def _admin_clarification():
+    return _intent("clarify", .5, {"question": "I kept your work unchanged. Could you clarify what you want me to record, show, or do with the existing item?"})
+
+
+def _validated_initial_admin_semantics(text, result):
+    """Semantic request, source-bound content, closed worker and protected scope."""
+    kind = result.get("type")
+    confidence = result.get("confidence")
+    if (type(confidence) not in (int, float) or not math.isfinite(confidence) or confidence < .9
+            or result.get("risk_flags") or _protected_action(text)):
+        return _admin_clarification()
+    args = result.get("args") if isinstance(result.get("args"), dict) else {}
+    if kind == "read_admin_work_items":
+        closed = args.get("include_closed", False)
+        return _intent(kind, confidence, {"include_closed": closed}) if type(closed) is bool else _admin_clarification()
+    meaning = result.get("administrative_meaning")
+    if (kind != "create_admin_work_item" or not isinstance(meaning, dict)
+            or set(meaning) != {"speech_act", "polarity", "conditional", "desired_state"}
+            or meaning != {"speech_act": "request", "polarity": "affirmative", "conditional": False, "desired_state": "create"}
+            or meaning.get("conditional") is not False or _admin_ambiguous(text.rstrip("? "))):
+        return _admin_clarification()
+    worker = args.get("worker_type", "")
+    source_plan = _deterministic_plan(text, {})
+    if source_plan["args"].get("worker_type") and worker != source_plan["args"]["worker_type"]:
+        return _admin_clarification()
+    if worker not in ("", "release_pr_scope_review"):
+        return _admin_clarification()
+    if worker:
+        # Independently bind a direct review request, not an embedded status
+        # question/report or an alternative action suggested by the classifier.
+        request_prefix = r"(?:(?:please|asseblief)\s+)?(?:(?:can you|could you|would you|kan jy|sal jy|wil jy)\s+(?:(?:please|asseblief)\s+)?)?"
+        direct = re.match(request_prefix + r"(?:review|check|audit|inspect|assess|hersien|kontroleer|ondersoek)\b", text, re.I)
+        af_direct = re.fullmatch(request_prefix + r"PR\s*#?\s*1498\s+(?:hersien|kontroleer|ondersoek)(?:\s+asseblief)?[.!?]?", text, re.I)
+        if not (direct or af_direct):
+            return _admin_clarification()
+        if re.search(r"\b(?:or|of)\b", text, re.I):
+            return _admin_clarification()
+        targets = re.findall(r"\bPR\s*#?\s*(\d+)\b", text, re.I)
+        if not targets or set(targets) != {"1498"}:
+            return _admin_clarification()
+    elif _deterministic_plan(text, {})["type"] != "create_admin_work_item":
+        return _admin_clarification()
+    return _intent(kind, confidence, {"title": "Review PR #1498 against CHARLIE Render Release 1" if worker else text[:500],
+        "details": text[:4000], "worker_type": worker}, explicit=True)
 
 
 def _llm_plan(text, context, policy, *, environ=None, http_open=None):
@@ -239,8 +288,8 @@ def _llm_plan(text, context, policy, *, environ=None, http_open=None):
             "speech_act": "request, question, report, or conditional",
             "polarity": "affirmative or negative",
             "conditional": "boolean",
-            "desired_state": "done, resume, read, or other",
-            "instruction": "For an admin item include administrative_meaning with exactly these four fields. Interpret English/Afrikaans naturally. Preserve target; waiting is never done. An owner's status question/report is not a change request.",
+            "desired_state": "create, done, resume, read, or other",
+            "instruction": "For initial work creation or an admin item include administrative_meaning with exactly these four fields. Interpret English/Afrikaans naturally. Preserve target; waiting is never done. An owner's status question/report is not a change request.",
         },
         "instruction": "For administrative work preserve the existing item; never create another item for its retry. Questions, negations, conditions and waiting states are not completion commands. Return JSON only: type, confidence 0-1, args object, risk_flags array, explicit_owner_command boolean. Never invent mission ids or authority.",
     }
@@ -258,7 +307,10 @@ def _llm_plan(text, context, policy, *, environ=None, http_open=None):
             parsed = json.loads(response.read().decode("utf-8"))
         result = json.loads(parsed["choices"][0]["message"]["content"])
     except Exception:
-        return _deterministic_plan(text, context)
+        fallback = _deterministic_plan(text, context)
+        return _admin_clarification() if (_admin_subject(text, context) or "admin_work" in fallback["type"]) else fallback
+    if not isinstance(result, dict):
+        return _admin_clarification()
     intent_type = str(result.get("type") or "clarify")
     if intent_type not in ALLOWED_INTENTS:
         intent_type = "clarify"
@@ -266,7 +318,11 @@ def _llm_plan(text, context, policy, *, environ=None, http_open=None):
     admin = _admin_subject(text, context)
     if admin:
         return _validated_admin_semantics(text, admin, result)
-    if intent_type in {"complete_admin_work_item", "resume_admin_work_item"}:
+    if intent_type in {"create_admin_work_item", "read_admin_work_items"}:
+        return _validated_initial_admin_semantics(text, result)
+    if "admin_work" in _deterministic_plan(text, context)["type"] and "admin_work" not in intent_type:
+        return _admin_clarification()
+    if intent_type in {"complete_admin_work_item", "resume_admin_work_item", "read_admin_work_item"}:
         return _intent("clarify", .99, {"question": "Which existing work item do you mean?"})
     if intent_type == "read_mission":
         exact_mission_id = extract_mission_id(text)
