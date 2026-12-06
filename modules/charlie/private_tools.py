@@ -36,6 +36,7 @@ from modules.charlie.admin_work import (create_work_item, list_work_items, compl
 
 
 TOOL_FOR_INTENT = {
+    "read_email_admin": "email_admin",
     "executive_brief": "executive_brief", "read_core_status": "core_status", "read_queue": "queue",
     "read_blocked": "blocked", "read_mission": "mission", "read_workforce": "workforce",
     "read_analyst": "analyst", "read_decisions": "decisions", "create_mission": "create_mission",
@@ -75,6 +76,25 @@ def execute_private_tool(intent_type, args, runtime_context=None):
         return _classify_portfolio(args or {}, runtime_context=runtime_context)
     if tool.startswith("admin_work_"):
         return _admin_work(tool, args or {}, runtime_context=runtime_context)
+    if tool == "email_admin":
+        import os
+        if os.environ.get("CHARLIE_EMAIL_ENABLED") != "1":
+            return {"success": False, "status": "email_admin_not_activated",
+                "summary": "The Gmail Admin loop is not activated yet. Your existing CHARLIE work remains available."}, 503
+        from modules.charlie.email_store import email_brief
+        from modules.charlie.email_runtime import configured_binding, oauth_config
+        from modules.charlie.gmail_client import GmailError
+        try:
+            oauth_config()
+            binding = configured_binding()
+        except GmailError:
+            return {"success": False, "status": "email_configuration_unavailable",
+                "summary": "The Gmail connection configuration needs repair. I have not claimed a fresh inbox review."}, 503
+        if not isinstance(runtime_context, dict) or runtime_context.get("binding_id") != binding:
+            return {"success": False, "status": "email_owner_binding_required",
+                "summary": "Use the authenticated owner's private CHARLIE conversation."}, 403
+        result = email_brief(binding)
+        return result, 200 if result.get("success") else 503
     return globals()[f"_{tool}"](args or {})
 
 

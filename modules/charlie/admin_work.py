@@ -225,6 +225,50 @@ def claim_worker_run(binding_id, work_item_id, *, expected_version="", database_
     return {"success": True, "status": "work_item_claimed", "run_claim": run_id, "work_item": _item(updated)}, 200
 
 
+def retain_email_assessment(cursor, binding_id, source_message_id, lease_id, snapshot, packet):
+    """Canonical ledger extension for the approved connector's tool-source family.
+
+    Caller owns the atomic source/evidence transaction. The database independently
+    requires the current private connector lease and exact owner-bound tool source;
+    no email is rewritten as an authenticated owner's command.
+    """
+    from modules.charlie.gmail_client import MAILBOX, SCOPE, GmailError
+    assessment = packet["assessment"]
+    work_id = stable_id("AWI", source_message_id)
+    status = "waiting_external" if assessment["disposition"] == "waiting_external" else "waiting_owner"
+    cursor.execute("""insert into public.charlie_admin_work_items
+        (work_item_id,binding_id,source_message_id,title,details,status,assigned_agent,next_action,due_at,worker_result,evidence,worker_run_id)
+        select %(work)s,%(binding)s,m.message_id,%(title)s,%(details)s,%(status)s,'charlie-admin',
+            %(next)s,%(due)s,%(result)s::jsonb,%(evidence)s::jsonb,%(run)s
+        from public.charlie_conversation_messages m
+        join public.charlie_conversation_threads t on t.thread_id=m.thread_id
+        join public.charlie_owner_bindings b on b.binding_id=t.binding_id and b.status='active'
+        join app_private.charlie_gmail_connections c on c.binding_id=b.binding_id
+        where m.message_id=%(source)s and t.binding_id=%(binding)s and m.role='tool'
+          and m.metadata_json->>'source'='gmail' and m.metadata_json->>'mailbox'=%(mailbox)s
+          and m.metadata_json->>'thread_id'=%(thread)s and c.mailbox=%(mailbox)s and c.scope=%(scope)s
+          and c.status='connected' and c.lease_id=%(lease)s and c.lease_until>clock_timestamp()
+        on conflict(source_message_id) do update set
+            status=case when charlie_admin_work_items.status in ('done','cancelled')
+                then charlie_admin_work_items.status else excluded.status end,
+            details=excluded.details,next_action=excluded.next_action,due_at=excluded.due_at,
+            worker_result=excluded.worker_result,evidence=excluded.evidence,
+            worker_run_id=excluded.worker_run_id,updated_at=now()
+        where charlie_admin_work_items.binding_id=excluded.binding_id
+            and charlie_admin_work_items.assigned_agent='charlie-admin'
+        returning work_item_id""", {"work": work_id, "binding": binding_id,
+            "source": source_message_id, "mailbox": MAILBOX, "scope": SCOPE, "lease": lease_id,
+            "thread": snapshot["thread_id"], "title": assessment["title"], "details": assessment["summary"],
+            "status": status, "next": assessment["next_action"], "due": assessment["due_at"],
+            "result": json.dumps(packet, ensure_ascii=False, allow_nan=False),
+            "evidence": json.dumps({"source": packet["sources"], "assessment_only": True,
+                                    "business_completed": False}, ensure_ascii=False, allow_nan=False),
+            "run": packet["agent"]["run_id"]})
+    if not cursor.fetchone():
+        raise GmailError("gmail_work_source_or_lease_collision")
+    return work_id
+
+
 def _item(row):
     return {
         "work_item_id": str(row[0]), "title": str(row[2] or ""), "details": str(row[3] or ""),

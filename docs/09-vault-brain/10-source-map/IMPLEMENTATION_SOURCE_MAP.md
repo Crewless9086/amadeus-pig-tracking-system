@@ -1,5 +1,33 @@
 # Implementation Source Map
 
+## CHARLIE private Gmail Admin — Phase Two
+
+- Authority: `02-agents/owner-command/ADMIN.md`, owner-command CHARLIE and the
+  shared evidence/testing/deployment standards. Source implementation does not
+  establish a Google grant, activation or a live independent cycle.
+- `modules/charlie/gmail_client.py` owns the fixed-account read-only API surface,
+  hosted offline OAuth and encrypted refresh-token transport.
+- `email_routes.py` uses the existing strict owner session, a session/config-bound
+  one-use state and PKCE. It returns Google directly to the hosted callback.
+- `email_sync.py` retains resumable 30-day Inbox/Sent and older-unread coverage,
+  with live history interleaved so initial backfill does not delay new replies.
+- `modules/agents/charlie_admin.py` uses the existing registered-agent runtime
+  and shared budgeted model. Email is untrusted source data, never tool authority.
+- `email_store.py` owns connector/source metadata and transactional links to the
+  existing Admin work ledger and immutable tool evidence. It creates no second
+  case board, mission queue, service or n8n dependency.
+- `email_runtime.py` is opt-in within the existing hosted process. Canonical leases
+  arbitrate workers/restarts; due time and current source instance are retained.
+  Only email events are consumed from the existing outbox; uncertain delivery is
+  held, not blindly retried.
+- `scripts/charlie_email_contract.py` and its fixed catalogue extend only the
+  closed migration runner from the immutable 21-entry prefix to Gmail22. Actual
+  migration, Google configuration/consent, deployment and live Telegram acceptance
+  remain separately evidenced release facts.
+- `tests/test_charlie_email_*.py`, `test_charlie_gmail_client.py` and the Phase Two
+  native workflow qualify synthetic providers and owned PostgreSQL17; they do
+  not claim a live Gmail/Telegram outcome.
+
 ## CHARLIE private Phase One work loop
 
 - Authority: owner-command CHARLIE, the Mission Workflow and the shared evidence

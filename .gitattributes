@@ -1,1 +1,4 @@
 green_print_bridge/rootfs/*.sh text eol=lf
+/deploy/certs/supabase-provider-prod-ca-2021.crt -text
+/scripts/charlie_email_catalog.json text eol=lf
+/supabase/migrations/20261206112436_charlie_gmail_readonly_admin.sql text eol=lf

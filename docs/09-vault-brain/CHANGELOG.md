@@ -1,5 +1,14 @@
 # Vault Brain Changelog
 
+## 2026-12-06 - CHARLIE read-only Gmail Admin preparation
+
+Record Charl's approved Phase Two goal: reduce his workload with one native
+Admin specialist, durable Gmail authorization and the existing shared work
+ledger/private Telegram channel. Define fixed first-account read-only authority,
+whole-thread evidence, visible catch-up/holds, same-item follow-up, budget reuse
+and later independent-cycle acceptance. Preserve Hermes/n8n and distinguish source
+qualification from actual grant, activation, migration, delivery and live proof.
+
 ## 2026-12-05 - CHARLIE private delegated work evidence
 
 Reconcile the approved Render CEO first-loop scope with the existing work-ledger

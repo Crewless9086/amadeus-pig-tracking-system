@@ -1,0 +1,85 @@
+name: CHARLIE Phase Two Gmail Admin
+on:
+  pull_request:
+    paths:
+      - 'modules/charlie/**'
+      - 'modules/agents/charlie_admin.py'
+      - 'scripts/*charlie*email*'
+      - 'scripts/run_render_production_migrations.py'
+      - 'supabase/migrations/*charlie_gmail*'
+      - 'tests/test_charlie_email*'
+      - 'tests/test_charlie_gmail*'
+      - 'app.py'
+      - 'deploy/certs/**'
+      - '.github/workflows/charlie-phase-two-tests.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  gmail-admin:
+    name: Gmail Admin / Python ${{ matrix.python }} / psycopg ${{ matrix.psycopg }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - python: '3.14'
+            psycopg: '3.3.7'
+          - python: '3.12'
+            psycopg: '3.2.0'
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_DB: charlie_phase_two_test
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports: ['55494:5432']
+        options: >-
+          --health-cmd "pg_isready -U postgres -d charlie_phase_two_test"
+          --health-interval 10s --health-timeout 5s --health-retries 5
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      PYTHON_DOTENV_DISABLED: '1'
+      CHARLIE_EMAIL_TEST_DATABASE_URL: postgresql://postgres@127.0.0.1:55494/charlie_phase_two_test
+      RENDER_MIGRATION_TEST_DATABASE_URL: postgresql://postgres@127.0.0.1:55494/render_migration_rail_test
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m pip install -r requirements.txt pytest "psycopg[binary]==${{ matrix.psycopg }}"
+      - name: Create isolated full-rail database
+        run: |
+          python -B - <<'PY'
+          import os,psycopg
+          with psycopg.connect(os.environ['CHARLIE_EMAIL_TEST_DATABASE_URL'],autocommit=True) as db:
+              assert db.info.dbname=='charlie_phase_two_test' and db.info.host=='127.0.0.1'
+              db.execute('create database render_migration_rail_test')
+          PY
+      - name: Qualify real transactions, owner routes, registered specialist and replay
+        run: python -B -m pytest -q -ra -p no:cacheprovider tests/test_charlie_email_*.py tests/test_charlie_gmail_client.py
+      - name: Record exact native tuple and source identities
+        shell: bash
+        run: |
+          python -B - <<'PY'
+          import hashlib,json,os,platform,subprocess,sys
+          from pathlib import Path
+          import psycopg
+          from psycopg import pq
+          files=subprocess.check_output(['git','ls-files','-z']).decode().split('\0')
+          selected=[p for p in files if p and (p.startswith(('modules/charlie/','modules/agents/charlie_admin','scripts/charlie_email','deploy/certs/','tests/test_charlie_email','tests/test_charlie_gmail')) or p in ('app.py','scripts/run_render_production_migrations.py','.github/workflows/charlie-phase-two-tests.yml') or '20261206112436_charlie_gmail' in p)]
+          with psycopg.connect(os.environ['CHARLIE_EMAIL_TEST_DATABASE_URL']) as db:
+              assert db.info.dbname=='charlie_phase_two_test' and db.info.host=='127.0.0.1'
+              server=db.info.server_version
+          packet={'head':subprocess.check_output(['git','rev-parse','HEAD']).decode().strip(),
+              'python':sys.version,'implementation':platform.python_implementation(),
+              'psycopg':psycopg.__version__,'libpq':pq.version(),'postgres':server,
+              'sources':{p:hashlib.sha256(Path(p).read_bytes()).hexdigest() for p in sorted(selected)},
+              'qualification':'owned disposable database and synthetic providers; no live Gmail/Telegram claim'}
+          Path('native-proof.json').write_text(json.dumps(packet,indent=2,sort_keys=True)+'\n',encoding='utf-8')
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: charlie-phase-two-native-${{ matrix.python }}-${{ matrix.psycopg }}
+          path: native-proof.json

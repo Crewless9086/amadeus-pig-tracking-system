@@ -147,3 +147,6 @@ def _ensure_defaults():
     if "charlie-release-auditor" not in _REGISTRY:
         from modules.agents.charlie_release_auditor import CHARLIE_RELEASE_AUDITOR
         register_agent(CHARLIE_RELEASE_AUDITOR)
+    if "charlie-admin" not in _REGISTRY:
+        from modules.agents.charlie_admin import CHARLIE_ADMIN
+        register_agent(CHARLIE_ADMIN)

@@ -20,6 +20,9 @@ class ExecutiveCapability:
 
 
 CAPABILITIES = (
+    ExecutiveCapability("read_email_admin", "private_email", "auto", "Private Gmail connector coverage + canonical Admin work ledger",
+        ("gmail", "email", "inbox", "mailbox", "e-pos", "posbus"),
+        "Read retained findings, pending/held coverage and same-item email follow-ups for charlnieuwendyk@gmail.com only; no mailbox changes."),
     ExecutiveCapability("read_core_status", "engineering", "auto", "Supabase charlie_missions + runner heartbeat", ("core", "runner", "active", "running", "progress", "overnight"), "Read current CORE and runner truth.", ("read_blocked",)),
     ExecutiveCapability("read_blocked", "engineering", "auto", "Supabase charlie_missions + block adjudicator", ("blocked", "stuck", "failed", "recover"), "Explain blocked work and distinguish recovery from owner discretion."),
     ExecutiveCapability("read_queue", "engineering", "auto", "Supabase charlie_missions", ("queue", "missions", "next", "approved", "backlog"), "Read the authoritative mission queue."),
