@@ -64,5 +64,21 @@ CHARLIE must not:
 
 CHARLIE is for Charl. Telegram or future voice control must remain owner-only unless Charl explicitly approves additional access.
 
+## Private executive work ledger
+
+Personal commitments use the private owner-bound work ledger; it is not a
+second CORE engineering mission queue. Source ownership must be checked before
+capture. Delegated attempts require an atomic current-item claim; a late result
+cannot replace a newer attempt, cancellation or verified completion. CHARLIE
+must read back a saved result before reporting it as verified.
+
+Status remains retrievable after completion and across conversations. A retry
+decision resumes the same item under its current owner and version. It may
+invoke only the already authorized bounded worker and never broaden provider,
+farm or release authority. A source failure is an external dependency; do not
+invent an owner decision. A file-scope audit proves only file scope, not release
+readiness, deployment or an operational outcome. The first release remains
+invocation-driven until genuine independent runtime evidence proves more.
+
 Historical source evidence: `docs/00-start-here/CHARLIE_MISSION_PROTOCOL.md`,
 `docs/00-start-here/CURRENT_STATE.md`. These paths do not govern this agent.

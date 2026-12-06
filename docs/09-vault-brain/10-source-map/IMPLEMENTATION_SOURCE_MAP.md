@@ -1,5 +1,24 @@
 # Implementation Source Map
 
+## CHARLIE private Phase One work loop
+
+- Authority: owner-command CHARLIE, the Mission Workflow and the shared evidence
+  and deployment standards. The saved Render CEO plan is scope evidence.
+- `modules/charlie/admin_work.py` owns private source-bound capture, retained
+  status, atomic worker claims, stale-result rejection and canonical readback.
+- `private_planner.py`, `private_tools.py` and `private_runtime.py` adapt the
+  existing owner-only ingress to that ledger, including same-item retry cards.
+- `modules/agents/charlie_release_auditor.py` uses the existing agent runtime
+  for a read-only current-PR file-scope result; it grants no release authority.
+  Its focused role is `02-agents/charlie-core/RELEASE_AUDITOR.md`.
+- `tests/test_charlie_admin_work_postgres.py` qualifies real transactions and a
+  multi-turn private webhook journey against an explicitly local disposable DB.
+  The separate Phase One workflow targets PostgreSQL 17. Neither proves live
+  Telegram delivery or autonomous operation.
+- `docs/06-operations/CHARLIE_ADMIN_FIRST_RELEASE.md` records reconciliation,
+  the separate PR1500 dependency and the closed Render migration-rail gap.
+  No migration application or shared-service release is inferred.
+
 ## ROOTLINE provider economy and input-health visibility — 20 November 2026
 
 - Owner authority: ROOTLINE Water And Energy Rules, provider economy and visible

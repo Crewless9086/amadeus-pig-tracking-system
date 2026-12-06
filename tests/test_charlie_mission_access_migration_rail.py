@@ -17,9 +17,19 @@ from tests.test_rootline_zone_containment_index_migration import (
     accounting_ready, predecessor, purpose_predecessor,
 )
 
-ALL = rail.ALLOWLIST
+ALL = rail.ALLOWLIST[:next(i + 1 for i, item in enumerate(rail.ALLOWLIST) if item.migration_id == access.MIGRATION_ID)]
 ROOTLINE_PREFIX = ALL[:-1]
 ITEM = ALL[-1]
+
+
+@pytest.fixture(autouse=True)
+def closed_security_profile(request):
+    """Retain the exact historical security20 ceremony when later tails exist."""
+    if request.module.__name__ == __name__:
+        with patch.object(rail, "ALLOWLIST", ALL):
+            yield
+    else:
+        yield
 
 
 def db():

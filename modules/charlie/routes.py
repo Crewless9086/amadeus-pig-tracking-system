@@ -164,7 +164,7 @@ def charlie_build_relay_telegram_webhook_route():
         result, status_code = handle_private_telegram_webhook(payload, headers=request.headers)
         if status_code == 403:
             result, status_code = handle_charlie_telegram_webhook(payload, headers=request.headers)
-    elif private_policy().get("explicitly_enabled") and (not callback_data or callback_data.startswith("cp:")):
+    elif private_policy().get("explicitly_enabled") and (not callback_data or callback_data.startswith(("cp:", "aw:"))):
         result, status_code = handle_private_telegram_webhook(payload, headers=request.headers)
     else:
         result, status_code = handle_charlie_telegram_webhook(payload, headers=request.headers)
