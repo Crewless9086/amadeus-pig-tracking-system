@@ -178,10 +178,42 @@ def _admin_ambiguous(text):
     return bool(re.search(r"[?\"“”]|\b(?:not|never|don't|dont|do not|if|unless|when|until|before|after|once|provided|assuming|later|tomorrow|sodra|mits|nadat|voordat|nie|moenie|as|indien|tensy|wanneer|eers|deploy|merge|migrate|restart|delete|send|publish|pay)\b", text, re.I))
 
 
+def _release_review_target_matches(text, *, require_pr=False):
+    """Bind explicit provider/repository/PR references to the closed specialist."""
+    from urllib.parse import urlsplit
+    repository = "crewless9086/amadeus-pig-tracking-system"
+    numbers = re.findall(r"\bPR\s*#?\s*(\d+)\b", text, re.I)
+    urls = re.findall(r"https?://[^\s<>`\"]+", text, re.I)
+    remainder = text
+    for raw in urls:
+        try:
+            url = urlsplit(raw.rstrip(".,;!?"))
+            port = url.port
+        except ValueError:
+            return False
+        path = url.path.rstrip("/").lower()
+        expected = "/" + repository + "/pull/1498"
+        api_expected = "/repos/" + repository + "/pulls/1498"
+        if (url.username or url.password or port not in (None, 443)
+                or not ((url.hostname == "github.com" and path in (expected, expected + "/files"))
+                        or (url.hostname == "api.github.com" and path == api_expected))):
+            return False
+        numbers.append("1498")
+        remainder = remainder.replace(raw, "")
+    for repo, number in re.findall(r"(?<![\w./])([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)(?:#(\d+))?", remainder):
+        if repo.lower() != repository:
+            return False
+        if number:
+            numbers.append(number)
+    return (not require_pr or bool(numbers)) and all(number == "1498" for number in numbers)
+
+
 def _admin_plan(text, subject):
     if subject.get("ambiguous"):
         return _intent("clarify", .99, {"question": "Which single complete AWI ID should I act on?"})
     args = {"work_item_id": subject["work_item_id"]}
+    if not _release_review_target_matches(text):
+        return _admin_clarification()
     value = text.strip().lower()
     # 'as' is a completion complement in English, not an Afrikaans condition;
     # accept it ONLY in the complete positive grammar below, never by prefix.
@@ -209,11 +241,11 @@ def _validated_admin_semantics(text, subject, result):
         return safe
     kind = str(result.get("type") or "")
     writes = {"complete_admin_work_item": "done", "resume_admin_work_item": "resume"}
-    if kind not in writes:
-        return safe if kind == safe["type"] and kind == "read_admin_work_item" else _admin_clarification()
     confidence = result.get("confidence", 0)
-    if type(confidence) not in (int, float) or not math.isfinite(confidence) or confidence < .9:
+    if type(confidence) not in (int, float) or not math.isfinite(confidence) or not .9 <= confidence <= 1:
         return _admin_clarification()
+    if kind not in writes:
+        return _intent("read_admin_work_item", confidence, {"work_item_id": subject["work_item_id"]}) if kind == safe["type"] and kind == "read_admin_work_item" else _admin_clarification()
     meaning = result.get("administrative_meaning")
     if meaning is None:
         return _admin_clarification()
@@ -240,7 +272,7 @@ def _validated_initial_admin_semantics(text, result):
     """Semantic request, source-bound content, closed worker and protected scope."""
     kind = result.get("type")
     confidence = result.get("confidence")
-    if (type(confidence) not in (int, float) or not math.isfinite(confidence) or confidence < .9
+    if (type(confidence) not in (int, float) or not math.isfinite(confidence) or not .9 <= confidence <= 1
             or result.get("risk_flags") or _protected_action(text)):
         return _admin_clarification()
     args = result.get("args") if isinstance(result.get("args"), dict) else {}
@@ -269,8 +301,7 @@ def _validated_initial_admin_semantics(text, result):
             return _admin_clarification()
         if re.search(r"\b(?:or|of)\b", text, re.I):
             return _admin_clarification()
-        targets = re.findall(r"\bPR\s*#?\s*(\d+)\b", text, re.I)
-        if not targets or set(targets) != {"1498"}:
+        if not _release_review_target_matches(text, require_pr=True):
             return _admin_clarification()
     elif _deterministic_plan(text, {})["type"] != "create_admin_work_item":
         return _admin_clarification()

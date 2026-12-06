@@ -367,3 +367,34 @@ class CharlieAdminSemanticEntryTests(unittest.TestCase):
                 self.assertNotEqual(self.classify(text, proposal)["type"], "create_admin_work_item")
         changed = {**proposal, "args": {"worker_type": "arbitrary_worker"}}
         self.assertEqual(self.classify("Review PR #1498", changed)["type"], "clarify")
+
+
+class CharlieRetainedSemanticUncertaintyTests(unittest.TestCase):
+    def test_foreign_pr_suffix_cannot_retarget_fixed_worker(self):
+        from modules.charlie.private_planner import _validated_admin_semantics
+        item = "AWI-1234567890ABCDEF1234"
+        subject = {"work_item_id": item, "reference": "explicit"}
+        proposal = {"type": "resume_admin_work_item", "confidence": .99, "args": {"work_item_id": item},
+            "administrative_meaning": {"speech_act": "request", "polarity": "affirmative", "conditional": False, "desired_state": "resume"}}
+        for text in (f"Retry {item} review PR #1499", f"Hervat {item} kontroleer PR #1499", f"Retry {item} review PR #1498 in another/repository", f"Retry {item} review https://github.com/another/repository/pull/1498", f"Retry {item} review another/repository#1498"):
+            self.assertEqual(_validated_admin_semantics(text, subject, proposal)["type"], "clarify")
+
+    def test_read_uncertainty_is_not_promoted_to_deterministic_confidence(self):
+        from modules.charlie.private_planner import _validated_admin_semantics
+        item = "AWI-1234567890ABCDEF1234"; subject = {"work_item_id": item, "reference": "explicit"}
+        for confidence in (None, "0.99", float("nan"), .3, True):
+            result = _validated_admin_semantics(f"Is {item} done?", subject,
+                {"type": "read_admin_work_item", "confidence": confidence})
+            self.assertEqual(result["type"], "clarify")
+        result = _validated_admin_semantics(f"Is {item} done?", subject,
+            {"type": "read_admin_work_item", "confidence": .91})
+        self.assertEqual(result["confidence"], .91)
+
+
+class CharlieClosedReviewTargetTests(unittest.TestCase):
+    def test_complete_source_target_family(self):
+        from modules.charlie.private_planner import _release_review_target_matches
+        for text in ("PR #1498", "PR1498 in Crewless9086/amadeus-pig-tracking-system", "Crewless9086/amadeus-pig-tracking-system#1498", "https://github.com/Crewless9086/amadeus-pig-tracking-system/pull/1498", "https://api.github.com/repos/Crewless9086/amadeus-pig-tracking-system/pulls/1498"):
+            self.assertTrue(_release_review_target_matches(text, require_pr=True), text)
+        for text in ("PR #1499", "PR #1498 in another/repository", "another/repository#1498", "https://github.com/another/repository/pull/1498", "https://github.com/Crewless9086/amadeus-pig-tracking-system/pull/1499", "https://gitlab.com/Crewless9086/amadeus-pig-tracking-system/pull/1498"):
+            self.assertFalse(_release_review_target_matches(text, require_pr=True), text)

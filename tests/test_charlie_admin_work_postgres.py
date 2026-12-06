@@ -110,7 +110,24 @@ class CharlieAdminPostgresTests(unittest.TestCase):
         def sender(chat, text, **kwargs):
             sent.append((chat, text, kwargs))
             return {"success": True, "status": "sent"}, 200
-        # The real registered runtime still assesses source evidence; only HTTP is replaced.
+        # Real planner and transactions; provider/model HTTP responses are synthetic.
+        journey_env = {**ENV, "CHARLIE_LLM_ENABLED": "1", "CHARLIE_LLM_MODEL": "gpt-4.1-mini", "OPENAI_API_KEY": "synthetic"}
+        def semantic(request, **kwargs):
+            prompt = json.loads(json.loads(request.data)["messages"][-1]["content"])
+            text = prompt["owner_text"]
+            if text.startswith("Review PR"):
+                plan = {"type": "create_admin_work_item", "args": {"worker_type": "release_pr_scope_review"},
+                    "administrative_meaning": {"speech_act": "request", "polarity": "affirmative", "conditional": False, "desired_state": "create"}}
+            elif text == "my completed work":
+                plan = {"type": "read_admin_work_items", "args": {"include_closed": True}}
+            else:
+                plan = {"type": "read_admin_work_item", "args": {"work_item_id": prompt["admin_target"]["work_item_id"]}}
+            plan.update(confidence=.99, risk_flags=[])
+            class Response:
+                def __enter__(self): return self
+                def __exit__(self, *args): return False
+                def read(self): return json.dumps({"choices": [{"message": {"content": json.dumps(plan)}}]}).encode()
+            return Response()
         from modules.agents.charlie_release_auditor import REQUIRED_FILES
         meta = {"number": 1498, "head": {"sha": "a" * 40}, "base": {"sha": "b" * 40,
                 "repo": {"full_name": "Crewless9086/amadeus-pig-tracking-system"}}, "changed_files": len(REQUIRED_FILES)}
@@ -119,33 +136,34 @@ class CharlieAdminPostgresTests(unittest.TestCase):
             if failed:
                 raise OSError("temporary source outage")
             return json.dumps([{"filename": name} for name in REQUIRED_FILES] if "/files?" in url else meta)
-        with patch.dict(os.environ, {"DATABASE_URL": URL}), patch("modules.agents.charlie_release_auditor._get_text", side_effect=source):
+        with patch.dict(os.environ, {"DATABASE_URL": URL}), patch("modules.agents.charlie_release_auditor._get_text", side_effect=source), patch("modules.charlie.private_planner.budgeted_urlopen", side_effect=semantic) as semantic_call:
             first = payload("first", "Review PR #1498 against the CHARLIE Render release")
-            self.assertEqual(handle_private_telegram_webhook(first, HEADERS, environ=ENV, sender=sender)[1], 200)
+            self.assertEqual(handle_private_telegram_webhook(first, HEADERS, environ=journey_env, sender=sender)[1], 200)
             self.assertIn("waiting_external", sent[-1][1])
             card = sent[-1][2]["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
             self.assertLessEqual(len(card.encode()), 64)
             with self.psycopg.connect(URL) as db:
                 item = db.execute("select work_item_id from public.charlie_admin_work_items").fetchone()[0]
-            self.assertEqual(handle_private_telegram_webhook(first, HEADERS, environ=ENV, sender=sender)[0]["status"], "duplicate_update_ignored")
+            self.assertEqual(handle_private_telegram_webhook(first, HEADERS, environ=journey_env, sender=sender)[0]["status"], "duplicate_update_ignored")
             failed = False
             callback = {"update_id": "retry", "callback_query": {"id": "decision1", "from": {"id": 10},
                         "message": {"chat": {"id": 10, "type": "private"}}, "data": card}}
-            handle_private_telegram_webhook(callback, HEADERS, environ=ENV, sender=sender, callback_answerer=lambda *a, **k: ({}, 200))
+            handle_private_telegram_webhook(callback, HEADERS, environ=journey_env, sender=sender, callback_answerer=lambda *a, **k: ({}, 200))
             self.assertIn("| done |", sent[-1][1])
-            handle_private_telegram_webhook(payload("later", f"Is {item} done?"), HEADERS, environ=ENV, sender=sender)
+            handle_private_telegram_webhook(payload("later", f"Is {item} done?"), HEADERS, environ=journey_env, sender=sender)
             self.assertIn("| done |", sent[-1][1])
-            handle_private_telegram_webhook(payload("context", "What happens next"), HEADERS, environ=ENV, sender=sender)
+            handle_private_telegram_webhook(payload("context", "What happens next"), HEADERS, environ=journey_env, sender=sender)
             self.assertIn(item, sent[-1][1])
-            handle_private_telegram_webhook(payload("all", "my completed work"), HEADERS, environ=ENV, sender=sender)
+            handle_private_telegram_webhook(payload("all", "my completed work"), HEADERS, environ=journey_env, sender=sender)
             self.assertIn(item, sent[-1][1])
             callback["update_id"] = "stale-decision"
             callback["callback_query"]["id"] = "decision2"
-            response = handle_private_telegram_webhook(callback, HEADERS, environ=ENV, sender=sender, callback_answerer=lambda *a, **k: ({}, 200))
+            response = handle_private_telegram_webhook(callback, HEADERS, environ=journey_env, sender=sender, callback_answerer=lambda *a, **k: ({}, 200))
             self.assertEqual(response[0]["action_status_code"], 409)
             denied = payload("intruder", "Review PR #1498")
             denied["message"]["from"]["id"] = 11
-            self.assertEqual(handle_private_telegram_webhook(denied, HEADERS, environ=ENV, sender=sender)[0]["status"], "unauthorized_update_ignored")
+            self.assertEqual(handle_private_telegram_webhook(denied, HEADERS, environ=journey_env, sender=sender)[0]["status"], "unauthorized_update_ignored")
+            self.assertEqual(semantic_call.call_count, 4)
             with self.psycopg.connect(URL) as db:
                 self.assertEqual(db.execute("select count(*) from public.charlie_admin_work_items").fetchone()[0], 1)
                 self.assertEqual(db.execute("select count(*) from public.charlie_tool_executions where tool_name like 'agent.charlie-release-auditor.%'").fetchone()[0], 2)
