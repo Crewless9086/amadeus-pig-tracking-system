@@ -716,13 +716,28 @@ def test_realistic_cycle_budget_reuses_program_and_narrows_managed_reads(monkeyp
         report_at=journey.now(); entered=elapsed()
         database=MemoryProgrammeDB()
         database.plans[journey.saved_program['operating_date']]=deepcopy(journey.saved_program)
+        lightweight_reads=[]; report_connections=[]
         def connection(**kwargs):
+            report_connections.append(kwargs)
             base=database.connect()
             original_cursor=base.cursor
             def cursor():
                 value=original_cursor(); execute=value.execute
                 def measured(sql,params=None):
                     journey.client.backend.advance(1.5)
+                    if "then g.plan_json-'recent_irrigation_history' else g.plan_json end" in sql:
+                        # The lightweight query binds version before date. The
+                        # shared memory double otherwise treats version as date
+                        # and falsely reports a missing durable programme.
+                        assert params == (plan.DAILY_PROGRAM_VERSION, journey.saved_program['operating_date'])
+                        result=execute(sql,(params[1],))
+                        assert len(base.rows)==1
+                        row=list(base.rows[0]); packet=deepcopy(row[0])
+                        if packet.get('success') is True and packet.get('daily_program',{}).get('version')==params[0]:
+                            packet.pop('recent_irrigation_history',None)
+                        row[0]=packet; base.rows[0]=tuple(row)
+                        lightweight_reads.append(params[1])
+                        return result
                     return execute(sql,params)
                 value.execute=measured
                 return value
@@ -738,6 +753,11 @@ def test_realistic_cycle_budget_reuses_program_and_narrows_managed_reads(monkeyp
             result=specialist.refresh_current_rootline_specialist_result(
                 now=report_at,evidence_cutoff=report_at,database_url='offline')
         assert result['success'] is True,result
+        # One evidence read precedes the fresh owned reporting session.
+        assert lightweight_reads == [journey.saved_program['operating_date']]*2
+        assert len(report_connections)==2
+        assert report_connections[0]['read_only'] is True
+        assert report_connections[1]['read_only'] is False and report_connections[1]['read_committed'] is True
         receipt=_canonical_rootline_plan_receipt(result)
         assert receipt['readback_bound'] is True,receipt
         answer=compose_rootline(result,language='en')
