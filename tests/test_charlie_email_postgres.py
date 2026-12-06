@@ -216,3 +216,38 @@ def test_lease_expiring_during_assessment_rolls_back_all_evidence(setup, monkeyp
         for table in ("charlie_admin_work_items", "charlie_tool_executions", "charlie_owner_intents", "charlie_notification_outbox"):
             assert db.execute("select count(*) from public." + table).fetchone()[0] == 0
         assert db.execute("select status from public.charlie_email_sources").fetchone()[0] == "pending"
+
+
+
+def test_held_retries_rotate_without_losing_new_pending_priority(setup):
+    import psycopg
+    lease = store.claim_cycle("OWNER", setup, database_url=URL)["lease_id"]
+    with psycopg.connect(URL) as db:
+        for number in range(4):
+            db.execute("""insert into public.charlie_email_sources
+                (binding_id,mailbox,thread_id,status,hold_reason,latest_message_at,updated_at)
+                values ('OWNER',%s,%s,'held',%s,%s::timestamptz,%s::timestamptz)""",
+                (MAILBOX, f"held-{number}", "admin_model_budget_held" if number==3 else "gmail_large_thread_held",
+                 "2026-12-06T10:00:00Z" if number<3 else "2026-11-01T10:00:00Z",
+                 f"2000-01-01T00:00:0{number}Z"))
+    first = store.pending_threads("OWNER", lease, database_url=URL)
+    assert first == ["held-0","held-1","held-2"]
+    for thread in first:
+        store.hold_thread("OWNER",lease,thread,"gmail_large_thread_held",database_url=URL)
+    second = store.pending_threads("OWNER",lease,database_url=URL)
+    assert second[0]=="held-3"  # older recoverable hold cannot be monopolized
+    with psycopg.connect(URL) as db:
+        db.execute("""insert into public.charlie_email_sources
+            (binding_id,mailbox,thread_id,status,latest_message_at)
+            values ('OWNER',%s,'new-pending','pending','2026-12-06T11:00:00Z')""",(MAILBOX,))
+    assert store.pending_threads("OWNER",lease,database_url=URL)[0]=="new-pending"
+    seen=set()
+    # With the finite pending page assessed, repeated held failures rotate every row.
+    with psycopg.connect(URL) as db:
+        db.execute("update public.charlie_email_sources set status='assessed' where thread_id='new-pending'")
+    for _ in range(5):
+        chosen=store.pending_threads("OWNER",lease,database_url=URL)
+        seen.update(chosen)
+        for thread in chosen:
+            store.hold_thread("OWNER",lease,thread,"synthetic_remains_held",database_url=URL)
+    assert seen=={f"held-{i}" for i in range(4)}

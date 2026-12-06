@@ -217,7 +217,9 @@ def pending_threads(binding_id, lease_id, **db):
         _require_lease(cursor, binding_id, lease_id)
         cursor.execute("""select thread_id from public.charlie_email_sources
             where binding_id=%s and status in ('pending','held')
-            order by case status when 'pending' then 0 else 1 end,latest_message_at desc nulls last,updated_at,thread_id limit 3""", (binding_id,))
+            order by case status when 'pending' then 0 else 1 end,
+                case when status='pending' then latest_message_at end desc nulls last,
+                updated_at,thread_id limit 3""", (binding_id,))
         return [row[0] for row in cursor.fetchall()]
 
 
