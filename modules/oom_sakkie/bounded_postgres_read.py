@@ -41,6 +41,17 @@ _ROOTLINE_PRIVATE_SQL_SHA256 = frozenset({
     # rootline_irrigation_execution_store.py: select review_json->'rootline_execution'
     "a5dc0392afb38780a2ef73a445b0bc3d91898857d14410bc4ead595845cd52c0",
 })
+# Separate closed transaction: _assess_borehole_conditions owns this connection
+# from advisory lock through its append-only INSERT. Never union this profile
+# with the private no-send contract or borrow it across provider callbacks.
+_ROOTLINE_CONDITIONS_SQL_SHA256 = frozenset({
+    # output lock, database clock, prior generation, full borehole history, INSERT
+    "a3ae97780e4389008d2f28f8c1365252fb73095a28e04788ba77c1c5b2c35066",
+    "4c502774edf949ff930d80b711b719e6852a76df012e9c2f0e4409b53b0b0cc0",
+    "974dc664897947809e4016528059bbed39740b420c00a18d55add23a58525d17",
+    "117c6f9c65cb3808646e017a6b782568d2b672635f47dda000d4adddc90d4cb3",
+    "1b8ba0058e849a33491806b786a808e38776b812ef3deb26624fb63460cf00cf",
+})
 _CONFIGURATION_SQL = ("select set_config(\'statement_timeout\',%s,true),"
     "set_config(\'lock_timeout\',%s,true),current_setting(\'transaction_isolation\')")
 _ISOLATION_SQL = "set transaction isolation level read committed"
@@ -122,23 +133,31 @@ def connect_bounded_read(*, database_url=None, connect=None,
 
 def connect_bounded_rootline_postgres(*, database_url=None, connect=None, read_only=True,
                                       connect_deadline_seconds=None, reuse_local_settings=False,
-                                      read_committed=False, native_begin_read_committed=False):
+                                      read_committed=False, native_begin_read_committed=False,
+                                      local_settings_profile="private_no_send"):
     """ROOTLINE pooled session with transaction-local deadline enforcement."""
     return connect_bounded_postgres(database_url=database_url, connect=connect,
         read_only=read_only, enforce_transaction_local=True,
         connect_deadline_seconds=connect_deadline_seconds,
         reuse_local_settings=reuse_local_settings, read_committed=read_committed,
-        native_begin_read_committed=native_begin_read_committed)
+        native_begin_read_committed=native_begin_read_committed,
+        local_settings_profile=local_settings_profile)
 
 
 def connect_bounded_postgres(*, database_url=None, connect=None, read_only=False,
                              enforce_transaction_local=False,
                              connect_deadline_seconds=None, reuse_local_settings=False,
-                             read_committed=False, native_begin_read_committed=False):
+                             read_committed=False, native_begin_read_committed=False,
+                             local_settings_profile="private_no_send"):
     """Acquire one bounded PostgreSQL session; context managers own cleanup."""
     url = str(database_url or os.environ.get("DATABASE_URL") or "").strip()
     if not url:
         raise RuntimeError("bounded_database_url_unavailable")
+    if local_settings_profile not in {"private_no_send", "borehole_conditions"}:
+        raise ValueError("rootline_local_settings_profile_invalid")
+    conditions_profile = local_settings_profile == "borehole_conditions"
+    if conditions_profile and not native_begin_read_committed:
+        raise ValueError("rootline_conditions_native_scope_required")
     owned_native_requested = native_begin_read_committed and connect is None
     if native_begin_read_committed and (
             not enforce_transaction_local or not reuse_local_settings or not read_committed or read_only):
@@ -179,6 +198,10 @@ def connect_bounded_postgres(*, database_url=None, connect=None, read_only=False
                 native_begin = type(connection) is psycopg.Connection
             if native_begin:
                 _install_native_read_committed(connection, acquisition_deadline)
+            # The conditions profile is admitted only for this owned native
+            # acquisition. All ineligible factories/no-cycle calls keep their
+            # original four-statement setup before any business mutation.
+            reuse_settings = reuse_local_settings and (not conditions_profile or native_begin)
             # Supabase transaction pooling may accept but not apply startup
             # ``options``. Establish the same bounds inside this transaction.
             # SET LOCAL cannot leak through a pooled server connection.
@@ -188,7 +211,7 @@ def connect_bounded_postgres(*, database_url=None, connect=None, read_only=False
                     cursor.execute("set transaction isolation level read committed", ())
                 if read_only:
                     cursor.execute("set transaction read only", ())
-                if reuse_local_settings:
+                if reuse_settings:
                     if native_begin:
                         _native_begin_deadline(acquisition_deadline)
                     cursor.execute("select set_config('statement_timeout',%s,true),"
@@ -228,11 +251,14 @@ def connect_bounded_postgres(*, database_url=None, connect=None, read_only=False
         acquisition_deadline = min(acquisition_deadline, cycle_deadline)
     connection = _connect_with_wall_clock_deadline(
         acquire_and_configure, url, connect_kwargs, deadline)
+    reuse_settings = reuse_local_settings and (
+        not conditions_profile or native_acquisition["connection"] is connection)
     return (_CycleBudgetConnection(connection, cycle_deadline,
-        reuse_local_settings=reuse_local_settings,
-        installed_timeout=STATEMENT_TIMEOUT_MS if reuse_local_settings else None,
-        installed_lock_timeout=LOCK_TIMEOUT_MS if reuse_local_settings else None,
-        read_committed=read_committed, native_begin_connection=native_acquisition["connection"])
+        reuse_local_settings=reuse_settings,
+        installed_timeout=STATEMENT_TIMEOUT_MS if reuse_settings else None,
+        installed_lock_timeout=LOCK_TIMEOUT_MS if reuse_settings else None,
+        read_committed=read_committed, native_begin_connection=native_acquisition["connection"],
+        local_settings_profile=local_settings_profile)
         if cycle_deadline is not None else connection)
 
 
@@ -326,10 +352,12 @@ class _CycleBudgetConnection:
     commit/rollback ownership; expiry inside it rolls back the current work.
     """
     def __init__(self, connection, deadline, *, reuse_local_settings=False, installed_timeout=None,
-                 installed_lock_timeout=None, read_committed=False, native_begin_connection=None):
+                 installed_lock_timeout=None, read_committed=False, native_begin_connection=None,
+                 local_settings_profile="private_no_send"):
         self._connection, self.deadline = connection, deadline
         self._native_begin_connection = native_begin_connection
-        # Scoped to the private no-send path, never enabled for ordinary users.
+        self._local_settings_profile = local_settings_profile
+        # Scoped to closed qualified transactions, never ordinary readers.
         self.reuse_local_settings = reuse_local_settings
         self._installed_timeout = installed_timeout
         self._installed_lock_timeout = installed_lock_timeout
@@ -577,7 +605,10 @@ class _CycleBudgetCursor(ReadBudgetCursor):
                 raise RuntimeError("rootline_transaction_isolation_unproven")
         if owner is not None and owner.reuse_local_settings and not owner._reuse_disabled:
             digest = hashlib.sha256(statement.encode()).hexdigest() if isinstance(statement, str) else None
-            if digest not in _ROOTLINE_PRIVATE_SQL_SHA256:
+            allowed = (_ROOTLINE_CONDITIONS_SQL_SHA256
+                if owner._local_settings_profile == "borehole_conditions"
+                else _ROOTLINE_PRIVATE_SQL_SHA256)
+            if digest not in allowed:
                 owner._disable_reuse()
                 if owner._native_begin_connection is not None:
                     raise RuntimeError("rootline_native_begin_sql_contract_changed")

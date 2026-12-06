@@ -15,6 +15,21 @@ class ReportingCutoffTests(unittest.TestCase):
             side_effect=lambda *args, **kwargs: project_owner_controls([], now=kwargs["now"]))
         patcher.start()
         self.addCleanup(patcher.stop)
+        # These projection tests supply ensure/revise fixtures. Exercise the new
+        # owned lookup boundary without acquiring an unspecified database.
+        from contextlib import contextmanager
+        from types import SimpleNamespace
+        @contextmanager
+        def connection(**kwargs):
+            self.assertFalse(kwargs["read_only"])
+            self.assertTrue(kwargs["read_committed"])
+            yield SimpleNamespace(rollback=lambda:None)
+        connector = mock.patch("modules.oom_sakkie.bounded_postgres_read.connect_bounded_rootline_postgres",
+            side_effect=connection)
+        lookup = mock.patch.object(plan, "get_current_water_energy_plan",
+            return_value=({"success":False,"status":"no_current_water_energy_plan"},200))
+        connector.start();lookup.start()
+        self.addCleanup(connector.stop);self.addCleanup(lookup.stop)
 
     def refresh(self, facts, *, cutoff=NOW):
         stored={}
