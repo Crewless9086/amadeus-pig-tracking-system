@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
+import time
 import importlib
 import os
 from pathlib import Path
@@ -31,6 +32,33 @@ def db(monkeypatch):
     monkeypatch.setenv('DATABASE_URL', TEST_URL)
     monkeypatch.setattr(store, 'EVENT_SOURCE', 'aux-abort-test-'+uuid.uuid4().hex)
     return TEST_URL
+
+
+@pytest.fixture(autouse=True)
+def deterministic_runtime_clock(monkeypatch):
+    """Keep claim, proof, terminal and accounting clocks on one ordinary day.
+
+    Tests of expired/future evidence and clock reversal still override their
+    original fields/clock. Boundary tests explicitly advance this clock.
+    """
+    anchor = datetime(2026, 12, 7, 10, 0, tzinfo=timezone.utc)
+    monotonic = time.monotonic
+    started = monotonic()
+
+    class FixtureClock(datetime):
+        current = None  # Boundary tests may explicitly freeze/advance this.
+
+        @classmethod
+        def now(cls, tz=None):
+            value = cls.current if cls.current is not None else anchor + timedelta(seconds=monotonic() - started)
+            return value.astimezone(tz) if tz else value.replace(tzinfo=None)
+
+    import datetime as datetime_module
+    monkeypatch.setitem(globals(), 'datetime', FixtureClock)
+    monkeypatch.setattr(store, 'datetime', FixtureClock)
+    # The canonical reconcile/ON functions also import datetime locally.
+    monkeypatch.setattr(datetime_module, 'datetime', FixtureClock)
+    return FixtureClock
 
 
 def seed(db, action, body):
@@ -606,3 +634,31 @@ def test_unstarted_binding_changed_during_preparation_cannot_retire(db):
     assert not result['success'] and result['recovery_reason'] == 'changed_during_preparation'
     assert state(execution)['contained']
     assert not any(row['action'] == 'record_auxiliary_startup_aborted' for row in rows(db, execution))
+
+
+@pytest.mark.parametrize('microsecond', [0, 123456])
+def test_real_startup_abort_reservation_splits_at_sast_midnight(db, deterministic_runtime_clock, microsecond):
+    """A real 23:55 claim keeps only each day's overlap, never two full600s."""
+    from modules.telemetry.rootline_auxiliary_management import mixing_daily_accounting
+    midnight = datetime(2026, 12, 8, tzinfo=timezone(timedelta(hours=2)))
+    claimed = midnight - timedelta(minutes=5) + timedelta(microseconds=microsecond)
+    deterministic_runtime_clock.current = claimed + timedelta(seconds=90)
+    execution, body = contained(db, dispatched=False)
+    assert datetime.fromisoformat(execution['claimed_at']) == claimed
+    assert recover(body)['created']
+    history = rows(db, execution)
+    before = mixing_daily_accounting(history, now=deterministic_runtime_clock.now(timezone.utc))
+    assert before['session_history_valid']
+    assert before['session_reserved_microseconds'] == 300_000_000 - microsecond
+    assert before['reserved_seconds'] == pytest.approx(300 - microsecond / 1_000_000, abs=1e-9)
+    deterministic_runtime_clock.current = midnight
+    after = mixing_daily_accounting(history, now=deterministic_runtime_clock.now(timezone.utc))
+    assert after['session_history_valid']
+    assert after['session_reserved_microseconds'] == 300_000_000 + microsecond
+    assert after['reserved_seconds'] == pytest.approx(300 + microsecond / 1_000_000, abs=1e-9)
+    assert before['reserved_seconds'] + after['reserved_seconds'] == 600
+    assert before['reserved_seconds'] != 600 and after['reserved_seconds'] != 600
+    for account in (before, after):
+        assert account['sessions'] == 1 and account['controller_completed_seconds'] == 0
+        assert not account['premix_verified'] and account['known_residual_microseconds'] == 0
+    assert rows(db, execution) == history
