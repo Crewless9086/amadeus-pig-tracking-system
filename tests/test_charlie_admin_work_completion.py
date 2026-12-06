@@ -410,3 +410,16 @@ class CharlieCompleteReviewTokenTests(unittest.TestCase):
             with self.subTest(suffix=suffix):
                 self.assertEqual(fixture.classify("Review " + suffix, create)["type"], "clarify")
                 self.assertEqual(fixture.classify(f"Retry {item} review " + suffix, retry)["type"], "clarify")
+
+
+class CharlieSupportedHashTargetTests(unittest.TestCase):
+    def test_supported_hash_target_uses_same_semantic_boundary(self):
+        fixture = CharlieAdminSemanticEntryTests()
+        proposal = fixture.proposal("create_admin_work_item", {"worker_type": "release_pr_scope_review"})
+        for text in ("Please review #1498", "Could you inspect #1498?"):
+            with self.subTest(text=text):
+                self.assertEqual(fixture.classify(text, proposal)["type"], "create_admin_work_item")
+                self.assertEqual(plan_owner_intent(text, environ={})["type"], "clarify")
+                with patch("modules.charlie.private_planner.budgeted_urlopen", side_effect=OSError("synthetic")) as call:
+                    self.assertEqual(plan_owner_intent(text, environ=fixture.ENV)["type"], "clarify")
+                    call.assert_called_once()

@@ -44,7 +44,7 @@ def _admin_semantic_family(text, context, deterministic=None):
     if _admin_subject(text, context) or "admin_work" in candidate["type"]:
         return True
     return bool(re.search(r"\b(?:review|check|audit|inspect|assess|hersien|kontroleer|ondersoek)\b", text, re.I)
-        and re.search(r"\bPR(?=\b|#|\d)|https?://|[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", text, re.I))
+        and re.search(r"\bPR(?=\b|#|\d)|(?<!\w)#|https?://|[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", text, re.I))
 
 
 def _deterministic_plan(text, context):
