@@ -409,7 +409,7 @@ def test_actual_scheduled_gateway_keeps_first_specialist_history_read_but_skips_
     monkeypatch.setattr("modules.oom_sakkie.documents_green_followup_runtime.recover_documents_green_physical_follow_up", lambda **_: {"handled": False})
     monkeypatch.setattr("modules.oom_sakkie.rootline_protected_mixer.reassess_due_mixer_presence", lambda **_: {"status": "no_reassessable_mixer_presence"})
     monkeypatch.setattr("modules.oom_sakkie.farm_manager_runtime._load_herdmaster", lambda *_a, **_k: {})
-    monkeypatch.setattr("modules.pig_weights.farm_supabase_read_service.get_breeding_attention_source_snapshot", lambda **_: {})
+    monkeypatch.setattr("modules.pig_weights.farm_supabase_read_service.get_breeding_attention_source_snapshot", lambda **_: {"success": True, "read_progress": {"status": "complete"}, "allocation_inputs": {"litter_rows": []}, "mating_rows": [], "observation_rows": []})
     monkeypatch.setattr("modules.sales.sales_transaction_read.list_sales_transactions", lambda: ({"success": True, "sales_transactions": []}, 200))
     monkeypatch.setattr("modules.oom_sakkie.daily_farm_manager.run_daily_farm_manager", lambda **_: {"status": "synthetic_quiet", "telegram_sends": 0})
     counts = []
@@ -426,13 +426,14 @@ def test_actual_scheduled_gateway_keeps_first_specialist_history_read_but_skips_
             history_projection()
             return evidence, NOW.date().isoformat(), NOW
         def specialist():
+            from tests.test_oom_sakkie_rootline_reassessment_delivery import complete_plan_fixture
             specialist_calls.append(1)
             plan_module._read_managed_device_evidence("synthetic", NOW)
             history_projection()
-            return {"success": True, "overall_status": "Hold", "operating_date": NOW.date().isoformat(),
+            return complete_plan_fixture({"success": True, "overall_status": "Hold", "operating_date": NOW.date().isoformat(),
                 "result_id": "synthetic-result", "generation": "synthetic-generation",
                 "evidence_cutoff": (NOW - timedelta(seconds=1)).isoformat(),
-                "recommendations": [], "owner_brief": {"family_fact_needed": ""}}
+                "recommendations": [], "owner_brief": {"family_fact_needed": ""}})
         schedules, lifecycle = {}, {}
         def schedule(action, identity, payload):
             if action == "load_latest_outcome": return None

@@ -2,8 +2,9 @@
 from copy import deepcopy
 from datetime import datetime, timezone, timedelta
 import pytest
-from test_oom_sakkie_rootline_reassessment_delivery import memory_store, current, payload, ENV, HEADERS, complete_plan_fixture
+from tests.test_oom_sakkie_rootline_reassessment_delivery import memory_store, current, payload, ENV, HEADERS, complete_plan_fixture
 from modules.oom_sakkie.telegram_gateway import handle_rootline_reassessment_trigger
+from tests.test_rootline_active_supervision import reports
 
 NOW=datetime(2026,12,5,10,tzinfo=timezone.utc)
 
@@ -126,8 +127,8 @@ def test_incomplete_inventory_contains_without_delivery():
     assert http==202 and not sent and result['status']=='rootline_reassessment_delivery_inventory_unavailable'
 
 
-def test_actual_scheduled_gateway_records_positive_supervision_and_concise_recovery(monkeypatch):
-    from test_oom_sakkie_automatic_reassessment_scheduler import memory_store as schedule_memory, scheduled_payload
+def test_actual_scheduled_gateway_records_positive_supervision_and_concise_recovery(monkeypatch, reports):
+    from tests.test_oom_sakkie_automatic_reassessment_scheduler import memory_store as schedule_memory, scheduled_payload
     monkeypatch.setattr('modules.telemetry.rootline_execution_runtime.supervise_rootline_active_execution',
         lambda **kwargs: {'success':True,'status':'no_active_irrigation','active_execution_found':False,
             'hardware_commands':0,'telegram_sends':0,'writes_farm_data':False})
@@ -162,7 +163,7 @@ def test_actual_scheduled_gateway_records_positive_supervision_and_concise_recov
 
 
 def test_confirmed_delivery_survives_later_outer_deadline_without_resend():
-    from test_oom_sakkie_automatic_reassessment_scheduler import memory_store as schedule_memory, scheduled_payload
+    from tests.test_oom_sakkie_automatic_reassessment_scheduler import memory_store as schedule_memory, scheduled_payload
     from modules.oom_sakkie.automatic_reassessment_scheduler import run_due_reassessment
     rows,state=memory_store();_,schedule=schedule_memory();sent=[];base=value()
     base['control_check']=proof(base)

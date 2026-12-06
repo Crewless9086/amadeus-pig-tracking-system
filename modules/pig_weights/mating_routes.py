@@ -1,4 +1,5 @@
 import os
+from copy import deepcopy
 from datetime import date, datetime, timezone
 from math import isfinite
 from time import monotonic
@@ -63,6 +64,12 @@ BREEDING_ATTENTION_READ_DEADLINE_SECONDS = 20
 
 
 def _bounded_read_connection(database_url):
+    from modules.telemetry.rootline_cycle_budget import work_deadline
+    if work_deadline() is not None:
+        # Scheduled manager reads share the caller's existing deadline. The
+        # standalone breeding route retains its existing connection contract.
+        from modules.oom_sakkie.bounded_postgres_read import connect_bounded_read
+        return connect_bounded_read(database_url=database_url)
     import psycopg
     return psycopg.connect(
         database_url,
@@ -249,6 +256,8 @@ def _route_stage(progress, name, started, completed, row_count, deadline_started
 
 
 def _require_route_deadline(started):
+    from modules.telemetry.rootline_cycle_budget import remaining_seconds
+    remaining_seconds()
     if monotonic() - started >= BREEDING_ATTENTION_READ_DEADLINE_SECONDS:
         raise TimeoutError("breeding attention absolute deadline exhausted")
 
@@ -385,20 +394,39 @@ def live_transfer_evidence_execute():
     return jsonify(result), status
 
 
-def _build_breeding_attention_packets(proposed_observation=None):
-        started = monotonic()
-        snapshot = get_breeding_attention_source_snapshot(
-            connect_factory=_bounded_read_connection,
-            deadline_seconds=BREEDING_ATTENTION_READ_DEADLINE_SECONDS,
-            started_at=started,
-        )
-        if (
-            not isinstance(snapshot, dict)
-            or snapshot.get("success") is not True
+def require_complete_breeding_snapshot(snapshot):
+    """Reject missing evidence before either breeding or litter projection."""
+    if (not isinstance(snapshot, dict) or snapshot.get("success") is not True
             or not isinstance(snapshot.get("read_progress"), dict)
             or snapshot["read_progress"].get("status") != "complete"
-        ):
-            raise RuntimeError("breeding attention snapshot is incomplete")
+            or not isinstance(snapshot.get("allocation_inputs"), dict)
+            or not isinstance(snapshot["allocation_inputs"].get("litter_rows"), list)
+            or not isinstance(snapshot.get("mating_rows"), list)
+            or not isinstance(snapshot.get("observation_rows"), list)):
+        raise RuntimeError("breeding attention snapshot is incomplete")
+    return snapshot
+
+
+_SOURCE_SNAPSHOT_UNSET = object()
+
+
+def _build_breeding_attention_packets(proposed_observation=None, *,
+                                     source_snapshot=_SOURCE_SNAPSHOT_UNSET):
+        started = monotonic()
+        _require_route_deadline(started)
+        if source_snapshot is _SOURCE_SNAPSHOT_UNSET:
+            from modules.telemetry.rootline_cycle_budget import remaining_seconds
+            snapshot = get_breeding_attention_source_snapshot(
+                connect_factory=_bounded_read_connection,
+                deadline_seconds=remaining_seconds(BREEDING_ATTENTION_READ_DEADLINE_SECONDS),
+                started_at=started,
+            )
+        else:
+            # The scheduler's litter watch and breeding projection consume the
+            # same complete read. Projection cannot mutate its sibling's input.
+            snapshot = deepcopy(source_snapshot)
+        _require_route_deadline(started)
+        require_complete_breeding_snapshot(snapshot)
         route_progress = []
         stage_started = monotonic()
         inputs = snapshot["allocation_inputs"]
@@ -503,9 +531,13 @@ def _build_breeding_attention_packets(proposed_observation=None):
         return packet, hypothetical, started
 
 
-def load_current_breeding_operating_loop():
+def load_current_breeding_operating_loop(*, source_snapshot=_SOURCE_SNAPSHOT_UNSET):
     """Return the current complete read-only HERDMASTER operating loop."""
-    packet, _hypothetical, _started = _build_breeding_attention_packets()
+    if source_snapshot is _SOURCE_SNAPSHOT_UNSET:
+        packet, _hypothetical, _started = _build_breeding_attention_packets()
+    else:
+        packet, _hypothetical, _started = _build_breeding_attention_packets(
+            source_snapshot=source_snapshot)
     loop = packet.get("operating_loop") if isinstance(packet, dict) else None
     if not isinstance(loop, dict) or loop.get("success") is not True or loop.get("writes_performed") is not False:
         raise RuntimeError("herdmaster_operating_loop_incomplete")

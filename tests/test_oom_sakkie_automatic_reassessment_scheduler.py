@@ -1,4 +1,5 @@
-from test_oom_sakkie_rootline_reassessment_delivery import complete_plan_fixture
+from tests.test_rootline_active_supervision import reports
+from tests.test_oom_sakkie_rootline_reassessment_delivery import complete_plan_fixture
 import pytest
 
 @pytest.fixture(autouse=True)
@@ -256,7 +257,7 @@ def test_future_minute_in_current_bucket_remains_strictly_suppressed():
     assert calls == []
 
 
-def test_gateway_scheduled_unchanged_records_receipt_and_zero_io():
+def test_gateway_scheduled_unchanged_records_receipt_and_zero_io(reports):
     rows, schedules = memory_store(); state_rows = {}
     material = complete_plan_fixture({"success": True, "overall_status": "Hold", "result_id": "R1", "generation": "G1",
                 "recommendations": [{"subject": "C Camp", "status": "Hold", "reason": "No change."}],
@@ -295,7 +296,7 @@ def test_gateway_scheduled_unchanged_records_receipt_and_zero_io():
     assert result["writes_farm_data"] is False and len(rows) == 2
 
 
-def test_independent_control_precedes_plan_projection_and_delivery_with_zero_hardware_commands():
+def test_independent_control_precedes_plan_projection_and_delivery_with_zero_hardware_commands(reports):
     rows,schedules=memory_store(); cycles=[]; deliveries=[]; order=[]
     lifecycle = {}
     env={"OOM_SAKKIE_TELEGRAM_GATEWAY_ENABLED":"true",
@@ -531,7 +532,7 @@ def test_evidence_newer_than_bound_is_contained_before_any_delivery():
     assert sends == [] and result["telegram_sends"] == 0
 
 
-def test_material_change_notifies_once_then_next_bucket_is_silent():
+def test_material_change_notifies_once_then_next_bucket_is_silent(reports):
     rows, schedules = memory_store(); events = {}; delivered = []; sends = []
     current = complete_plan_fixture({"success": True, "overall_status": "Needs data", "result_id": "R3", "generation": "G3",
                "evidence_cutoff": "2026-08-05T10:14:00+02:00",

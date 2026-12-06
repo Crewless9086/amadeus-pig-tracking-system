@@ -1,5 +1,12 @@
 # Vault Brain Changelog
 
+## 2026-12-06 - ROOTLINE reporting reliability successor
+
+- Preserve the last confirmed schedule when an unchanged safety condition coincides with unrelated incomplete evidence; changed safety notices retain the existing delivery path.
+- Reuse one complete breeding snapshot within each scheduled manager invocation, propagate nested deadline context, and keep missing or failed evidence explicitly unavailable.
+- Add focused regression coverage and select the new manager tests in the existing audit workflow. No operating settings, hardware authority or CHARLIE application behaviour is changed.
+
+
 ## 2026-12-05 - Preserve truthful irrigation-plan reporting
 
 Incomplete current weekly-obligation evidence does not replace the last confirmed
