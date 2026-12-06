@@ -199,6 +199,43 @@ def _with_provider_availability(result, *, database_url=None, now=None, _read_re
         "input_health": values["presentation_input_health"]}
 
 
+class _ReportingRevisionFailure(Exception):
+    """Propagate a caught canonical failure through the owning transaction."""
+
+    def __init__(self, result, status):
+        self.result, self.status = result, status
+
+
+def _reporting_program_session(selected_date, *, database_url, measured):
+    """Reuse one fresh reporting session only for an existing programme.
+
+    Missing programmes leave the lookup session before the original creation
+    path: its initial append must retain its independent commit boundary.
+    No session or result escapes into enrichment, delivery, or safety work.
+    """
+    from contextlib import contextmanager
+    from modules.oom_sakkie.bounded_postgres_read import connect_bounded_rootline_postgres
+    from modules.telemetry.rootline_water_energy_plan import (
+        _saved_program, get_current_water_energy_plan)
+
+    @contextmanager
+    def session():
+        with connect_bounded_rootline_postgres(database_url=database_url,
+                read_only=False, read_committed=True) as connection:
+            saved, status = measured("plan_programme", get_current_water_energy_plan,
+                selected_date, database_url=database_url, connection=connection,
+                _omit_replaced_history=True)
+            if status < 400 and _saved_program(saved):
+                yield saved, status, connection
+                return
+            # A lookup may have caught a SQL error on this borrowed connection.
+            # Dispose its transaction explicitly before the original fallback.
+            connection.rollback()
+        yield None
+
+    return session()
+
+
 def refresh_current_rootline_specialist_result(
     operating_date=None, database_url=None, now=None,
     actor_identity="OOM_SAKKIE_ROOTLINE_SCHEDULER", *, evidence_cutoff=None, stage_timings=None,
@@ -229,23 +266,47 @@ def refresh_current_rootline_specialist_result(
             return {**_unavailable_result(selected_date, generated_at, error),
                 "status": error}
     # Reject inadmissible reporting evidence before initial programme persistence.
-    saved, status = measured("plan_programme", ensure_saved_daily_program, selected_date, database_url=database_url,
-        now=generated_at, actor_identity=actor_identity, _replace_history=True)
-    if status >= 400 or saved.get("success") is not True:
-        return measured("plan_enrichment", _with_provider_availability,
-            _unavailable_result(selected_date, generated_at, saved.get("status"), failure=saved.get("failure_diagnostics")),
-            database_url=database_url, now=generated_at, _read_results=presentation)
-    if evidence_cutoff is not None:
-        saved_cutoff = datetime.fromisoformat(saved["daily_program"]["creation_cutoff"])
-        if saved_cutoff > evidence_cutoff:
-            return {**_unavailable_result(selected_date, generated_at,
-                "scheduled_reassessment_evidence_after_cutoff"),
-                "status": "scheduled_reassessment_evidence_after_cutoff"}
-    current, status = measured("plan_revision", revise_program_remainder, saved, evidence, now=generated_at,
-        database_url=database_url, actor_identity=actor_identity)
+    # Current-plan lookup and its CAS revision share a fresh bounded transaction;
+    # the original missing-programme path still commits creation independently.
+    from contextlib import nullcontext
+    from modules.telemetry.rootline_water_energy_plan import _unavailable
+    session = (_reporting_program_session(selected_date, database_url=database_url,
+        measured=measured) if evidence_cutoff is not None else nullcontext(None))
+    failure_stage = "saved_daily_program_unavailable"
+    try:
+        with session as shared:
+            if shared is None:
+                saved, status = measured("plan_programme", ensure_saved_daily_program,
+                    selected_date, database_url=database_url, now=generated_at,
+                    actor_identity=actor_identity, _replace_history=True)
+            else:
+                saved, status, connection = shared
+            if status >= 400 or saved.get("success") is not True:
+                current = saved
+            else:
+                if evidence_cutoff is not None:
+                    saved_cutoff = datetime.fromisoformat(saved["daily_program"]["creation_cutoff"])
+                    if saved_cutoff > evidence_cutoff:
+                        return {**_unavailable_result(selected_date, generated_at,
+                            "scheduled_reassessment_evidence_after_cutoff"),
+                            "status": "scheduled_reassessment_evidence_after_cutoff"}
+                failure_stage = "daily_program_revision_unavailable"
+                current, status = measured("plan_revision", revise_program_remainder,
+                    saved, evidence, now=generated_at, database_url=database_url,
+                    actor_identity=actor_identity,
+                    **({"connection": connection} if shared is not None else {}))
+                if shared is not None and (status >= 400 or current.get("success") is not True):
+                    # The canonical helper catches SQL/readback failures. Escape
+                    # the owner context so a partial append cannot be committed.
+                    raise _ReportingRevisionFailure(current, status)
+    except _ReportingRevisionFailure as failure:
+        current, status = failure.result, failure.status
+    except Exception as exc:
+        current, status = _unavailable(failure_stage, selected_date, exc), 503
     if status >= 400 or current.get("success") is not True:
         return measured("plan_enrichment", _with_provider_availability,
-            _unavailable_result(selected_date, generated_at, current.get("status"), failure=current.get("failure_diagnostics")),
+            _unavailable_result(selected_date, generated_at, current.get("status"),
+                failure=current.get("failure_diagnostics")),
             database_url=database_url, now=generated_at, _read_results=presentation)
     result = project_water_energy_plan(current, now=generated_at)
     result["canonical_plan"] = {key: current.get(key) for key in (

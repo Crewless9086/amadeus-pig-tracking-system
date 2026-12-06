@@ -89,6 +89,19 @@ def test_default_reader_and_direct_enrichment_stay_fresh(wired):
     assert wired==["provider","inputs","provider","inputs"]
 
 def test_refresh_keeps_later_fresh_programme_and_sidecar_outside_revision(wired,monkeypatch):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    from modules.oom_sakkie import bounded_postgres_read
+    sessions=[]
+    @contextmanager
+    def connection(**kwargs):
+        assert kwargs["read_only"] is False and kwargs["read_committed"] is True
+        sessions.append("opened")
+        try:
+            yield SimpleNamespace(rollback=lambda:sessions.append("rolled_back"))
+        finally:
+            sessions.append("closed")
+    monkeypatch.setattr(bounded_postgres_read,"connect_bounded_rootline_postgres",connection)
     events=[]
     def ensure(*a,**kw):
         assert len(wired)==2
@@ -103,6 +116,7 @@ def test_refresh_keeps_later_fresh_programme_and_sidecar_outside_revision(wired,
     monkeypatch.setattr(specialist,"project_water_energy_plan",lambda packet,**kw:{"success":True,"generation":packet["generation"]})
     result=specialist.refresh_current_rootline_specialist_result(now=NOW,evidence_cutoff=NOW)
     assert events==["fresh programme","revision"] and len(wired)==2
+    assert sessions==["opened","rolled_back","closed"]
     assert result["generation"]==8 and result["provider_availability"]["contract"]=="provider"
 
 @pytest.mark.parametrize("override",[{"purpose":"managed"},{"evidence_cutoff":None},{"forecast_mode":"current"}])

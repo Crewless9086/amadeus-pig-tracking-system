@@ -4736,6 +4736,169 @@ def build_mission_review_packet(mission):
     }
 
 
+def _throughput_metadata_select():
+    """Preserve exact reducer inputs and key presence, omit unused payloads."""
+    return """
+        case when jsonb_typeof(
+            metadata_json
+        ) = 'string' then metadata_json else coalesce(
+            (
+                select jsonb_object_agg(
+                    key,
+                     case when key = 'orchestration' then coalesce(
+                        (
+                            select jsonb_object_agg(
+                                key,
+                                 case when key = 'selected_agents' then case when jsonb_typeof(
+                                    value
+                                ) = 'array' then coalesce(
+                                    (
+                                        select jsonb_agg(
+                                            'null'::jsonb
+                                        ) from jsonb_array_elements(
+                                            value
+                                        )
+                                    ),
+                                     '[]'::jsonb
+                                ) else value end when key = 'skipped_agents' then case when jsonb_typeof(
+                                    value
+                                ) = 'array' then coalesce(
+                                    (
+                                        select jsonb_agg(
+                                            'null'::jsonb
+                                        ) from jsonb_array_elements(
+                                            value
+                                        )
+                                    ),
+                                     '[]'::jsonb
+                                ) else value end when key = 'expansion_history' then case when jsonb_typeof(
+                                    value
+                                ) = 'array' then coalesce(
+                                    (
+                                        select jsonb_agg(
+                                            'null'::jsonb
+                                        ) from jsonb_array_elements(
+                                            value
+                                        )
+                                    ),
+                                     '[]'::jsonb
+                                ) else value end else value end
+                            ) from jsonb_each(
+                                case when jsonb_typeof(
+                                    value
+                                ) = 'object' then value else '{}'::jsonb end
+                            ) where key in (
+                                'tier',
+                                 'elapsed_seconds',
+                                 'backflow_count',
+                                 'final_outcome',
+                                 'selected_agents',
+                                 'skipped_agents',
+                                 'expansion_history'
+                            )
+                        ),
+                         '{}'::jsonb
+                    ) when key = 'agent_execution' then coalesce(
+                        (
+                            select jsonb_object_agg(
+                                key,
+                                 case when key = 'stages' then case when jsonb_typeof(
+                                    value
+                                ) = 'array' then coalesce(
+                                    (
+                                        select jsonb_agg(
+                                            case when jsonb_typeof(
+                                                stage
+                                            ) = 'object' then coalesce(
+                                                (
+                                                    select jsonb_object_agg(
+                                                        key,
+                                                         value
+                                                    ) from jsonb_each(
+                                                        case when jsonb_typeof(
+                                                            stage
+                                                        ) = 'object' then stage else '{}'::jsonb end
+                                                    ) where key in (
+                                                        'agent',
+                                                         'stage',
+                                                         'elapsed_seconds',
+                                                         'attempt'
+                                                    )
+                                                ),
+                                                 '{}'::jsonb
+                                            ) else 'null'::jsonb end order by ord
+                                        ) from jsonb_array_elements(
+                                            value
+                                        ) with ordinality as entries(
+                                            stage,
+                                            ord
+                                        )
+                                    ),
+                                     '[]'::jsonb
+                                ) else value end when key = 'backflow_events' then case when jsonb_typeof(
+                                    value
+                                ) = 'array' then coalesce(
+                                    (
+                                        select jsonb_agg(
+                                            'null'::jsonb
+                                        ) from jsonb_array_elements(
+                                            value
+                                        )
+                                    ),
+                                     '[]'::jsonb
+                                ) else value end else value end
+                            ) from jsonb_each(
+                                case when jsonb_typeof(
+                                    value
+                                ) = 'object' then value else '{}'::jsonb end
+                            ) where key in (
+                                'stages',
+                                 'backflow_events'
+                            )
+                        ),
+                         '{}'::jsonb
+                    ) when key = 'owner_review_decisions' then case when jsonb_typeof(
+                        value
+                    ) = 'array' then coalesce(
+                        (
+                            select jsonb_agg(
+                                'null'::jsonb
+                            ) from jsonb_array_elements(
+                                value
+                            )
+                        ),
+                         '[]'::jsonb
+                    ) else value end when key = 'review_packet' then coalesce(
+                        (
+                            select jsonb_object_agg(
+                                key,
+                                 value
+                            ) from jsonb_each(
+                                case when jsonb_typeof(
+                                    value
+                                ) = 'object' then value else '{}'::jsonb end
+                            ) where key in (
+                                'blocked_reason'
+                            )
+                        ),
+                         '{}'::jsonb
+                    ) else value end
+                ) from jsonb_each(
+                    case when jsonb_typeof(
+                        metadata_json
+                    ) = 'object' then metadata_json else '{}'::jsonb end
+                ) where key in (
+                    'orchestration',
+                     'agent_execution',
+                     'owner_review_decisions',
+                     'review_packet'
+                )
+            ),
+             '{}'::jsonb
+        ) end
+    """
+
+
 def mission_status_summary(database_url=None, connect_factory=None):
     database_url = _database_url(database_url)
     if not database_url and connect_factory is None:
@@ -4753,8 +4916,8 @@ def mission_status_summary(database_url=None, connect_factory=None):
                 )
                 rows = cursor.fetchall()
                 cursor.execute(
-                    """
-                    select mission_id, status, metadata_json, created_at, updated_at
+                    f"""
+                    select mission_id, status, {_throughput_metadata_select()}, created_at, updated_at
                     from public.charlie_missions
                     order by created_at desc
                     limit 500

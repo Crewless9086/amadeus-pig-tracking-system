@@ -41,8 +41,18 @@ files = ['tests/test_rootline_no_send_preparation_postgres.py',
          'tests/test_rootline_no_send_pair_postgres.py',
          'tests/test_rootline_eligibility_read_scope_postgres.py',
          'tests/test_rootline_prepared_status.py',
-         'tests/test_rootline_no_send_scheduling.py']
-sources = files + ['tests/test_rootline_final_bc_snapshot.py',
+         'tests/test_rootline_no_send_scheduling.py',
+         'tests/test_rootline_conditions_native.py',
+         'tests/test_rootline_conditions_native_postgres.py',
+         'tests/test_rootline_reporting_session.py',
+         'tests/test_rootline_reporting_cutoff.py',
+         'tests/test_rootline_reporting_overlap.py']
+sources = files + ['scripts/qualify_rootline_native_driver.sh',
+  'tests/test_rootline_water_energy_plan.py',
+  'tests/test_rootline_specialist_result.py',
+  'modules/telemetry/rootline_specialist_result.py',
+  'modules/telemetry/rootline_water_energy_plan.py',
+  'tests/test_rootline_final_bc_snapshot.py',
   'tests/test_rootline_eligibility_read_scope.py',
   'tests/test_rootline_managed_optional_noop.py',
   'modules/telemetry/rootline_managed_devices_runtime.py',
@@ -54,6 +64,14 @@ sources = files + ['tests/test_rootline_final_bc_snapshot.py',
     'rootline_ewelink_oauth_store','rootline_ewelink_readback',
     'rootline_ewelink_request_budget','rootline_ifttt_transport',
     'rootline_irrigation_coordinator','rootline_irrigation_execution_store')]]
+sources += ['supabase/migrations/'+name for name in (
+  '202605210001_foundation_migration_log.sql',
+  '202605210005_create_telemetry_power_tables.sql',
+  '202605220001_create_telemetry_weather_tables.sql',
+  '202605230001_create_irrigation_tables.sql',
+  '202605230003_create_telemetry_rollup_tables.sql',
+  '202607280001_create_rootline_water_energy_plans.sql',
+  '202608030001_extend_rootline_fraction_observations.sql')]
 before = {p:hashlib.sha256(Path(p).read_bytes()).hexdigest() for p in sources}
 revision = subprocess.check_output(['git','rev-parse','HEAD'], text=True).strip()
 record = dict(revision=revision, python=platform.python_version(),
@@ -78,6 +96,25 @@ if os.environ['ROOTLINE_LIBPQ']:
     assert record['libpq']==int(os.environ['ROOTLINE_LIBPQ']), 'production libpq tuple not reproduced'
 assert os.environ['ROOTLINE_DISPOSABLE_POSTGRES_URL']==os.environ['DATABASE_URL']
 assert os.environ['DATABASE_URL']=='postgresql://postgres:postgres@127.0.0.1:5432/rootline_no_send_test'
+# Both driver tuples use the same disposable CI service and a separate reporting
+# database. Creation is idempotent for the second tuple; each test owns its rows.
+assert not any(os.getenv(k) for k in ('PGHOSTADDR','PGSERVICE','PGSERVICEFILE','PGOPTIONS'))
+reporting_fixtures=[]
+for variable, database in (
+    ('ROOTLINE_REPORTING_SESSION_TEST_URL','rootline_reporting_session115'),
+    ('ROOTLINE_REPORTING_CUTOFF_TEST_URL','rootline_reporting_cutoff_20261120')):
+    reporting_url='postgresql://postgres:postgres@127.0.0.1:5432/'+database
+    assert os.environ.get(variable,reporting_url)==reporting_url
+    os.environ[variable]=reporting_url
+    with psycopg.connect(os.environ['DATABASE_URL'],autocommit=True) as db:
+        assert db.execute('select current_database(), current_user').fetchone()==('rootline_no_send_test','postgres')
+        if not db.execute('select 1 from pg_database where datname=%s',(database,)).fetchone():
+            db.execute(psycopg.sql.SQL('CREATE DATABASE {} OWNER postgres').format(psycopg.sql.Identifier(database)))
+    with psycopg.connect(reporting_url) as db:
+        assert db.execute('select current_database(), current_user').fetchone()==(database,'postgres')
+        reporting_fixtures.append(dict(database=database,role='postgres',
+            server_version=db.info.server_version,host='127.0.0.1',port=5432))
+(out/'reporting-fixtures.json').write_text(json.dumps(reporting_fixtures,indent=2)+'\n')
 class Coverage:
     def __init__(self): self.nodes=[]; self.deselected=[]; self.skipped=[]; self.xfail=[]
     def pytest_collection_finish(self, session): self.nodes=[item.nodeid for item in session.items]

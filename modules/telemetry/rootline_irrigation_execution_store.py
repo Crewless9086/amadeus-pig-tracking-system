@@ -4112,7 +4112,8 @@ def _assess_borehole_conditions(body):
     from modules.oom_sakkie.bounded_postgres_read import connect_bounded_rootline_postgres
     from modules.telemetry.rootline_borehole_conditions import assess_weather, advance_conditions
     with connect_bounded_rootline_postgres(database_url=os.environ.get("DATABASE_URL"), read_only=False,
-            read_committed=True) as connection:
+            read_committed=True, reuse_local_settings=True, native_begin_read_committed=True,
+            local_settings_profile="borehole_conditions") as connection:
         with connection.cursor() as cursor:
             cursor.execute("select pg_advisory_xact_lock(%s)", (1874320911,))
             cursor.execute("select clock_timestamp()")
