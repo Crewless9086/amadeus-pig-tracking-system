@@ -11,6 +11,8 @@ from typing import Any, Callable
 from dataclasses import replace
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import wait
+from contextvars import copy_context
+from time import monotonic
 import html
 
 from modules.oom_sakkie.farm_manager_loop import (
@@ -31,6 +33,7 @@ from zoneinfo import ZoneInfo
 CONTRACT_VERSION = "oom_sakkie_farm_manager_round_v5"
 EVENT_SOURCE = "oom_sakkie_farm_manager_round"
 SPECIALIST_BUDGET_SECONDS = 12.0
+HERD_EVIDENCE_BUDGET_SECONDS = 9.0
 _SPECIALIST_EXECUTOR = ThreadPoolExecutor(max_workers=8, thread_name_prefix="oom-manager")
 _HERD_EVIDENCE_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="oom-herd-evidence")
 _ROOTLINE_REFRESH_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="oom-rootline-refresh")
@@ -244,31 +247,56 @@ def handle_farm_manager_round(parsed: dict[str, Any], authority: Any, *, now=Non
     return output, 200
 
 
-def _load_herdmaster(authority, owner, now, language="en"):
-    return _project_herdmaster_snapshot(
-        _load_herdmaster_snapshot(owner, now), authority, owner, now, language)
+def _load_herdmaster(authority, owner, now, language="en", breeding_snapshot_loader=None):
+    snapshot = (_load_herdmaster_snapshot(owner, now) if breeding_snapshot_loader is None else
+        _load_herdmaster_snapshot(owner, now, breeding_snapshot_loader=breeding_snapshot_loader))
+    return _project_herdmaster_snapshot(snapshot, authority, owner, now, language)
 
 
-def _load_herdmaster_snapshot(owner, now):
+def _load_herdmaster_snapshot(owner, now, *, breeding_snapshot_loader=None):
     """Read one immutable canonical HERDMASTER evidence snapshot."""
+    from modules.telemetry.rootline_cycle_budget import cycle_budget
+    with cycle_budget(monotonic() + HERD_EVIDENCE_BUDGET_SECONDS):
+        return _read_herdmaster_snapshot(owner, now, breeding_snapshot_loader)
+
+
+def _read_herdmaster_snapshot(owner, now, breeding_snapshot_loader):
+    from modules.telemetry.rootline_cycle_budget import remaining_seconds
     owners = tuple(dict.fromkeys(str(value) for value in
         (owner if isinstance(owner, (tuple, list, set)) else (owner,)) if str(value)))
-    futures = {
-        "canonical": _HERD_EVIDENCE_EXECUTOR.submit(load_current_breeding_operating_loop),
-        "daily": _HERD_EVIDENCE_EXECUTOR.submit(load_daily_manager_evidence,
-            analysis_date=now.astimezone(ZoneInfo("Africa/Johannesburg")).date(),
-            owner_user_ids=owners),
-    }
-    for actor in owners:
-        futures["observations:" + actor] = _HERD_EVIDENCE_EXECUTOR.submit(_load_observations, actor)
-        futures["active:" + actor] = _HERD_EVIDENCE_EXECUTOR.submit(_load_manager_lifecycles, actor)
-    base_names = ("canonical", *["observations:" + actor for actor in owners],
-                  *["active:" + actor for actor in owners])
-    done, pending = wait(tuple(futures.values()), timeout=9.0)
+    futures = {}
+    done, pending = set(), set()
+    def call(reader, *args, **kwargs):
+        # A queued task must not start fresh work after its owner timed out.
+        remaining_seconds()
+        value = reader(*args, **kwargs)
+        remaining_seconds()
+        return value
+    def submit(name, reader, *args, **kwargs):
+        remaining_seconds()
+        futures[name] = _HERD_EVIDENCE_EXECUTOR.submit(
+            copy_context().run, call, reader, *args, **kwargs)
+    def canonical():
+        if breeding_snapshot_loader is None:
+            return load_current_breeding_operating_loop()
+        source_snapshot = breeding_snapshot_loader()
+        remaining_seconds()
+        return load_current_breeding_operating_loop(source_snapshot=source_snapshot)
     try:
+        submit("canonical", canonical)
+        submit("daily", load_daily_manager_evidence,
+            analysis_date=now.astimezone(ZoneInfo("Africa/Johannesburg")).date(),
+            owner_user_ids=owners)
+        for actor in owners:
+            submit("observations:" + actor, _load_observations, actor)
+            submit("active:" + actor, _load_manager_lifecycles, actor)
+        base_names = ("canonical", *["observations:" + actor for actor in owners],
+                      *["active:" + actor for actor in owners])
+        done, pending = wait(tuple(futures.values()),
+            timeout=remaining_seconds(HERD_EVIDENCE_BUDGET_SECONDS))
         if any(futures[name] not in done for name in base_names):
             raise TimeoutError("herd_evidence_deadline")
-        canonical = futures["canonical"].result()
+        canonical_value = futures["canonical"].result()
         observations = _provenance_union(
             (actor, futures["observations:" + actor].result()) for actor in owners)
         active = _provenance_union(
@@ -277,28 +305,28 @@ def _load_herdmaster_snapshot(owner, now):
             not in {"completed", "closed", "handled"})
         # Reproductive and welfare evidence remains in the existing whole-herd
         # result. Weekly cohort biology comes only from the versioned producer.
-        snapshot = {"canonical": canonical, "observations": observations,
+        snapshot = {"canonical": canonical_value, "observations": observations,
                     "active": tuple(active), "active_current": active_current}
-    except Exception:
-        try:
-            active = _provenance_union((actor,
-                futures["active:" + actor].result(timeout=0)
-                if futures["active:" + actor] in done else ()) for actor in owners)
-        except Exception:
-            active = ()
-        active_current = tuple(row for row in active if str(row.get("state") or "").casefold()
-            not in {"completed", "closed", "handled"})
-        return {"failed": True, "active": tuple(active), "active_current": active_current}
-    else:
         try:
             packet = futures["daily"].result() if futures["daily"] in done else None
         except Exception:
             packet = None
         snapshot["daily_packet"] = packet
         return snapshot
+    except Exception:
+        try:
+            active = _provenance_union((actor,
+                futures["active:" + actor].result(timeout=0)
+                if futures.get("active:" + actor) in done else ()) for actor in owners)
+        except Exception:
+            active = ()
+        active_current = tuple(row for row in active if str(row.get("state") or "").casefold()
+            not in {"completed", "closed", "handled"})
+        return {"failed": True, "active": tuple(active), "active_current": active_current}
     finally:
-        for future in pending:
-            future.cancel()
+        for future in futures.values():
+            if not future.done():
+                future.cancel()
 
 
 def _provenance_union(actor_rows):

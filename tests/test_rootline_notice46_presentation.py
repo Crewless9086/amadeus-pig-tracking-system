@@ -114,6 +114,8 @@ def test_actual_scheduled_gateway_applies_morning_gate(clock, expected_sends):
     value = plan()
     value['evidence_cutoff'] = now.isoformat()
     value['generated_at'] = now.isoformat()
+    for task in value['recommendations']:
+        task['weekly_obligation']['ledger_complete_through'] = now.isoformat()
     sent = []
     def deliver(*args, **kwargs):
         sent.append(args)

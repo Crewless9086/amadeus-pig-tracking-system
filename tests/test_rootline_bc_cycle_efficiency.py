@@ -425,12 +425,13 @@ def test_post_on_provider_read_exception_preserves_attempt_in_gateway_and_receip
 
 
 def report_inputs(path, *, plan_seconds=1):
+    from tests.test_oom_sakkie_rootline_reassessment_delivery import complete_plan_fixture
     def loader():
         path.clock.spend("report evidence", 1)
-        return {"success": True, "overall_status": "Hold", "operating_date": NOW.date().isoformat(),
+        return complete_plan_fixture({"success": True, "overall_status": "Hold", "operating_date": NOW.date().isoformat(),
             "result_id": "SYNTHETIC-REPORT", "generation": "SYNTHETIC-GENERATION",
             "evidence_cutoff": (NOW-timedelta(seconds=2)).isoformat(),
-            "recommendations": [], "owner_brief": {"family_fact_needed": ""}}
+            "recommendations": [], "owner_brief": {"family_fact_needed": ""}})
     def generator(current):
         path.clock.spend("date-stable report plan", plan_seconds)
         return {"success": True, "created": False, "status": "daily_plan_reused",
@@ -452,7 +453,7 @@ def test_healthy_report_due_path_preserves_on_and_clamps_read_only_wait(monkeypa
         return original_wait(futures, timeout=timeout)
     monkeypatch.setattr(concurrent.futures, "wait", bounded_wait)
     def herd(*args):
-        contexts.append(budget.work_deadline())
+        contexts.append((budget.work_deadline(), path.clock.elapsed))
         return {}
     monkeypatch.setattr("modules.oom_sakkie.farm_manager_runtime._load_herdmaster", herd)
     def daily(**kwargs):
@@ -466,7 +467,9 @@ def test_healthy_report_due_path_preserves_on_and_clamps_read_only_wait(monkeypa
     assert value["hardware_commands"] == 1 and [r["state"] for r in path.transport.calls] == ["ON"]
     assert len(path.controls) == 1 and path.clock.elapsed < 140
     assert waits and all(0 < timeout <= 12 and timeout <= remaining for timeout, remaining in waits)
-    assert contexts == [140]
+    assert len(contexts) == 1
+    deadline, started = contexts[0]
+    assert deadline == min(140, started + 9)
     assert stages == [current_thread().name]
     saved = path.schedules.rows[value["schedule_identity"]+":outcome"]
     assert saved["status"] == "completed" and saved["hardware_commands"] == 1

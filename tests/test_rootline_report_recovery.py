@@ -98,7 +98,7 @@ def test_real_gateway_idle_recovery_refreshes_canonical_plan_with_25s_evidence(m
     monkeypatch.setattr("modules.oom_sakkie.documents_green_followup_runtime.recover_documents_green_physical_follow_up",lambda **kw:{"handled":False})
     monkeypatch.setattr("modules.oom_sakkie.rootline_protected_mixer.reassess_due_mixer_presence",lambda **kw:{"status":"no_reassessable_mixer_presence"})
     monkeypatch.setattr("modules.oom_sakkie.farm_manager_runtime._load_herdmaster",lambda *a:{})
-    monkeypatch.setattr("modules.pig_weights.farm_supabase_read_service.get_breeding_attention_source_snapshot",lambda **kw:{})
+    monkeypatch.setattr("modules.pig_weights.farm_supabase_read_service.get_breeding_attention_source_snapshot",lambda **kw:{"success": True, "read_progress": {"status": "complete"}, "allocation_inputs": {"litter_rows": []}, "mating_rows": [], "observation_rows": []})
     monkeypatch.setattr("modules.sales.sales_transaction_read.list_sales_transactions",lambda:({"success":True,"sales_transactions":[]},200))
     monkeypatch.setattr("modules.oom_sakkie.daily_farm_manager.run_daily_farm_manager",lambda **kw:{"success":not manager_failure,"status":"daily_farm_manager_database_unavailable" if manager_failure else "daily_farm_manager_unchanged"})
     monkeypatch.setattr("modules.oom_sakkie.rootline_fertilizer_commissioning_runtime.recover_fertilizer_commissioning",lambda **kw:{"status":"no_active_fertilizer_commissioning"})

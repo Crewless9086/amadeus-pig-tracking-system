@@ -138,10 +138,11 @@ def payload(**changes):
 
 
 def current():
-    return {"success": True, "overall_status": "Hold", "operating_date": NOW.date().isoformat(),
+    from tests.test_oom_sakkie_rootline_reassessment_delivery import complete_plan_fixture
+    return complete_plan_fixture({"success": True, "overall_status": "Hold", "operating_date": NOW.date().isoformat(),
         "result_id": "SYNTHETIC-RESULT", "generation": "SYNTHETIC-GENERATION",
         "evidence_cutoff": (NOW - timedelta(seconds=2)).isoformat(),
-        "recommendations": [], "owner_brief": {"family_fact_needed": ""}}
+        "recommendations": [], "owner_brief": {"family_fact_needed": ""}})
 
 
 @pytest.fixture
@@ -152,7 +153,7 @@ def reports(monkeypatch):
         lambda **k: {"status": "no_reassessable_mixer_presence"})
     monkeypatch.setattr("modules.oom_sakkie.farm_manager_runtime._load_herdmaster", lambda *a: {})
     monkeypatch.setattr("modules.pig_weights.farm_supabase_read_service.get_breeding_attention_source_snapshot",
-        lambda **k: {})
+        lambda **k: {"success": True, "read_progress": {"status": "complete"}, "allocation_inputs": {"litter_rows": []}, "mating_rows": [], "observation_rows": []})
     monkeypatch.setattr("modules.sales.sales_transaction_read.list_sales_transactions",
         lambda: ({"success": True, "sales_transactions": []}, 200))
     monkeypatch.setattr("modules.oom_sakkie.daily_farm_manager.run_daily_farm_manager",

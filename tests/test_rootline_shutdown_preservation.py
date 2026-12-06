@@ -297,7 +297,17 @@ def test_same_prose_different_run_not_suppressed_and_identical_exception_replay_
 
 @pytest.mark.parametrize("change", ["stop_deadline","controller_off_at"])
 def test_historical_off_timestamp_changes_do_not_reemit_resolved_warning(change):
-    rows,store=memory();first=owner_result(late=True);second=deepcopy(first)
+    from tests.test_oom_sakkie_rootline_reassessment_delivery import current as complete_current_plan
+    rows,store=memory();first=owner_result(late=True)
+    # This is a full-plan delivery test, not proof that history alone supplies
+    # current weekly obligations. Supply the explicit synthetic current basis.
+    basis=complete_current_plan(operating_date=NOW.date().isoformat())
+    obligations={task["subject"]: task["weekly_obligation"] for task in basis["recommendations"]}
+    for task in first["recommendations"]:
+        if task["subject"] in obligations:
+            task["weekly_obligation"]={**deepcopy(obligations[task["subject"]]),
+                "ledger_complete_through":first["generated_at"]}
+    second=deepcopy(first)
     item=second["irrigation_lifecycle"]["B12345"]["execution_exceptions"][0]
     item[change]=(datetime.fromisoformat(item[change])+timedelta(seconds=1)).isoformat()
     assert compose_daily_rootline_plan(first)==compose_daily_rootline_plan(second)

@@ -84,6 +84,13 @@ def reassess_rootline(*, owner_user_id: str, chat_id: str, trigger: str,
         legacy_neutral = {**delivered, "answer": _packet_schedule_answer(delivered)}
         same_schedule = _legacy_volatile_owner_plan_matches(
             legacy_neutral, schedule_answer, reassessment)
+    incomplete, safety_notice = _plan_evidence_state(current)
+    # An unchanged safety condition does not make unrelated missing plan
+    # evidence a new schedule. Keep the confirmed predecessor for that gap.
+    unchanged_safety = (incomplete and safety_notice and bound and previous_fingerprint
+        and _unchanged_safety_context(current, delivered))
+    incomplete_refusal = incomplete and (not safety_notice or unchanged_safety)
+    retained_schedule = False
     kind = "plan"
     display = dict(current)
     if check_state == "unconfirmed":
@@ -98,6 +105,20 @@ def reassess_rootline(*, owner_user_id: str, chat_id: str, trigger: str,
             answer = _control_check_notice(kind, language=language)
         else:
             kind = ""
+    # Missing evidence is an observation, not a changed watering plan.
+    # Control notices retain last-confirmed context, explicitly not revalidated.
+    if incomplete_refusal and bound and previous_fingerprint:
+        control_kind = ("control_incident" if check_state == "unconfirmed" and previous_state != "unconfirmed"
+            else "control_recovery" if actual_state == "confirmed" and previous_state == "unconfirmed" else "")
+        if control_kind:
+            kind = control_kind
+            schedule_answer = _packet_schedule_answer(delivered)
+            schedule_fingerprint = previous_fingerprint
+            reassessment = dict(delivered.get("owner_plan_reassessment") or reassessment)
+            exceptions = _delivered_execution_exceptions(delivered)
+            answer = _control_check_notice(kind, language=language, plan_evidence_incomplete=True)
+            incomplete_refusal = False
+            retained_schedule = True
     relevant = [row for row in unresolved
                 if not str(row.get("operating_date") or "")
                 or str(row.get("operating_date")) == operating_date]
@@ -119,11 +140,22 @@ def reassess_rootline(*, owner_user_id: str, chat_id: str, trigger: str,
         # arbitrarily choosing one could duplicate another pending send.
         return {**_contained("rootline_reassessment_pending_packet_requires_reconciliation"),
                 "unresolved_delivery_identities": unresolved_ids}
+    if incomplete_refusal:
+        return {**_contained("rootline_reassessment_plan_evidence_incomplete"),
+                "unresolved_delivery_identities": unresolved_ids}
     if matching:
         old = matching[0]
         old_kind = str(old.get("notification_kind") or "plan")
         if (not kind or old_kind != kind or _packet_check_state(old) != check_state
                 or (old.get("language") and old.get("language") != language)):
+            return {**_contained("rootline_reassessment_pending_packet_requires_reconciliation"),
+                    "unresolved_delivery_identities": unresolved_ids}
+        if old_kind == "plan" and (not isinstance(old.get("confirmed_predecessor_identity"), str)
+                or (bound and old["confirmed_predecessor_identity"] != delivered["identity"])
+                or (not bound and (bool(delivered) or old["confirmed_predecessor_identity"] != ""))
+                or old.get("language") != language):
+            # A changed/unknown predecessor cannot authorize old pending text
+            # as the newest plan. Keep the immutable packet for reconciliation.
             return {**_contained("rootline_reassessment_pending_packet_requires_reconciliation"),
                     "unresolved_delivery_identities": unresolved_ids}
         # The family rail decides proven-unsent retry. Never rewrite a packet.
@@ -174,6 +206,11 @@ def reassess_rootline(*, owner_user_id: str, chat_id: str, trigger: str,
         "unresolved_predecessor_identities": unresolved_ids, "delivery_state": "pending",
         "delivery_inventory_scope": dict(inventory["scope"]),
         "delivery_inventory_history": dict(inventory["global_history"])}
+    if retained_schedule:
+        packet.update(zones=list(delivered.get("zones") or []),
+            owner_schedule_evidence_state="last_confirmed_not_revalidated",
+            owner_schedule_evidence_cutoff=str(delivered.get("owner_schedule_evidence_cutoff")
+                or delivered.get("evidence_cutoff") or ""))
     recorded = state_store("claim_pending", identity, packet)
     if not isinstance(recorded, Mapping) or recorded.get("success") is not True:
         return _contained("rootline_reassessment_persistence_unproven")
@@ -198,6 +235,102 @@ _CONTROL_CHECK_LINES = frozenset((
     "⏳ The latest equipment check is unconfirmed; ROOTLINE will check again automatically.",
     "⏳ Die jongste toerustingkontrole is nog onbevestig; ROOTLINE kontroleer weer outomaties.",
 ))
+
+
+
+_PLAN_EVIDENCE_GAPS = frozenset({"weekly_obligation_unavailable", "weekly_obligation_not_current"})
+
+
+def _plan_evidence_state(current):
+    """Use the renderer's typed projection, never stored embedded plan_status."""
+    from modules.telemetry.rootline_irrigation_lifecycle import (
+        project_zone_plan_status, project_zone_lifecycle, validate_zone_lifecycle)
+    recommendations = current.get("recommendations")
+    rows = recommendations if isinstance(recommendations, list) else []
+    malformed = not isinstance(recommendations, list) or any(not isinstance(row, Mapping) for row in rows)
+    grouped = {zone: [row for row in rows if isinstance(row, Mapping) and row.get("subject") == zone]
+        for zone in IRRIGATION_ZONE_IDS}
+    lifecycles = current.get("irrigation_lifecycle")
+    lifecycles = lifecycles if isinstance(lifecycles, Mapping) else {}
+    incomplete = malformed or any(len(values) != 1 for values in grouped.values())
+    safety_notice = False
+    for zone, values in grouped.items():
+        # Duplicate/missing rows are incomplete; never silently select one.
+        for task in values:
+            lifecycle = (validate_zone_lifecycle(lifecycles.get(zone), zone_id=zone)
+                or project_zone_lifecycle(zone_id=zone, recommendation=task,
+                    evidence_cutoff=current.get("generated_at")))
+            status = project_zone_plan_status(task, now=current.get("generated_at"), lifecycle=lifecycle)
+            incomplete |= status["state"] == "unknown" and status["reason"] in _PLAN_EVIDENCE_GAPS
+            # Existing current control/safety truth outranks plan admission.
+            safety_notice |= status["state"] in {"running", "requested", "authorized", "stopped", "stop_pending", "due_blocked"}
+    return bool(incomplete), bool(safety_notice)
+
+
+def _unchanged_safety_context(current, delivered):
+    """Conservatively compare typed safety, never infer recovery from a gap."""
+    from modules.telemetry.rootline_irrigation_lifecycle import (
+        project_zone_plan_status, validate_zone_lifecycle)
+    rows = current.get("recommendations")
+    prior_rows = delivered.get("zones")
+    if not isinstance(rows, list) or not isinstance(prior_rows, list):
+        return False
+    tasks = {zone: [row for row in rows if isinstance(row, Mapping) and row.get("subject") == zone]
+        for zone in IRRIGATION_ZONE_IDS}
+    prior = {zone: [row for row in prior_rows if isinstance(row, Mapping) and row.get("zone_id") == zone]
+        for zone in IRRIGATION_ZONE_IDS}
+    if (any(not isinstance(row, Mapping) for row in rows + prior_rows)
+            or any(len(tasks[z]) != 1 or len(prior[z]) != 1 for z in IRRIGATION_ZONE_IDS)):
+        return False
+    owner_brief = current.get("owner_brief") or {}
+    if not isinstance(owner_brief, Mapping) or owner_brief.get("family_fact_needed"):
+        return False
+    if _owner_plan_fingerprint("context", _owner_plan_reassessment(current.get("next_reassessment")),
+            rootline_exception_material(current)) != _owner_plan_fingerprint("context",
+            delivered.get("owner_plan_reassessment"), _delivered_execution_exceptions(delivered)):
+        return False
+    lifecycles = current.get("irrigation_lifecycle") or {}
+    if not isinstance(lifecycles, Mapping):
+        return False
+    projected = {row["zone_id"]: row for row in _typed_zone_projection(current)}
+    safety_states = {"Failed", "Started", "Requested", "Authorized"}
+    def lifecycle_context(value):
+        result = {key: item for key, item in value.items() if key != "plan_status"}
+        if result.get("state") != "Completed":
+            result.pop("completion_evidence", None)
+        return result
+    saw_safety = False
+    for zone in IRRIGATION_ZONE_IDS:
+        task, old = tasks[zone][0], prior[zone][0]
+        lifecycle = validate_zone_lifecycle(lifecycles.get(zone), zone_id=zone)
+        previous = validate_zone_lifecycle(old.get("lifecycle"), zone_id=zone)
+        if not lifecycle or not previous:
+            return False
+        status = project_zone_plan_status(task, now=current.get("generated_at"), lifecycle=lifecycle)
+        if lifecycle["state"] in safety_states:
+            # Task-only containment/manual changes lack a complete predecessor
+            # in the existing packet. Leave those on the normal notice path.
+            if (any(task.get(k) for k in ("contained_parent_jobs", "stale_incomplete_parent_jobs", "owner_skip"))
+                    or task.get("live_adjustment_reason") == "owner_automatic_start_paused"
+                    or lifecycle_context(lifecycle) != lifecycle_context(previous)
+                    or task.get("planned_duration_minutes") != old.get("planned_duration_minutes")
+                    or task.get("preferred_window") != old.get("feasible_window")
+                    or task.get("planned_start_at") or task.get("planned_end_at")):
+                return False
+            saw_safety = True
+        elif status["state"] == "unknown" and status["reason"] in _PLAN_EVIDENCE_GAPS:
+            if previous["state"] in safety_states:
+                return False
+        else:
+            # The old packet lacks full current-obligation and slot inputs.
+            # Only independently bound completion can be compared without them.
+            if status["state"] != "completed" or previous["state"] != "Completed":
+                return False
+            fresh_zone = {**projected[zone], "lifecycle": lifecycle_context(lifecycle)}
+            old_zone = {**old, "lifecycle": lifecycle_context(previous)}
+            if fresh_zone != old_zone:
+                return False
+    return saw_safety
 
 
 def _packet_check_state(packet):
@@ -260,8 +393,22 @@ def _packet_schedule_fingerprint(packet):
     return _owner_plan_fingerprint(answer, reassessment, _delivered_execution_exceptions(packet))
 
 
-def _control_check_notice(kind, *, language):
+def _control_check_notice(kind, *, language, plan_evidence_incomplete=False):
     from modules.oom_sakkie.rootline_activity_presentation import IRRIGATION_URL
+    if plan_evidence_incomplete:
+        if language == "af":
+            text = ("⏳ <b>ROOTLINE · Toerustingkontrole onbevestig</b>\n"
+                "ROOTLINE kontroleer weer outomaties." if kind == "control_incident" else
+                "✓ <b>ROOTLINE · Outomatiese kontrole voltooi</b>\n"
+                "Die jongste toerustingkontrole het geslaag; dit bevestig nie toerusting AAN of AF nie.")
+            text += " Die huidige planbewyse is onvolledig; die laaste bevestigde plan is nog nie herbevestig nie."
+        else:
+            text = ("⏳ <b>ROOTLINE · Equipment check unconfirmed</b>\n"
+                "ROOTLINE will check again automatically." if kind == "control_incident" else
+                "✓ <b>ROOTLINE · Automatic check completed</b>\n"
+                "The latest equipment check completed successfully; this does not confirm equipment ON or OFF.")
+            text += " Current plan evidence is incomplete; the last confirmed plan has not been revalidated."
+        return text + f'\n<a href="{IRRIGATION_URL}">'+("Huidige plan en uitsonderings" if language == "af" else "Current plan and exceptions")+"</a>"
     if language == "af":
         text = ("⏳ <b>ROOTLINE · Toerustingkontrole onbevestig</b>\n"
                 "Die waterprogram het nie verander nie. ROOTLINE kontroleer weer outomaties."

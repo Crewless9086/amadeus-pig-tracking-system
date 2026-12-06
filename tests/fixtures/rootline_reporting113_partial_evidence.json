@@ -1,0 +1,285 @@
+{
+  "fixture_kind": "SYNTHETIC_OFFLINE_ONLY",
+  "description": "Constructed from fictional values: complete delivered predecessor, later incomplete delivered packet, and an old pending complete packet still naming the first predecessor. Not captured operational evidence.",
+  "selected": [
+    {
+      "reassessment_history": [
+        {
+          "review_json": {
+            "rootline_reassessment": {
+              "identity": "SYNTHETIC-PACKET-9A14A6678B57BB34E54513A4",
+              "owner_user_id": "SYNTHETIC-OWNER",
+              "chat_id": "SYNTHETIC-OWNER",
+              "operating_date": "2026-12-05",
+              "result_id": "SYNTHETIC-RESULT-COMPLETE",
+              "evidence_generation": "SYNTHETIC-GENERATION-COMPLETE",
+              "zones": [
+                {
+                  "zone_id": "A12345",
+                  "decision": "Hold",
+                  "reason": "Synthetic completion.",
+                  "lifecycle": {
+                    "contract_version": "rootline_zone_lifecycle.v1",
+                    "zone_id": "A12345",
+                    "state": "Completed",
+                    "next_action_owner": "ROOTLINE",
+                    "reason": "Synthetic completion.",
+                    "completion_evidence": {
+                      "command_job_completed": true
+                    }
+                  }
+                },
+                {
+                  "zone_id": "B12345",
+                  "decision": "Hold",
+                  "reason": "Synthetic completion.",
+                  "lifecycle": {
+                    "contract_version": "rootline_zone_lifecycle.v1",
+                    "zone_id": "B12345",
+                    "state": "Completed",
+                    "next_action_owner": "ROOTLINE",
+                    "reason": "Synthetic completion.",
+                    "completion_evidence": {
+                      "command_job_completed": true
+                    }
+                  }
+                },
+                {
+                  "zone_id": "C12345",
+                  "decision": "Hold",
+                  "reason": "Synthetic completion.",
+                  "lifecycle": {
+                    "contract_version": "rootline_zone_lifecycle.v1",
+                    "zone_id": "C12345",
+                    "state": "Completed",
+                    "next_action_owner": "ROOTLINE",
+                    "reason": "Synthetic completion.",
+                    "completion_evidence": {
+                      "command_job_completed": true
+                    }
+                  }
+                },
+                {
+                  "zone_id": "E12345",
+                  "decision": "Hold",
+                  "reason": "Synthetic completion.",
+                  "lifecycle": {
+                    "contract_version": "rootline_zone_lifecycle.v1",
+                    "zone_id": "E12345",
+                    "state": "Completed",
+                    "next_action_owner": "ROOTLINE",
+                    "reason": "Synthetic completion.",
+                    "completion_evidence": {
+                      "command_job_completed": true
+                    }
+                  }
+                }
+              ],
+              "answer": "Synthetic complete plan.",
+              "owner_plan_reassessment": {},
+              "owner_schedule_version": "rootline_owner_schedule.v1",
+              "owner_schedule_answer": "Synthetic complete plan.",
+              "owner_schedule_fingerprint": "65170e85f684ab72b1df9a3a2f4c02c0db181cad7543a7c74a3fae4117969518",
+              "owner_plan_fingerprint_version": "rootline_owner_plan_semantics.v4",
+              "owner_plan_fingerprint": "65170e85f684ab72b1df9a3a2f4c02c0db181cad7543a7c74a3fae4117969518",
+              "material_digest": "695c79f0c662eae4ed9b8e7dc14e0f814d382bd3f323e87598d11fc24ba52319",
+              "notification_kind": "plan",
+              "control_check_state": "confirmed",
+              "language": "en",
+              "confirmed_predecessor_identity": "",
+              "delivery_state": "pending"
+            }
+          }
+        },
+        {
+          "review_json": {
+            "rootline_reassessment": {
+              "identity": "SYNTHETIC-PACKET-9A14A6678B57BB34E54513A4",
+              "delivery_state": "delivered",
+              "provider_message_id": "SYNTHETIC-DELIVERY-SYNTHETIC-RESULT-COMPLETE"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "reassessment_history": [
+        {
+          "review_json": {
+            "rootline_reassessment": {
+              "identity": "SYNTHETIC-PACKET-5AE106119AFBCB141871F755",
+              "owner_user_id": "SYNTHETIC-OWNER",
+              "chat_id": "SYNTHETIC-OWNER",
+              "operating_date": "2026-12-05",
+              "result_id": "SYNTHETIC-RESULT-INCOMPLETE",
+              "evidence_generation": "SYNTHETIC-GENERATION-INCOMPLETE",
+              "zones": [
+                {
+                  "zone_id": "A12345",
+                  "decision": "Hold",
+                  "reason": "Synthetic evidence gap.",
+                  "lifecycle": {
+                    "contract_version": "rootline_zone_lifecycle.v1",
+                    "zone_id": "A12345",
+                    "state": "Held",
+                    "next_action_owner": "ROOTLINE",
+                    "reason": "Synthetic evidence gap."
+                  }
+                },
+                {
+                  "zone_id": "B12345",
+                  "decision": "Hold",
+                  "reason": "Synthetic evidence gap.",
+                  "lifecycle": {
+                    "contract_version": "rootline_zone_lifecycle.v1",
+                    "zone_id": "B12345",
+                    "state": "Held",
+                    "next_action_owner": "ROOTLINE",
+                    "reason": "Synthetic evidence gap."
+                  }
+                },
+                {
+                  "zone_id": "C12345",
+                  "decision": "Hold",
+                  "reason": "Synthetic evidence gap.",
+                  "lifecycle": {
+                    "contract_version": "rootline_zone_lifecycle.v1",
+                    "zone_id": "C12345",
+                    "state": "Held",
+                    "next_action_owner": "ROOTLINE",
+                    "reason": "Synthetic evidence gap."
+                  }
+                },
+                {
+                  "zone_id": "E12345",
+                  "decision": "Hold",
+                  "reason": "Synthetic evidence gap.",
+                  "lifecycle": {
+                    "contract_version": "rootline_zone_lifecycle.v1",
+                    "zone_id": "E12345",
+                    "state": "Held",
+                    "next_action_owner": "ROOTLINE",
+                    "reason": "Synthetic evidence gap."
+                  }
+                }
+              ],
+              "answer": "Synthetic incomplete plan.",
+              "owner_plan_reassessment": {},
+              "owner_schedule_version": "rootline_owner_schedule.v1",
+              "owner_schedule_answer": "Synthetic incomplete plan.",
+              "owner_schedule_fingerprint": "1e5530aedbccde5a49d8126d78e1f1be6bfca5957cee13d2bd4f5f3c9022ab49",
+              "owner_plan_fingerprint_version": "rootline_owner_plan_semantics.v4",
+              "owner_plan_fingerprint": "1e5530aedbccde5a49d8126d78e1f1be6bfca5957cee13d2bd4f5f3c9022ab49",
+              "material_digest": "94a0cb8bfe5f1411b1a6a27436c6e872a14cb53dd6066dfd675d17be2df1c270",
+              "notification_kind": "plan",
+              "control_check_state": "confirmed",
+              "language": "en",
+              "confirmed_predecessor_identity": "SYNTHETIC-PACKET-9A14A6678B57BB34E54513A4",
+              "delivery_state": "pending"
+            }
+          }
+        },
+        {
+          "review_json": {
+            "rootline_reassessment": {
+              "identity": "SYNTHETIC-PACKET-5AE106119AFBCB141871F755",
+              "delivery_state": "delivered",
+              "provider_message_id": "SYNTHETIC-DELIVERY-SYNTHETIC-RESULT-INCOMPLETE"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "reassessment_history": [
+        {
+          "review_json": {
+            "rootline_reassessment": {
+              "identity": "SYNTHETIC-PACKET-C8DCDC21C9EC71298DBB60BB",
+              "owner_user_id": "SYNTHETIC-OWNER",
+              "chat_id": "SYNTHETIC-OWNER",
+              "operating_date": "2026-12-05",
+              "result_id": "SYNTHETIC-RESULT-STALE-PENDING",
+              "evidence_generation": "SYNTHETIC-GENERATION-STALE-PENDING",
+              "zones": [
+                {
+                  "zone_id": "A12345",
+                  "decision": "Hold",
+                  "reason": "Synthetic completion.",
+                  "lifecycle": {
+                    "contract_version": "rootline_zone_lifecycle.v1",
+                    "zone_id": "A12345",
+                    "state": "Completed",
+                    "next_action_owner": "ROOTLINE",
+                    "reason": "Synthetic completion.",
+                    "completion_evidence": {
+                      "command_job_completed": true
+                    }
+                  }
+                },
+                {
+                  "zone_id": "B12345",
+                  "decision": "Hold",
+                  "reason": "Synthetic completion.",
+                  "lifecycle": {
+                    "contract_version": "rootline_zone_lifecycle.v1",
+                    "zone_id": "B12345",
+                    "state": "Completed",
+                    "next_action_owner": "ROOTLINE",
+                    "reason": "Synthetic completion.",
+                    "completion_evidence": {
+                      "command_job_completed": true
+                    }
+                  }
+                },
+                {
+                  "zone_id": "C12345",
+                  "decision": "Hold",
+                  "reason": "Synthetic completion.",
+                  "lifecycle": {
+                    "contract_version": "rootline_zone_lifecycle.v1",
+                    "zone_id": "C12345",
+                    "state": "Completed",
+                    "next_action_owner": "ROOTLINE",
+                    "reason": "Synthetic completion.",
+                    "completion_evidence": {
+                      "command_job_completed": true
+                    }
+                  }
+                },
+                {
+                  "zone_id": "E12345",
+                  "decision": "Hold",
+                  "reason": "Synthetic completion.",
+                  "lifecycle": {
+                    "contract_version": "rootline_zone_lifecycle.v1",
+                    "zone_id": "E12345",
+                    "state": "Completed",
+                    "next_action_owner": "ROOTLINE",
+                    "reason": "Synthetic completion.",
+                    "completion_evidence": {
+                      "command_job_completed": true
+                    }
+                  }
+                }
+              ],
+              "answer": "Synthetic complete plan.",
+              "owner_plan_reassessment": {},
+              "owner_schedule_version": "rootline_owner_schedule.v1",
+              "owner_schedule_answer": "Synthetic complete plan.",
+              "owner_schedule_fingerprint": "65170e85f684ab72b1df9a3a2f4c02c0db181cad7543a7c74a3fae4117969518",
+              "owner_plan_fingerprint_version": "rootline_owner_plan_semantics.v4",
+              "owner_plan_fingerprint": "65170e85f684ab72b1df9a3a2f4c02c0db181cad7543a7c74a3fae4117969518",
+              "material_digest": "695c79f0c662eae4ed9b8e7dc14e0f814d382bd3f323e87598d11fc24ba52319",
+              "notification_kind": "plan",
+              "control_check_state": "confirmed",
+              "language": "en",
+              "confirmed_predecessor_identity": "SYNTHETIC-PACKET-9A14A6678B57BB34E54513A4",
+              "delivery_state": "pending"
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

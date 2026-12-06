@@ -2,21 +2,22 @@
 from copy import deepcopy
 from datetime import datetime, timezone, timedelta
 import pytest
-from test_oom_sakkie_rootline_reassessment_delivery import memory_store, current, payload, ENV, HEADERS
+from tests.test_oom_sakkie_rootline_reassessment_delivery import memory_store, current, payload, ENV, HEADERS, complete_plan_fixture
 from modules.oom_sakkie.telegram_gateway import handle_rootline_reassessment_trigger
+from tests.test_rootline_active_supervision import reports
 
 NOW=datetime(2026,12,5,10,tzinfo=timezone.utc)
 
 
 def value():
-    return {**current('Recommend','2026-12-05'), 'evidence_cutoff':NOW.isoformat(), 'generated_at':NOW.isoformat(),
+    return complete_plan_fixture({**current('Recommend','2026-12-05'), 'evidence_cutoff':NOW.isoformat(), 'generated_at':NOW.isoformat(),
         'next_reassessment':{'trigger':'canonical_plan_reassessment','at':NOW.isoformat()},
         'recommendations':[{'subject':'C12345','status':'Recommend','reason':'Water is due.',
              'zone_decision':'Run later','live_adjustment_reason':'saved_serial_slot_not_yet_due',
              'weekly_obligation':{'status':'available','ledger_complete_through':NOW.isoformat(),
                 'delivery_debt_days':1,'remaining_weekly_obligation_days':1,'completed_days':3,
                 'expected_days_by_now':4,'week_start':'2026-11-30'},
-             'planned_duration_minutes':60,'planned_start_at':'2026-12-05T15:00:00+02:00','planned_end_at':'2026-12-05T16:00:00+02:00'}]}
+             'planned_duration_minutes':60,'planned_start_at':'2026-12-05T15:00:00+02:00','planned_end_at':'2026-12-05T16:00:00+02:00'}]})
 
 
 def proof(result, **changes):
@@ -126,8 +127,8 @@ def test_incomplete_inventory_contains_without_delivery():
     assert http==202 and not sent and result['status']=='rootline_reassessment_delivery_inventory_unavailable'
 
 
-def test_actual_scheduled_gateway_records_positive_supervision_and_concise_recovery(monkeypatch):
-    from test_oom_sakkie_automatic_reassessment_scheduler import memory_store as schedule_memory, scheduled_payload
+def test_actual_scheduled_gateway_records_positive_supervision_and_concise_recovery(monkeypatch, reports):
+    from tests.test_oom_sakkie_automatic_reassessment_scheduler import memory_store as schedule_memory, scheduled_payload
     monkeypatch.setattr('modules.telemetry.rootline_execution_runtime.supervise_rootline_active_execution',
         lambda **kwargs: {'success':True,'status':'no_active_irrigation','active_execution_found':False,
             'hardware_commands':0,'telegram_sends':0,'writes_farm_data':False})
@@ -162,7 +163,7 @@ def test_actual_scheduled_gateway_records_positive_supervision_and_concise_recov
 
 
 def test_confirmed_delivery_survives_later_outer_deadline_without_resend():
-    from test_oom_sakkie_automatic_reassessment_scheduler import memory_store as schedule_memory, scheduled_payload
+    from tests.test_oom_sakkie_automatic_reassessment_scheduler import memory_store as schedule_memory, scheduled_payload
     from modules.oom_sakkie.automatic_reassessment_scheduler import run_due_reassessment
     rows,state=memory_store();_,schedule=schedule_memory();sent=[];base=value()
     base['control_check']=proof(base)
@@ -230,3 +231,202 @@ def test_unrelated_ambiguity_does_not_retry_or_mutate_foreign_packet(reverse,iso
     result,http=gateway(store,sent,base)
     assert http==200 and result['notification_identity']==first['notification_identity']
     assert len(sent)==2 and rows['FOREIGN']==before
+
+
+# 113: synthetic partial plan evidence and immutable pending chronology.
+def synthetic113():
+    import json
+    from pathlib import Path
+    return json.loads((Path(__file__).parent/'fixtures/rootline_reporting113_partial_evidence.json').read_text(encoding='utf-8'))['selected']
+
+
+def packet113(index):
+    x=synthetic113()[index]
+    return deepcopy(x['reassessment_history'][0]['review_json']['rootline_reassessment'])
+
+
+def current113(packet=None):
+    p=packet or packet113(0)
+    result={'success':True,'operating_date':p['operating_date'],'result_id':p['result_id'],
+        'generation':p['evidence_generation'],'generated_at':NOW.isoformat(),'evidence_cutoff':NOW.isoformat(),
+        'recommendations':[{'subject':z['zone_id'],'status':'Hold','zone_decision':z['decision'],
+            'reason':z['reason'],'weekly_obligation':{'status':'unavailable'}} for z in p['zones']],
+        'irrigation_lifecycle':{z['zone_id']:deepcopy(z['lifecycle']) for z in p['zones']},
+        'next_reassessment':p['owner_plan_reassessment']}
+    result['control_check']=proof(result)
+    return result
+
+
+@pytest.mark.parametrize('language',['en','af'])
+def test113_complete_incomplete_complete_dedups_and_preserves_packet(language):
+    rows,store=memory_store();sent=[];complete=current113()
+    first,http=gateway(store,sent,complete,language);assert http==200
+    before=deepcopy(rows[first['notification_identity']])
+    incomplete=current113(packet113(1));held,http=gateway(store,sent,incomplete,language)
+    assert http==202 and held['status']=='rootline_reassessment_plan_evidence_incomplete'
+    assert rows[first['notification_identity']]==before and len(sent)==1
+    again,http=gateway(store,sent,complete,language)
+    assert http==200 and again['telegram_sends']==0 and len(sent)==1
+
+
+@pytest.mark.parametrize('language',['en','af'])
+def test113_incomplete_keeps_control_incident_and_recovery(language):
+    rows,store=memory_store();sent=[];complete=current113()
+    first,http=gateway(store,sent,complete,language);assert http==200
+    incomplete=current113(packet113(1));incomplete['control_observation']='unverified'
+    incident,http=gateway(store,sent,incomplete,language)
+    assert http==200 and incident['notification_kind']=='control_incident'
+    assert 'unchanged' not in incident['answer'] and 'nie verander' not in incident['answer']
+    assert ('not been revalidated' if language=='en' else 'nog nie herbevestig') in incident['answer']
+    assert rows[incident['notification_identity']]['owner_schedule_fingerprint']==rows[first['notification_identity']]['owner_schedule_fingerprint']
+    incomplete.pop('control_observation')
+    recovery,http=gateway(store,sent,incomplete,language)
+    assert http==200 and recovery['notification_kind']=='control_recovery' and len(sent)==3
+    assert ('incomplete' if language=='en' else 'onvolledig') in recovery['answer']
+    repeated,http=gateway(store,sent,incomplete,language)
+    assert http==202 and repeated['status']=='rootline_reassessment_plan_evidence_incomplete' and len(sent)==3
+
+
+@pytest.mark.parametrize('fault',['missing','duplicate','malformed','stale','naive','future'])
+def test113_incomplete_or_malformed_basis_is_not_a_new_plan(fault):
+    from modules.oom_sakkie.rootline_reassessment_lifecycle import _plan_evidence_state
+    rows,store=memory_store();sent=[];good=current113();first,http=gateway(store,sent,good)
+    bad=current113(packet113(1))
+    if fault=='missing':bad['recommendations'].pop()
+    elif fault=='duplicate':bad['recommendations'].append(deepcopy(bad['recommendations'][0]))
+    elif fault=='malformed':bad['recommendations'].append(None)
+    else:
+        at={'stale':(NOW-timedelta(seconds=901)).isoformat(),'naive':NOW.replace(tzinfo=None).isoformat(),'future':(NOW+timedelta(seconds=1)).isoformat()}[fault]
+        for row in bad['recommendations']:row['weekly_obligation']={'status':'available','ledger_complete_through':at}
+    assert _plan_evidence_state(bad)==(True,False)
+    out,http=gateway(store,sent,bad)
+    assert http==202 and out['status']=='rootline_reassessment_plan_evidence_incomplete' and len(sent)==1
+
+
+@pytest.mark.parametrize('safety',['Failed','Intervention','Started','due_blocked'])
+def test113_unknown_mixed_with_current_safety_notice_is_not_suppressed(safety):
+    rows,store=memory_store();sent=[];first,http=gateway(store,sent,current113())
+    mixed=current113(packet113(1));zone='C12345'
+    lc=mixed['irrigation_lifecycle'][zone]
+    if safety=='Failed':lc['state']='Failed';lc['reason']='Current execution outcome unresolved.'
+    elif safety=='Intervention':
+        lc['state']='Failed';lc['reason']='Intervention: current shutdown unconfirmed.'
+        lc['execution_exceptions']=[{'kind':'shutdown_unverified','zone_id':zone,'execution_id':'CURRENT','controller_off_verified':False}]
+    elif safety=='Started':lc['state']='Started';lc['reason']='Current programme running.'
+    else:next(r for r in mixed['recommendations'] if r['subject']==zone)['contained_parent_jobs']=[{'job_id':'CURRENT'}]
+    out,http=gateway(store,sent,mixed)
+    assert http==200 and out['notification_kind']=='plan' and len(sent)==2
+    assert out['status']!='rootline_reassessment_plan_evidence_incomplete'
+    assert out['hardware_commands']==0
+
+
+def test113_synthetic_unknown_refused_and_old_pending_chronology_contained(monkeypatch):
+    from modules.oom_sakkie import rootline_reassessment_lifecycle as life
+    saved=synthetic113();old=packet113(0);unknown=packet113(1);pending=packet113(2)
+    rows,store=memory_store();rows[old['identity']]={**old,**saved[0]['reassessment_history'][1]['review_json']['rootline_reassessment']};rows[pending['identity']]=pending
+    monkeypatch.setattr(life,'compose_daily_rootline_plan',lambda *a,**k:unknown['owner_schedule_answer'])
+    inp=current113(unknown);out=life.reassess_rootline(owner_user_id=unknown['owner_user_id'],chat_id=unknown['chat_id'],trigger='offline_synthetic_projection',specialist_loader=lambda:inp,state_store=store,now=NOW)
+    assert out['status']=='rootline_reassessment_plan_evidence_incomplete' and unknown['identity'] not in rows
+    rows,store=memory_store();rows[unknown['identity']]={**unknown,**saved[1]['reassessment_history'][1]['review_json']['rootline_reassessment']};rows[pending['identity']]=pending;before=deepcopy(rows)
+    monkeypatch.setattr(life,'compose_daily_rootline_plan',lambda *a,**k:pending['owner_schedule_answer'])
+    inp=current113(pending);out=life.reassess_rootline(owner_user_id=pending['owner_user_id'],chat_id=pending['chat_id'],trigger='offline_synthetic_projection',specialist_loader=lambda:inp,state_store=store,now=NOW)
+    assert out['status']=='rootline_reassessment_pending_packet_requires_reconciliation' and out['notify_owner'] is False
+    assert all(rows[k]==v for k,v in before.items())
+
+
+@pytest.mark.parametrize('predecessor',[None, 0, {}, 'FOREIGN'])
+def test113_initial_unsent_rejects_unproved_predecessor(predecessor):
+    rows,store=memory_store();sent=[];base=value()
+    first,_=gateway(store,sent,base,delivery={'success':False,'status':'family_message_delivery_failed','telegram_sends':0})
+    packet=rows[first['notification_identity']]
+    packet['confirmed_predecessor_identity']=predecessor
+    before=deepcopy(packet)
+    result,http=gateway(store,sent,base)
+    assert http==202 and result['status']=='rootline_reassessment_pending_packet_requires_reconciliation'
+    assert len(sent)==1 and rows[first['notification_identity']]==before
+
+
+def test113_initial_unsent_rejects_nonempty_unbound_delivered_record():
+    rows,store=memory_store();sent=[];base=value()
+    first,_=gateway(store,sent,base,delivery={'success':False,'status':'family_message_delivery_failed','telegram_sends':0})
+    before=deepcopy(rows[first['notification_identity']])
+    def unbound(action, identity, payload):
+        if action=='load_delivered':return {'identity':'FOREIGN','owner_user_id':'OTHER','chat_id':'OTHER'}
+        return store(action,identity,payload)
+    result,http=gateway(unbound,sent,base)
+    assert http==202 and result['status']=='rootline_reassessment_pending_packet_requires_reconciliation'
+    assert len(sent)==1 and rows[first['notification_identity']]==before
+
+
+@pytest.mark.parametrize("language", ["en", "af"])
+def test114_unchanged_failure_does_not_resend_plan_when_other_evidence_flaps(language):
+    rows, store = memory_store(); sent = []
+    def failed_current(index=0):
+        current = current113(packet113(index))
+        current["irrigation_lifecycle"]["C12345"].update(
+            state="Failed", reason="Current execution outcome unresolved.")
+        return current
+    first, http = gateway(store, sent, failed_current(), language)
+    assert http == 200 and len(sent) == 1
+    confirmed = deepcopy(rows[first["notification_identity"]])
+    gap, http = gateway(store, sent, failed_current(1), language)
+    assert http == 202 and gap["status"] == "rootline_reassessment_plan_evidence_incomplete"
+    restored, http = gateway(store, sent, failed_current(), language)
+    assert http == 200 and restored["telegram_sends"] == 0 and len(sent) == 1
+    assert rows[first["notification_identity"]] == confirmed
+    assert gap["hardware_commands"] == restored["hardware_commands"] == 0
+
+
+@pytest.mark.parametrize("change", ["new_failure", "shutdown_identity", "control_incident"])
+def test114_new_safety_remains_visible_during_other_plan_evidence_gaps(change):
+    rows, store = memory_store(); sent = []
+    complete = current113()
+    complete["irrigation_lifecycle"]["C12345"].update(
+        state="Failed", reason="Current execution outcome unresolved.")
+    first, http = gateway(store, sent, complete)
+    assert http == 200
+    current = current113(packet113(1))
+    current["irrigation_lifecycle"]["C12345"].update(
+        state="Failed", reason="Current execution outcome unresolved.")
+    if change == "new_failure":
+        current["irrigation_lifecycle"]["B12345"].update(state="Failed", reason="New unresolved execution.")
+    elif change == "shutdown_identity":
+        current["irrigation_lifecycle"]["C12345"]["execution_exceptions"] = [
+            {"kind": "shutdown_unverified", "zone_id": "C12345", "execution_id": "NEW-CURRENT",
+             "controller_off_verified": False}]
+    else:
+        current["control_observation"] = "unverified"
+    out, http = gateway(store, sent, current)
+    assert http == 200 and len(sent) == 2
+    assert out["notification_kind"] == ("control_incident" if change == "control_incident" else "plan")
+    assert out["hardware_commands"] == 0
+
+
+@pytest.mark.parametrize("change", ["known_zone", "owner_question", "foreign_predecessor"])
+def test114_partial_gap_does_not_hide_supported_changes_or_unbound_safety(change):
+    rows, store = memory_store(); sent = []
+    complete = current113()
+    complete["irrigation_lifecycle"]["C12345"].update(
+        state="Failed", reason="Current execution outcome unresolved.")
+    first, http = gateway(store, sent, complete)
+    assert http == 200
+    current = current113(packet113(1))
+    current["irrigation_lifecycle"]["C12345"].update(
+        state="Failed", reason="Current execution outcome unresolved.")
+    if change == "known_zone":
+        task = deepcopy(value()["recommendations"][0]); task["subject"] = "B12345"
+        current["recommendations"] = [task if row["subject"] == "B12345" else row
+            for row in current["recommendations"]]
+    elif change == "owner_question":
+        current["owner_brief"] = {"family_fact_needed": "Is the tank empty?"}
+    else:
+        original = store
+        def store(action, identity, payload):
+            if action == "load_delivered":
+                return {**rows[first["notification_identity"]], "owner_user_id": "OTHER"}
+            return original(action, identity, payload)
+    out, http = gateway(store, sent, current)
+    assert out["status"] != "rootline_reassessment_plan_evidence_incomplete"
+    if change != "foreign_predecessor":
+        assert http == 200 and len(sent) == 2
+    assert out["hardware_commands"] == 0

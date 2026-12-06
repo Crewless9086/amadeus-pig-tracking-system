@@ -1700,7 +1700,8 @@ def handle_rootline_reassessment_trigger(payload, headers=None, environ=None, *,
             mixer_recovery = {"status": "fertilizer_recovery_unproven",
                               "hardware_commands": 0, "telegram_sends": 0}
             try:
-                from modules.oom_sakkie.farm_manager_runtime import _load_herdmaster, _load_rootline
+                from modules.oom_sakkie.farm_manager_runtime import (
+                    _load_herdmaster, _load_rootline, HERD_EVIDENCE_BUDGET_SECONDS)
                 from modules.pig_weights.farm_supabase_read_service import get_breeding_attention_source_snapshot
                 from modules.sales.sales_transaction_read import list_sales_transactions
                 manager_now = scheduler_now or datetime.now(timezone.utc)
@@ -1712,14 +1713,25 @@ def handle_rootline_reassessment_trigger(payload, headers=None, environ=None, *,
                 executor = ThreadPoolExecutor(max_workers=4,
                     thread_name_prefix="oom-daily-manager")
                 try:
-                    futures = {
-                        "herd": executor.submit(copy_context().run, _load_herdmaster, authority,
-                            manager_owner, manager_now,
-                            str(manual_payload.get("language") or "en")),
-                        "litters": executor.submit(copy_context().run, get_breeding_attention_source_snapshot,
-                            deadline_seconds=remaining_seconds(20)),
-                        "sales": executor.submit(copy_context().run, list_sales_transactions),
-                    }
+                    from modules.pig_weights.mating_routes import (
+                        _bounded_read_connection, require_complete_breeding_snapshot)
+                    # One complete per-invocation breeding read supplies both
+                    # canonical HERDMASTER projection and the litter watch.
+                    # Its lifetime cannot exceed the existing herd wait budget.
+                    with cycle_budget(time.monotonic() + HERD_EVIDENCE_BUDGET_SECONDS):
+                        breeding = executor.submit(copy_context().run,
+                            get_breeding_attention_source_snapshot,
+                            connect_factory=_bounded_read_connection,
+                            deadline_seconds=remaining_seconds(20))
+                        def breeding_snapshot():
+                            remaining_seconds()
+                            return require_complete_breeding_snapshot(breeding.result(
+                                timeout=remaining_seconds(HERD_EVIDENCE_BUDGET_SECONDS)))
+                        futures = {"litters": breeding,
+                            "herd": executor.submit(copy_context().run, _load_herdmaster, authority,
+                                manager_owner, manager_now,
+                                str(manual_payload.get("language") or "en"), breeding_snapshot)}
+                    futures["sales"] = executor.submit(copy_context().run, list_sales_transactions)
                     from modules.oom_sakkie.bounded_postgres_read import OWNER_REQUEST_DEADLINE_SECONDS
                     done, pending = wait(tuple(futures.values()),
                                          timeout=remaining_seconds(OWNER_REQUEST_DEADLINE_SECONDS))
@@ -1730,9 +1742,10 @@ def handle_rootline_reassessment_trigger(payload, headers=None, environ=None, *,
                         _load_rootline(manager_now, str(manual_payload.get("language") or "en"))]
                     litter_rows = []
                     if futures["litters"] in done:
-                        snapshot = futures["litters"].result()
-                        litter_rows = ((snapshot.get("allocation_inputs") or {})
-                            .get("litter_rows") or [])
+                        snapshot = require_complete_breeding_snapshot(futures["litters"].result())
+                        litter_rows = snapshot["allocation_inputs"]["litter_rows"]
+                    else:
+                        raise TimeoutError("daily_manager_breeding_snapshot_deadline")
                     sale_rows = []
                     if futures["sales"] in done:
                         try:
@@ -1769,10 +1782,13 @@ def handle_rootline_reassessment_trigger(payload, headers=None, environ=None, *,
             if daily.get("writes_farm_data") is True:
                 report_progress["writes_farm_data"] = True
             if daily.get("status") in {"daily_farm_manager_deadline_exceeded",
-                                      "daily_farm_manager_database_unavailable"}:
+                                      "daily_farm_manager_database_unavailable",
+                                      "daily_farm_manager_unavailable"}:
                 database_unavailable = daily.get("status") == "daily_farm_manager_database_unavailable"
+                evidence_unavailable = daily.get("status") == "daily_farm_manager_unavailable"
                 return {"success": False,
                     "status": ("scheduled_reassessment_database_unavailable" if database_unavailable
+                               else "scheduled_reassessment_evidence_unavailable" if evidence_unavailable
                                else "scheduled_reassessment_evidence_deadline_exceeded"),
                     "daily_presentation_status": str(daily.get("status") or "unavailable"),
                     "telegram_sends": int(mixer_recovery.get("telegram_sends") or 0),
@@ -1782,6 +1798,9 @@ def handle_rootline_reassessment_trigger(payload, headers=None, environ=None, *,
                     "answer": (("The scheduled assessment lost durable database availability. "
                                 "No further ROOTLINE assessment was started; the durable schedule "
                                 "remains recoverable.") if database_unavailable else
+                               ("The scheduled manager evidence was unavailable. "
+                                "Active irrigation supervision is reported separately; "
+                                "the durable schedule remains recoverable.") if evidence_unavailable else
                                ("The scheduled assessment exceeded its bounded evidence deadline. "
                                 "No further ROOTLINE assessment was started; the durable schedule "
                                 "remains recoverable."))}

@@ -9,6 +9,23 @@ whole-thread evidence, visible catch-up/holds, same-item follow-up, budget reuse
 and later independent-cycle acceptance. Preserve Hermes/n8n and distinguish source
 qualification from actual grant, activation, migration, delivery and live proof.
 
+## 2026-12-06 - ROOTLINE reporting reliability successor
+
+- Preserve the last confirmed schedule when an unchanged safety condition coincides with unrelated incomplete evidence; changed safety notices retain the existing delivery path.
+- Reuse one complete breeding snapshot within each scheduled manager invocation, propagate nested deadline context, and keep missing or failed evidence explicitly unavailable.
+- Add focused regression coverage and select the new manager tests in the existing audit workflow. No operating settings, hardware authority or CHARLIE application behaviour is changed.
+
+
+## 2026-12-05 - Preserve truthful irrigation-plan reporting
+
+Incomplete current weekly-obligation evidence does not replace the last confirmed
+plan with an unavailable-status claim. Safety incidents and recovery retain their
+existing priority and explicitly distinguish retained context from revalidated work.
+A prepared unsent plan can retry only against its exact confirmed predecessor and
+language, so an older packet cannot follow a newer confirmed plan. Delivery history,
+ambiguity containment, hardware limits and operating settings remain unchanged.
+Source qualification does not prove a genuine delivered programme or full autonomy.
+
 ## 2026-12-05 - CHARLIE private delegated work evidence
 
 Reconcile the approved Render CEO first-loop scope with the existing work-ledger
