@@ -18,7 +18,7 @@ permissions:
 jobs:
   gmail-admin:
     name: Gmail Admin / Python ${{ matrix.python }} / psycopg ${{ matrix.psycopg }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
