@@ -355,3 +355,77 @@ def test113_initial_unsent_rejects_nonempty_unbound_delivered_record():
     result,http=gateway(unbound,sent,base)
     assert http==202 and result['status']=='rootline_reassessment_pending_packet_requires_reconciliation'
     assert len(sent)==1 and rows[first['notification_identity']]==before
+
+
+@pytest.mark.parametrize("language", ["en", "af"])
+def test114_unchanged_failure_does_not_resend_plan_when_other_evidence_flaps(language):
+    rows, store = memory_store(); sent = []
+    def failed_current(index=0):
+        current = current113(packet113(index))
+        current["irrigation_lifecycle"]["C12345"].update(
+            state="Failed", reason="Current execution outcome unresolved.")
+        return current
+    first, http = gateway(store, sent, failed_current(), language)
+    assert http == 200 and len(sent) == 1
+    confirmed = deepcopy(rows[first["notification_identity"]])
+    gap, http = gateway(store, sent, failed_current(1), language)
+    assert http == 202 and gap["status"] == "rootline_reassessment_plan_evidence_incomplete"
+    restored, http = gateway(store, sent, failed_current(), language)
+    assert http == 200 and restored["telegram_sends"] == 0 and len(sent) == 1
+    assert rows[first["notification_identity"]] == confirmed
+    assert gap["hardware_commands"] == restored["hardware_commands"] == 0
+
+
+@pytest.mark.parametrize("change", ["new_failure", "shutdown_identity", "control_incident"])
+def test114_new_safety_remains_visible_during_other_plan_evidence_gaps(change):
+    rows, store = memory_store(); sent = []
+    complete = current113()
+    complete["irrigation_lifecycle"]["C12345"].update(
+        state="Failed", reason="Current execution outcome unresolved.")
+    first, http = gateway(store, sent, complete)
+    assert http == 200
+    current = current113(packet113(1))
+    current["irrigation_lifecycle"]["C12345"].update(
+        state="Failed", reason="Current execution outcome unresolved.")
+    if change == "new_failure":
+        current["irrigation_lifecycle"]["B12345"].update(state="Failed", reason="New unresolved execution.")
+    elif change == "shutdown_identity":
+        current["irrigation_lifecycle"]["C12345"]["execution_exceptions"] = [
+            {"kind": "shutdown_unverified", "zone_id": "C12345", "execution_id": "NEW-CURRENT",
+             "controller_off_verified": False}]
+    else:
+        current["control_observation"] = "unverified"
+    out, http = gateway(store, sent, current)
+    assert http == 200 and len(sent) == 2
+    assert out["notification_kind"] == ("control_incident" if change == "control_incident" else "plan")
+    assert out["hardware_commands"] == 0
+
+
+@pytest.mark.parametrize("change", ["known_zone", "owner_question", "foreign_predecessor"])
+def test114_partial_gap_does_not_hide_supported_changes_or_unbound_safety(change):
+    rows, store = memory_store(); sent = []
+    complete = current113()
+    complete["irrigation_lifecycle"]["C12345"].update(
+        state="Failed", reason="Current execution outcome unresolved.")
+    first, http = gateway(store, sent, complete)
+    assert http == 200
+    current = current113(packet113(1))
+    current["irrigation_lifecycle"]["C12345"].update(
+        state="Failed", reason="Current execution outcome unresolved.")
+    if change == "known_zone":
+        task = deepcopy(value()["recommendations"][0]); task["subject"] = "B12345"
+        current["recommendations"] = [task if row["subject"] == "B12345" else row
+            for row in current["recommendations"]]
+    elif change == "owner_question":
+        current["owner_brief"] = {"family_fact_needed": "Is the tank empty?"}
+    else:
+        original = store
+        def store(action, identity, payload):
+            if action == "load_delivered":
+                return {**rows[first["notification_identity"]], "owner_user_id": "OTHER"}
+            return original(action, identity, payload)
+    out, http = gateway(store, sent, current)
+    assert out["status"] != "rootline_reassessment_plan_evidence_incomplete"
+    if change != "foreign_predecessor":
+        assert http == 200 and len(sent) == 2
+    assert out["hardware_commands"] == 0

@@ -85,7 +85,11 @@ def reassess_rootline(*, owner_user_id: str, chat_id: str, trigger: str,
         same_schedule = _legacy_volatile_owner_plan_matches(
             legacy_neutral, schedule_answer, reassessment)
     incomplete, safety_notice = _plan_evidence_state(current)
-    incomplete_refusal = incomplete and not safety_notice
+    # An unchanged safety condition does not make unrelated missing plan
+    # evidence a new schedule. Keep the confirmed predecessor for that gap.
+    unchanged_safety = (incomplete and safety_notice and bound and previous_fingerprint
+        and _unchanged_safety_context(current, delivered))
+    incomplete_refusal = incomplete and (not safety_notice or unchanged_safety)
     retained_schedule = False
     kind = "plan"
     display = dict(current)
@@ -261,6 +265,72 @@ def _plan_evidence_state(current):
             # Existing current control/safety truth outranks plan admission.
             safety_notice |= status["state"] in {"running", "requested", "authorized", "stopped", "stop_pending", "due_blocked"}
     return bool(incomplete), bool(safety_notice)
+
+
+def _unchanged_safety_context(current, delivered):
+    """Conservatively compare typed safety, never infer recovery from a gap."""
+    from modules.telemetry.rootline_irrigation_lifecycle import (
+        project_zone_plan_status, validate_zone_lifecycle)
+    rows = current.get("recommendations")
+    prior_rows = delivered.get("zones")
+    if not isinstance(rows, list) or not isinstance(prior_rows, list):
+        return False
+    tasks = {zone: [row for row in rows if isinstance(row, Mapping) and row.get("subject") == zone]
+        for zone in IRRIGATION_ZONE_IDS}
+    prior = {zone: [row for row in prior_rows if isinstance(row, Mapping) and row.get("zone_id") == zone]
+        for zone in IRRIGATION_ZONE_IDS}
+    if (any(not isinstance(row, Mapping) for row in rows + prior_rows)
+            or any(len(tasks[z]) != 1 or len(prior[z]) != 1 for z in IRRIGATION_ZONE_IDS)):
+        return False
+    owner_brief = current.get("owner_brief") or {}
+    if not isinstance(owner_brief, Mapping) or owner_brief.get("family_fact_needed"):
+        return False
+    if _owner_plan_fingerprint("context", _owner_plan_reassessment(current.get("next_reassessment")),
+            rootline_exception_material(current)) != _owner_plan_fingerprint("context",
+            delivered.get("owner_plan_reassessment"), _delivered_execution_exceptions(delivered)):
+        return False
+    lifecycles = current.get("irrigation_lifecycle") or {}
+    if not isinstance(lifecycles, Mapping):
+        return False
+    projected = {row["zone_id"]: row for row in _typed_zone_projection(current)}
+    safety_states = {"Failed", "Started", "Requested", "Authorized"}
+    def lifecycle_context(value):
+        result = {key: item for key, item in value.items() if key != "plan_status"}
+        if result.get("state") != "Completed":
+            result.pop("completion_evidence", None)
+        return result
+    saw_safety = False
+    for zone in IRRIGATION_ZONE_IDS:
+        task, old = tasks[zone][0], prior[zone][0]
+        lifecycle = validate_zone_lifecycle(lifecycles.get(zone), zone_id=zone)
+        previous = validate_zone_lifecycle(old.get("lifecycle"), zone_id=zone)
+        if not lifecycle or not previous:
+            return False
+        status = project_zone_plan_status(task, now=current.get("generated_at"), lifecycle=lifecycle)
+        if lifecycle["state"] in safety_states:
+            # Task-only containment/manual changes lack a complete predecessor
+            # in the existing packet. Leave those on the normal notice path.
+            if (any(task.get(k) for k in ("contained_parent_jobs", "stale_incomplete_parent_jobs", "owner_skip"))
+                    or task.get("live_adjustment_reason") == "owner_automatic_start_paused"
+                    or lifecycle_context(lifecycle) != lifecycle_context(previous)
+                    or task.get("planned_duration_minutes") != old.get("planned_duration_minutes")
+                    or task.get("preferred_window") != old.get("feasible_window")
+                    or task.get("planned_start_at") or task.get("planned_end_at")):
+                return False
+            saw_safety = True
+        elif status["state"] == "unknown" and status["reason"] in _PLAN_EVIDENCE_GAPS:
+            if previous["state"] in safety_states:
+                return False
+        else:
+            # The old packet lacks full current-obligation and slot inputs.
+            # Only independently bound completion can be compared without them.
+            if status["state"] != "completed" or previous["state"] != "Completed":
+                return False
+            fresh_zone = {**projected[zone], "lifecycle": lifecycle_context(lifecycle)}
+            old_zone = {**old, "lifecycle": lifecycle_context(previous)}
+            if fresh_zone != old_zone:
+                return False
+    return saw_safety
 
 
 def _packet_check_state(packet):
