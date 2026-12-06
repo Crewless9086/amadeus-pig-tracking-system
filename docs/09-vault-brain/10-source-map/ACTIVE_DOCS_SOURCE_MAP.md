@@ -62,6 +62,7 @@ missing pack documents fail closed.
 | Mission owner | Mandatory focused doctrine |
 | --- | --- |
 | CORE / Control Tower | `01-identity/CHARLIE_CORE.md`; `02-agents/owner-command/CHARLIE.md`; `04-workflows/CHARLIE_MISSION_WORKFLOW.md`; `07-standards/EVIDENCE_AND_REVIEW_STANDARD.md`; `07-standards/TESTING_STANDARD.md`; `07-standards/DEPLOYMENT_STANDARD.md` |
+| CHARLIE Admin / private Gmail | `02-agents/owner-command/CHARLIE.md`; `02-agents/owner-command/ADMIN.md`; `07-standards/EVIDENCE_AND_REVIEW_STANDARD.md`; `07-standards/TESTING_STANDARD.md`; `07-standards/DEPLOYMENT_STANDARD.md` |
 | Oom Sakkie | `02-agents/farm/OOM_SAKKIE.md`; `03-business/AMADEUS_FARM.md`; `08-business-rules/FARM_RULES.md`; relevant specialist pack |
 | ROOTLINE | `02-agents/farm/ROOTLINE.md`; `04-workflows/ROOTLINE_CONTROL_ARCHITECTURE.md`; `08-business-rules/ROOTLINE_WATER_ENERGY_RULES.md`; `08-business-rules/FARM_RULES.md` |
 | HERDMASTER | `02-agents/farm/HERDMASTER.md`; `04-workflows/HERDMASTER_PURPOSE_REVIEW_WORKFLOW.md`; `08-business-rules/HERDMASTER_PIG_ALLOCATION_ALERT_RULES.md`; `08-business-rules/PIG_PURPOSE_RULES.md`; `06-data/FARM_DATA_MODEL.md` |

@@ -7,6 +7,7 @@ Status: owner-approved structure draft, pending file-by-file owner review.
 ```text
 Charl
 +-- CHARLIE
+    +-- Admin (private email attention and follow-up; one shared work ledger)
     +-- CORE (internal/runtime name: CHARLIE CORE)
     |   +-- Planner
     |   +-- Architect

@@ -220,7 +220,7 @@ def queue_outbox(event_type, payload, *, idempotency_key, channel="telegram", da
     return {"success": True, "status": "created" if created else "duplicate", "outbox_id": outbox_id}, 201 if created else 200
 
 
-def claim_pending_outbox(limit=10, database_url=None, connect_factory=None):
+def claim_pending_outbox(limit=10, database_url=None, connect_factory=None, *, event_types=None):
     database_url = _database_url(database_url)
     try:
         with _connect(database_url, connect_factory) as connection:
@@ -231,32 +231,37 @@ def claim_pending_outbox(limit=10, database_url=None, connect_factory=None):
                         where status in ('pending','failed')
                           and (next_attempt_at is null or next_attempt_at <= now())
                           and attempt_count < 5
+                          and ((%(events)s::text[] is null and event_type not in ('private_email_admin','private_email_brief'))
+                            or event_type=any(%(events)s::text[]))
                         order by created_at for update skip locked limit %(limit)s
                     )
                     update public.charlie_notification_outbox o
                     set status = 'sending', attempt_count = attempt_count + 1
                     from selected where o.outbox_id = selected.outbox_id
                     returning o.outbox_id, o.event_type, o.payload_json, o.attempt_count
-                """, {"limit": max(1, min(int(limit or 10), 50))})
+                """, {"limit": max(1, min(int(limit or 10), 50)), "events": list(event_types) if event_types is not None else None})
                 rows = cursor.fetchall()
     except Exception as exc:
         return {"success": False, "status": "outbox_claim_failed", "error_type": exc.__class__.__name__, "items": []}, 503
     return {"success": True, "status": "ok", "items": [{"outbox_id": row[0], "event_type": row[1], "payload": row[2] or {}, "attempt_count": row[3]} for row in rows]}, 200
 
 
-def complete_outbox(outbox_id, *, sent, error="", database_url=None, connect_factory=None):
+def complete_outbox(outbox_id, *, sent, error="", database_url=None, connect_factory=None, uncertain=False, delivery_receipt=None):
     database_url = _database_url(database_url)
     try:
         with _connect(database_url, connect_factory) as connection:
             with connection.cursor() as cursor:
                 cursor.execute("""
                     update public.charlie_notification_outbox
-                    set status = case when %(sent)s then 'sent' when attempt_count >= 5 then 'dead_letter' else 'failed' end,
+                    set status = case when %(sent)s then 'sent' when %(uncertain)s or attempt_count >= 5 then 'dead_letter' else 'failed' end,
                         sent_at = case when %(sent)s then now() else sent_at end,
                         next_attempt_at = case when %(sent)s then null else now() + make_interval(secs => least(900, 30 * power(2, attempt_count)::int)) end,
                         last_error = %(error)s
+                        ,payload_json=case when %(receipt)s::jsonb is null then payload_json
+                            else payload_json || jsonb_build_object('delivery_receipt',%(receipt)s::jsonb) end
                     where outbox_id = %(id)s returning status
-                """, {"sent": bool(sent), "error": str(error or "")[:1000], "id": outbox_id})
+                """, {"sent": bool(sent), "uncertain": bool(uncertain), "error": str(error or "")[:1000],
+                      "receipt": json.dumps(delivery_receipt) if delivery_receipt is not None else None, "id": outbox_id})
                 row = cursor.fetchone()
     except Exception as exc:
         return {"success": False, "status": "outbox_complete_failed", "error_type": exc.__class__.__name__}, 503

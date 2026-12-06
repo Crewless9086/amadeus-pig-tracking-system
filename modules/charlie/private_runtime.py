@@ -149,7 +149,7 @@ def _handle_message(payload, binding, store, sender, environ, *, event_sink=None
         result = {"success": updated_status < 400, "status": updated.get("status"), "summary": f"I will check {follow_up['request']} again in {delay} minute(s) and report through your private CHARLIE channel.", "follow_up": follow_up}
         store.record_tool_execution(intent_record["intent_id"], "schedule_follow_up", authority["tier"], intent.get("args") or {}, result, status="succeeded" if updated_status < 400 else "failed")
         return _reply(binding, result["summary"], store, sender, update_id, [], environ, status_code=updated_status)
-    if intent["type"] in {"read_admin_work_items", "read_admin_work_item", "create_admin_work_item", "complete_admin_work_item", "resume_admin_work_item"}:
+    if intent["type"] in {"read_email_admin", "read_admin_work_items", "read_admin_work_item", "create_admin_work_item", "complete_admin_work_item", "resume_admin_work_item"}:
         if not authority["allowed"]:
             return _reply(binding, "That work-list action needs an explicit owner instruction.", store, sender, update_id, [], environ, status_code=403)
         result, status = execute_private_tool(intent["type"], intent.get("args") or {}, {
@@ -357,7 +357,12 @@ def send_private_telegram_message(chat_id, text, reply_markup=None, environ=None
             parsed = json.loads(response.read().decode() or "{}")
     except (OSError, ValueError, urllib.error.HTTPError):
         return {"success": False, "status": "private_telegram_send_failed"}, 502
-    return {"success": parsed.get("ok") is True, "status": "private_telegram_sent" if parsed.get("ok") is True else "private_telegram_rejected"}, 200 if parsed.get("ok") is True else 502
+    delivered = parsed.get("result") if isinstance(parsed.get("result"), dict) else {}
+    return {"success": parsed.get("ok") is True,
+        "status": "private_telegram_sent" if parsed.get("ok") is True else "private_telegram_rejected",
+        "telegram_message_id": delivered.get("message_id"),
+        "telegram_chat_id": (delivered.get("chat") or {}).get("id"),
+        "telegram_date": delivered.get("date")}, 200 if parsed.get("ok") is True else 502
 
 
 def answer_private_callback(callback_id, *, environ=None):

@@ -1,0 +1,114 @@
+name: CHARLIE Phase Two Gmail Admin
+on:
+  pull_request:
+    paths:
+      - 'modules/charlie/**'
+      - 'modules/agents/charlie_admin.py'
+      - 'scripts/*charlie*email*'
+      - 'scripts/run_render_production_migrations.py'
+      - 'supabase/migrations/*charlie_gmail*'
+      - 'tests/test_charlie_email*'
+      - 'tests/test_charlie_gmail*'
+      - 'app.py'
+      - 'deploy/certs/**'
+      - '.github/workflows/charlie-phase-two-tests.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  gmail-admin:
+    name: Gmail Admin / Python ${{ matrix.python }} / psycopg ${{ matrix.psycopg }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - python: '3.14.3'
+            psycopg: '3.3.7'
+          - python: '3.12'
+            psycopg: '3.2.0'
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_DB: charlie_phase_two_test
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports: ['55494:5432']
+        options: >-
+          --health-cmd "pg_isready -U postgres -d charlie_phase_two_test"
+          --health-interval 10s --health-timeout 5s --health-retries 5
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      PYTHON_DOTENV_DISABLED: '1'
+      CHARLIE_EMAIL_TEST_DATABASE_URL: postgresql://postgres@127.0.0.1:55494/charlie_phase_two_test
+      RENDER_MIGRATION_TEST_DATABASE_URL: postgresql://postgres@127.0.0.1:55494/render_migration_rail_test
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install exact native driver without the historical binary-extra metadata defect
+        env:
+          GMAIL_NATIVE_DRIVER: ${{ matrix.psycopg }}
+        run: |
+          python -B - <<'PY'
+          import os
+          from pathlib import Path
+          source = Path('requirements.txt').read_bytes()
+          text = source.decode('utf-8')
+          needle = 'psycopg[binary]>=3.2,<4'
+          assert text.splitlines().count(needle) == 1
+          version = os.environ['GMAIL_NATIVE_DRIVER']
+          assert version in ('3.2.0', '3.3.7')
+          target = Path(os.environ['RUNNER_TEMP'])/'gmail-native-requirements.txt'
+          target.write_text(text.replace(needle, 'psycopg=='+version+'\npsycopg-binary=='+version), encoding='utf-8')
+          assert Path('requirements.txt').read_bytes() == source
+          PY
+          python -m pip install --only-binary=psycopg,psycopg-binary --report native-install.json -r "$RUNNER_TEMP/gmail-native-requirements.txt" pytest
+          python -m pip check
+      - name: Create isolated full-rail database
+        run: |
+          python -B - <<'PY'
+          import os,psycopg
+          with psycopg.connect(os.environ['CHARLIE_EMAIL_TEST_DATABASE_URL'],autocommit=True) as db:
+              assert db.info.dbname=='charlie_phase_two_test' and db.info.host=='127.0.0.1'
+              db.execute('create database render_migration_rail_test')
+          PY
+      - name: Qualify real transactions, owner routes, registered specialist and replay
+        run: python -B -m pytest -q -ra -p no:cacheprovider tests/test_charlie_email_*.py tests/test_charlie_gmail_client.py
+      - name: Record exact native tuple and source identities
+        env:
+          GMAIL_NATIVE_DRIVER: ${{ matrix.psycopg }}
+          GMAIL_EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        shell: bash
+        run: |
+          python -B - <<'PY'
+          import hashlib,importlib.metadata as metadata,json,os,platform,subprocess,sys
+          from pathlib import Path
+          import psycopg
+          from psycopg import pq
+          head=subprocess.check_output(['git','rev-parse','HEAD']).decode().strip()
+          assert head == os.environ['GMAIL_EXPECTED_HEAD']
+          assert psycopg.__version__ == metadata.version('psycopg-binary') == os.environ['GMAIL_NATIVE_DRIVER']
+          assert pq.__impl__ == 'binary'
+          files=subprocess.check_output(['git','ls-files','-z']).decode().split('\0')
+          selected=[p for p in files if p and (p.startswith(('modules/charlie/','modules/agents/charlie_admin','scripts/charlie_email','deploy/certs/','tests/test_charlie_email','tests/test_charlie_gmail')) or p in ('app.py','scripts/run_render_production_migrations.py','.github/workflows/charlie-phase-two-tests.yml') or '20261206112436_charlie_gmail' in p)]
+          with psycopg.connect(os.environ['CHARLIE_EMAIL_TEST_DATABASE_URL']) as db:
+              assert db.info.dbname=='charlie_phase_two_test' and db.info.host=='127.0.0.1'
+              server=db.info.server_version
+          packet={'head':subprocess.check_output(['git','rev-parse','HEAD']).decode().strip(),
+              'python':sys.version,'implementation':platform.python_implementation(),
+              'psycopg':psycopg.__version__,'binary_distribution':metadata.version('psycopg-binary'),'pq_impl':pq.__impl__,'libpq':pq.version(),'postgres':server,
+              'sources':{p:hashlib.sha256(Path(p).read_bytes()).hexdigest() for p in sorted(selected)},
+              'qualification':'owned disposable database and synthetic providers; no live Gmail/Telegram claim'}
+          Path('native-proof.json').write_text(json.dumps(packet,indent=2,sort_keys=True)+'\n',encoding='utf-8')
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: charlie-phase-two-native-${{ matrix.python }}-${{ matrix.psycopg }}
+          path: |
+            native-proof.json
+            native-install.json
