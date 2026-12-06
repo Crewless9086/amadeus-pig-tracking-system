@@ -29,13 +29,22 @@ def plan_owner_intent(text, context=None, *, environ=None, http_open=None):
     text = str(text or "").strip()
     deterministic = _deterministic_plan(text, context or {})
     policy = private_policy(environ)
-    admin_family = bool(_admin_subject(text, context or {}) or "admin_work" in deterministic["type"])
+    admin_family = _admin_semantic_family(text, context or {}, deterministic)
     if not policy["llm_enabled"]:
         return _admin_clarification() if admin_family else deterministic
     if deterministic["confidence"] >= 0.92 and not admin_family:
         return deterministic
     llm = _llm_plan(text, context or {}, policy, environ=environ, http_open=http_open)
     return llm if llm.get("type") in ALLOWED_INTENTS else (_admin_clarification() if admin_family else deterministic)
+
+
+def _admin_semantic_family(text, context, deterministic=None):
+    """Select the semantic boundary; this routing grants no action authority."""
+    candidate = deterministic if deterministic is not None else _deterministic_plan(text, context)
+    if _admin_subject(text, context) or "admin_work" in candidate["type"]:
+        return True
+    return bool(re.search(r"\b(?:review|check|audit|inspect|assess|hersien|kontroleer|ondersoek)\b", text, re.I)
+        and re.search(r"\bPR(?=\b|#|\d)|https?://|[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", text, re.I))
 
 
 def _deterministic_plan(text, context):
@@ -179,15 +188,16 @@ def _admin_ambiguous(text):
 
 
 def _release_review_target_matches(text, *, require_pr=False):
-    """Bind explicit provider/repository/PR references to the closed specialist."""
+    """Consume complete target tokens; never accept a matching substring."""
     from urllib.parse import urlsplit
     repository = "crewless9086/amadeus-pig-tracking-system"
-    numbers = re.findall(r"\bPR\s*#?\s*(\d+)\b", text, re.I)
+    numbers = []
     urls = re.findall(r"https?://[^\s<>`\"]+", text, re.I)
     remainder = text
+    punctuation = ".,;:!?)}]"
     for raw in urls:
         try:
-            url = urlsplit(raw.rstrip(".,;!?"))
+            url = urlsplit(raw.rstrip(punctuation))
             port = url.port
         except ValueError:
             return False
@@ -200,11 +210,31 @@ def _release_review_target_matches(text, *, require_pr=False):
             return False
         numbers.append("1498")
         remainder = remainder.replace(raw, "")
-    for repo, number in re.findall(r"(?<![\w./])([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)(?:#(\d+))?", remainder):
-        if repo.lower() != repository:
+    # A PR marker owns its entire following token, including malformed suffixes.
+    for marker in re.finditer(r"\bPR(?=\b|#|\d)", remainder, re.I):
+        token = re.match(r"\s*#?\s*([^\s]*)", remainder[marker.end():]).group(1).rstrip(punctuation)
+        if not re.fullmatch(r"[0-9]+", token):
             return False
-        if number:
+        numbers.append(token)
+    for marker in re.finditer(r"(?<!\w)#([^\s]*)", remainder):
+        token = marker.group(1).rstrip(punctuation)
+        if not re.fullmatch(r"[0-9]+", token):
+            return False
+        numbers.append(token)
+    # Consume the complete relative repository/path/hash rather than just owner/repo.
+    for match in re.finditer(r"(?<![\w./])([A-Za-z0-9_.-]+/[^\s<>`\"]+)", remainder):
+        token = match.group(1).rstrip(punctuation).lower()
+        path, separator, number = token.partition("#")
+        if separator:
+            if not re.fullmatch(r"[0-9]+", number):
+                return False
             numbers.append(number)
+        if path == repository:
+            continue
+        relative = re.fullmatch(re.escape(repository) + r"/pull/([0-9]+)(?:/files)?", path)
+        if not relative:
+            return False
+        numbers.append(relative.group(1))
     return (not require_pr or bool(numbers)) and all(number == "1498" for number in numbers)
 
 
@@ -339,7 +369,7 @@ def _llm_plan(text, context, policy, *, environ=None, http_open=None):
         result = json.loads(parsed["choices"][0]["message"]["content"])
     except Exception:
         fallback = _deterministic_plan(text, context)
-        return _admin_clarification() if (_admin_subject(text, context) or "admin_work" in fallback["type"]) else fallback
+        return _admin_clarification() if _admin_semantic_family(text, context, fallback) else fallback
     if not isinstance(result, dict):
         return _admin_clarification()
     intent_type = str(result.get("type") or "clarify")
@@ -351,7 +381,7 @@ def _llm_plan(text, context, policy, *, environ=None, http_open=None):
         return _validated_admin_semantics(text, admin, result)
     if intent_type in {"create_admin_work_item", "read_admin_work_items"}:
         return _validated_initial_admin_semantics(text, result)
-    if "admin_work" in _deterministic_plan(text, context)["type"] and "admin_work" not in intent_type:
+    if _admin_semantic_family(text, context) and "admin_work" not in intent_type:
         return _admin_clarification()
     if intent_type in {"complete_admin_work_item", "resume_admin_work_item", "read_admin_work_item"}:
         return _intent("clarify", .99, {"question": "Which existing work item do you mean?"})

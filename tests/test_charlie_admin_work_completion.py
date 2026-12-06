@@ -394,7 +394,19 @@ class CharlieRetainedSemanticUncertaintyTests(unittest.TestCase):
 class CharlieClosedReviewTargetTests(unittest.TestCase):
     def test_complete_source_target_family(self):
         from modules.charlie.private_planner import _release_review_target_matches
-        for text in ("PR #1498", "PR1498 in Crewless9086/amadeus-pig-tracking-system", "Crewless9086/amadeus-pig-tracking-system#1498", "https://github.com/Crewless9086/amadeus-pig-tracking-system/pull/1498", "https://api.github.com/repos/Crewless9086/amadeus-pig-tracking-system/pulls/1498"):
+        for text in ("PR #1498", "PR1498 in Crewless9086/amadeus-pig-tracking-system", "Crewless9086/amadeus-pig-tracking-system#1498", "https://github.com/Crewless9086/amadeus-pig-tracking-system/pull/1498", "https://api.github.com/repos/Crewless9086/amadeus-pig-tracking-system/pulls/1498", "Crewless9086/amadeus-pig-tracking-system/pull/1498", "#1498"):
             self.assertTrue(_release_review_target_matches(text, require_pr=True), text)
-        for text in ("PR #1499", "PR #1498 in another/repository", "another/repository#1498", "https://github.com/another/repository/pull/1498", "https://github.com/Crewless9086/amadeus-pig-tracking-system/pull/1499", "https://gitlab.com/Crewless9086/amadeus-pig-tracking-system/pull/1498"):
+        for text in ("PR #1499", "PR #1498 in another/repository", "another/repository#1498", "https://github.com/another/repository/pull/1498", "https://github.com/Crewless9086/amadeus-pig-tracking-system/pull/1499", "https://gitlab.com/Crewless9086/amadeus-pig-tracking-system/pull/1498", "PR #", "PR #1499x", "PR1498extra", "PR #1498 and PR #", "crewless9086/amadeus-pig-tracking-system/pull/1499", "crewless9086/amadeus-pig-tracking-system#1498extra", "#1499", "#"):
             self.assertFalse(_release_review_target_matches(text, require_pr=True), text)
+
+
+class CharlieCompleteReviewTokenTests(unittest.TestCase):
+    def test_malformed_reference_cannot_authorize_initial_or_retained_review(self):
+        fixture = CharlieAdminSemanticEntryTests()
+        item = "AWI-1234567890ABCDEF1234"
+        create = fixture.proposal("create_admin_work_item", {"worker_type": "release_pr_scope_review"})
+        retry = fixture.proposal("resume_admin_work_item", {"work_item_id": item}, "resume")
+        for suffix in ("PR #", "PR #1499x", "PR1498extra", "crewless9086/amadeus-pig-tracking-system/pull/1499", "PR #1498 and PR #"):
+            with self.subTest(suffix=suffix):
+                self.assertEqual(fixture.classify("Review " + suffix, create)["type"], "clarify")
+                self.assertEqual(fixture.classify(f"Retry {item} review " + suffix, retry)["type"], "clarify")
