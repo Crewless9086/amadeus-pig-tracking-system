@@ -87,3 +87,17 @@ def test_callback_denial_or_wrong_session_never_exchanges(app, monkeypatch):
     response = client.get(CALLBACK_PATH + "?state=unknown&code=SECRET-CODE", base_url="https://example.com")
     assert response.status_code == 409 and not calls
     assert b"SECRET-CODE" not in response.data
+
+
+def test_google_information_and_limited_use_notice_are_public_without_credentials(app, monkeypatch):
+    def forbidden():
+        raise AssertionError("Public information must not load OAuth credentials")
+    monkeypatch.setattr(email_routes, "oauth_config", forbidden)
+    client = app.test_client()
+    home = client.get("/api/charlie/email", base_url="https://example.com")
+    notice = client.get("/api/charlie/email/privacy", base_url="https://example.com")
+    assert home.status_code == notice.status_code == 200
+    assert b"/api/charlie/email/privacy" in home.data
+    assert b"Limited Use" in notice.data and b"OpenAI API" in notice.data
+    assert b"workspace-api-user-data-developer-policy" in notice.data
+    assert b"synthetic-client-secret" not in notice.data

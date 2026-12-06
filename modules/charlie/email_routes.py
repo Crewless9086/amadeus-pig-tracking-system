@@ -68,7 +68,11 @@ def email_privacy():
         "request review or removal of those retained records through CHARLIE's existing owner/operator path.</p>"
         "<p>Sending, Gmail drafts, marking read, labels, archive, deletion, filters, calendar and contact "
         "changes are outside this phase. Broader functions require a separately agreed scope.</p>"
-        "<p><a href='https://developers.google.com/terms/api-services-user-data-policy'>Google API Services User Data Policy</a></p>")
+        "<p>CHARLIE's use of information received from Google Workspace scopes will adhere to the "
+        "<a href='https://developers.google.com/workspace/workspace-api-user-data-developer-policy'>"
+        "Google Workspace User Data and Developer Policy</a>, including its Limited Use requirements. "
+        "Email content and derived findings are used only to provide the owner's private Admin features, "
+        "not to train or improve general-purpose models.</p>")
 
 
 @email_bp.get("/charlie/private/gmail/connect")
