@@ -1,3 +1,5 @@
+from tests.test_rootline_active_supervision import reports
+from tests.test_oom_sakkie_rootline_reassessment_delivery import complete_plan_fixture
 import pytest
 
 @pytest.fixture(autouse=True)
@@ -255,12 +257,12 @@ def test_future_minute_in_current_bucket_remains_strictly_suppressed():
     assert calls == []
 
 
-def test_gateway_scheduled_unchanged_records_receipt_and_zero_io():
+def test_gateway_scheduled_unchanged_records_receipt_and_zero_io(reports):
     rows, schedules = memory_store(); state_rows = {}
-    material = {"success": True, "overall_status": "Hold", "result_id": "R1", "generation": "G1",
+    material = complete_plan_fixture({"success": True, "overall_status": "Hold", "result_id": "R1", "generation": "G1",
                 "recommendations": [{"subject": "C Camp", "status": "Hold", "reason": "No change."}],
                 "evidence_cutoff": "2026-08-05T10:14:00+02:00",
-                "owner_brief": {"family_fact_needed": ""}}
+                "owner_brief": {"family_fact_needed": ""}})
     from modules.oom_sakkie.rootline_reassessment_lifecycle import _material_digest
     digest = _material_digest(material)
     def state(action, identity, payload):
@@ -294,7 +296,7 @@ def test_gateway_scheduled_unchanged_records_receipt_and_zero_io():
     assert result["writes_farm_data"] is False and len(rows) == 2
 
 
-def test_independent_control_precedes_plan_projection_and_delivery_with_zero_hardware_commands():
+def test_independent_control_precedes_plan_projection_and_delivery_with_zero_hardware_commands(reports):
     rows,schedules=memory_store(); cycles=[]; deliveries=[]; order=[]
     lifecycle = {}
     env={"OOM_SAKKIE_TELEGRAM_GATEWAY_ENABLED":"true",
@@ -310,11 +312,11 @@ def test_independent_control_precedes_plan_projection_and_delivery_with_zero_har
     def deliver(*args,**kwargs):
         deliveries.append((args,kwargs)); order.append("delivery"); return {"success":True,"status":"family_message_delivered",
             "telegram_message_id":"9100","telegram_sends":1}
-    current = {"success":True,"overall_status":"Hold","operating_date":"2026-08-05",
+    current = complete_plan_fixture({"success":True,"overall_status":"Hold","operating_date":"2026-08-05",
         "result_id":"RESULT-1","generation":"GEN-1",
         "evidence_cutoff":"2026-08-05T10:14:00+02:00",
         "recommendations":[{"subject":"B12345","status":"Hold","reason":"Contained."}],
-        "owner_brief":{"family_fact_needed":""}}
+        "owner_brief":{"family_fact_needed":""}})
     def state(action, identity, payload):
         if action == "load_unresolved":
             return {"contract_version":"rootline_operating_day_delivery_inventory.v1", "scope":{"kind":"operating_day","operating_date":payload["operating_date"],"complete":True}, "global_history":{"complete":True}, "historical_unresolved_identities":[], "historical_identity_proofs":{}, "complete": True, "packets": [v for v in lifecycle.values()
@@ -417,10 +419,10 @@ def test_plan_delivery_failure_and_containment_return_exact_separate_statuses():
          "ROOTLINE_AUTONOMOUS_BC_ENABLED":"true"}
     bound={**scheduled_payload(),"owner_user_id":"42","chat_id":"42","trigger":"declared_time",
            "trigger_id":"AUTO-FAIL","trigger_timestamp":"2026-08-05T10:15:00+02:00"}
-    current={"success":True,"overall_status":"Hold","operating_date":"2026-08-05",
+    current=complete_plan_fixture({"success":True,"overall_status":"Hold","operating_date":"2026-08-05",
         "result_id":"RESULT-FAIL","generation":"GEN-FAIL",
         "evidence_cutoff":"2026-08-05T10:14:00+02:00","recommendations":[],
-        "owner_brief":{"family_fact_needed":""}}
+        "owner_brief":{"family_fact_needed":""}})
     def state(action, identity, payload):
         if action == "load_unresolved":
             return {"contract_version":"rootline_operating_day_delivery_inventory.v1", "scope":{"kind":"operating_day","operating_date":payload["operating_date"],"complete":True}, "global_history":{"complete":True}, "historical_unresolved_identities":[], "historical_identity_proofs":{}, "complete": True, "packets": [v for v in events.values()
@@ -490,10 +492,10 @@ def test_scheduled_ambiguous_delivery_is_contained_and_never_claimed_complete():
             state_rows.setdefault(identity, payload); return {"success": True, "created": True}
         if action == "mark_ambiguous":
             state_rows[identity] = {**state_rows[identity], **payload}; return {"success": True}
-    current = {"success": True, "overall_status": "Hold", "result_id": "R2", "generation": "G2",
+    current = complete_plan_fixture({"success": True, "overall_status": "Hold", "result_id": "R2", "generation": "G2",
                "evidence_cutoff": "2026-08-05T10:14:00+02:00",
                "recommendations": [{"subject": "C Camp", "status": "Hold", "reason": "Changed."}],
-               "owner_brief": {"family_fact_needed": ""}}
+               "owner_brief": {"family_fact_needed": ""}})
     env = {"OOM_SAKKIE_TELEGRAM_GATEWAY_ENABLED": "true",
            "OOM_SAKKIE_TELEGRAM_GATEWAY_TOKEN": "x" * 40,
            "OOM_SAKKIE_TELEGRAM_ALLOWED_USER_IDS": "42"}
@@ -530,14 +532,14 @@ def test_evidence_newer_than_bound_is_contained_before_any_delivery():
     assert sends == [] and result["telegram_sends"] == 0
 
 
-def test_material_change_notifies_once_then_next_bucket_is_silent():
+def test_material_change_notifies_once_then_next_bucket_is_silent(reports):
     rows, schedules = memory_store(); events = {}; delivered = []; sends = []
-    current = {"success": True, "overall_status": "Needs data", "result_id": "R3", "generation": "G3",
+    current = complete_plan_fixture({"success": True, "overall_status": "Needs data", "result_id": "R3", "generation": "G3",
                "evidence_cutoff": "2026-08-05T10:14:00+02:00",
                "recommendations": [{"subject": "C Camp", "status": "Hold", "reason": "Storage changed."}],
                "next_reassessment": {"trigger": "new_canonical_evidence_or_next_read",
                                      "at": "2026-08-05T10:30:00+02:00"},
-               "owner_brief": {"family_fact_needed": "Current storage level?"}}
+               "owner_brief": {"family_fact_needed": "Current storage level?"}})
     def state(action, identity, payload):
         if action == "load_unresolved":
             return {"contract_version":"rootline_operating_day_delivery_inventory.v1", "scope":{"kind":"operating_day","operating_date":payload["operating_date"],"complete":True}, "global_history":{"complete":True}, "historical_unresolved_identities":[], "historical_identity_proofs":{}, "complete": True, "packets": [v for v in events.values()
@@ -669,7 +671,7 @@ def test_start_notice_without_verified_readback_does_not_invent_current_state(ev
 
 # Literal statuses from the canonical reassessment/family delivery lifecycles.
 # Every case exercises the actual scheduler outcome write, not only its sanitizer.
-_PLAN_DELIVERY_DIAGNOSTIC_STATUSES_112 = ('rootline_reassessment_unavailable', 'rootline_reassessment_observation_unproven', 'rootline_reassessment_clock_invalid', 'rootline_reassessment_delivery_inventory_unavailable', 'rootline_reassessment_delivery_inventory_unbound', 'rootline_reassessment_legacy_delivery_unresolved', 'rootline_reassessment_pending_packet_requires_reconciliation', 'rootline_reassessment_prior_delivery_unresolved', 'rootline_reassessment_binding_conflict', 'rootline_reassessment_not_due', 'rootline_reassessment_changed', 'rootline_reassessment_delivery_pending', 'rootline_reassessment_pending_packet_unbound', 'family_message_immutable_card_binding_conflict', 'family_message_immutable_card_replayed_noop', 'family_message_provider_replay_binding_unavailable', 'family_message_provider_replay_binding_conflict', 'family_message_completion_replayed_noop', 'family_message_provider_replay_noop', 'family_message_replayed_noop', 'family_message_notification_ambiguous', 'family_message_update_delivery_ambiguous', 'family_message_update_contained', 'family_message_completion_card_updated', 'family_message_notification_contained', 'family_message_notification_provider_confirmed_receipt_unavailable', 'family_message_card_updated_and_notified')
+_PLAN_DELIVERY_DIAGNOSTIC_STATUSES_112 = ('rootline_reassessment_plan_evidence_incomplete', 'rootline_reassessment_unavailable', 'rootline_reassessment_observation_unproven', 'rootline_reassessment_clock_invalid', 'rootline_reassessment_delivery_inventory_unavailable', 'rootline_reassessment_delivery_inventory_unbound', 'rootline_reassessment_legacy_delivery_unresolved', 'rootline_reassessment_pending_packet_requires_reconciliation', 'rootline_reassessment_prior_delivery_unresolved', 'rootline_reassessment_binding_conflict', 'rootline_reassessment_not_due', 'rootline_reassessment_changed', 'rootline_reassessment_delivery_pending', 'rootline_reassessment_pending_packet_unbound', 'family_message_immutable_card_binding_conflict', 'family_message_immutable_card_replayed_noop', 'family_message_provider_replay_binding_unavailable', 'family_message_provider_replay_binding_conflict', 'family_message_completion_replayed_noop', 'family_message_provider_replay_noop', 'family_message_replayed_noop', 'family_message_notification_ambiguous', 'family_message_update_delivery_ambiguous', 'family_message_update_contained', 'family_message_completion_card_updated', 'family_message_notification_contained', 'family_message_notification_provider_confirmed_receipt_unavailable', 'family_message_card_updated_and_notified')
 
 
 @pytest.mark.parametrize("underlying", _PLAN_DELIVERY_DIAGNOSTIC_STATUSES_112)

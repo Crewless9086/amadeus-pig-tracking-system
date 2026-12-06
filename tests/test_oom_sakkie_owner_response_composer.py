@@ -7,10 +7,12 @@ from modules.oom_sakkie.owner_response_composer import (compose_manager_brief,
 from modules.oom_sakkie.rootline_reassessment_lifecycle import reassess_rootline, record_reassessment_delivery
 from modules.oom_sakkie.herdmaster_weight_preview import preview_grouped_herd_weights
 
+from tests.test_oom_sakkie_rootline_reassessment_delivery import complete_plan_fixture
+
 NOW=datetime(2026,8,4,6,0,tzinfo=timezone.utc)
 
 def rootline(c="Hold"):
-    return {"success":True,"overall_status":"Plan ready","operating_date":"2026-08-04", "generated_at":"2026-08-04T08:00:00+02:00",
+    return complete_plan_fixture({"success":True,"overall_status":"Plan ready","operating_date":"2026-08-04", "generated_at":"2026-08-04T08:00:00+02:00",
         "current_power":{"battery_soc_pct":41,"solar_power_w":0,"load_power_w":776,"grid_power_w":0},
         "battery_policy":{"governing_reserve_soc_pct":63},
         "recommendations":[
@@ -22,7 +24,7 @@ def rootline(c="Hold"):
             {"subject":"borehole","status":"Hold","reason":"Current storage does not support pumping."},
             {"subject":"fertilizer_injection","status":"Do Not Run","reason":"Irrigation interlock remains protected."}],
         "owner_brief":{"reassess":"At 10:00 or when material evidence changes.","family_fact_needed":""},
-        "next_reassessment":{"trigger":"time_or_change","at":"10:00 SAST"},"result_id":"R1","generation":"G1"}
+        "next_reassessment":{"trigger":"time_or_change","at":"10:00 SAST"},"result_id":"R1","generation":"G1"})
 
 def test_verbose_rootline_packet_becomes_compact_farm_message_without_b_camp_copy_error():
     packet=rootline()
@@ -195,11 +197,17 @@ def test_automatic_reassessment_suppresses_unchanged_and_emits_one_material_chan
     first=reassess_rootline(owner_user_id="42",chat_id="42",trigger="declared_time",
         specialist_loader=lambda:rootline(),state_store=state)
     assert rows[first["notification_identity"]]["zones"] == [
+        {"zone_id":"A12345","decision":"Hold",
+         "reason":"Complete current fixture evidence supports hold.",
+         "planned_duration_minutes":None,"feasible_window":None,"lifecycle":{}},
         {"zone_id":"B12345","decision":"Hold",
          "reason":"Reserve is below the governing target.",
          "planned_duration_minutes":None,"feasible_window":None,"lifecycle":{}},
         {"zone_id":"C12345","decision":"Hold",
          "reason":"Fresh evidence supports this C Camp decision.",
+         "planned_duration_minutes":None,"feasible_window":None,"lifecycle":{}},
+        {"zone_id":"E12345","decision":"Hold",
+         "reason":"Complete current fixture evidence supports hold.",
          "planned_duration_minutes":None,"feasible_window":None,"lifecycle":{}},
     ]
     assert rows[first["notification_identity"]]["operating_date"] == "2026-08-04"

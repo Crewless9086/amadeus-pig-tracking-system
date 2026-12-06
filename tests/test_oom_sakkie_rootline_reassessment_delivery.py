@@ -9,17 +9,44 @@ ENV={"OOM_SAKKIE_TELEGRAM_GATEWAY_ENABLED":"true",
      "OOM_SAKKIE_TELEGRAM_ALLOWED_USER_IDS":"42"}
 HEADERS={"X-Oom-Sakkie-Telegram-Token":"x"*40}
 
+def complete_plan_fixture(value):
+    """Give legacy delivery fixtures an explicit current four-zone plan basis."""
+    from copy import deepcopy
+    from datetime import datetime, timedelta
+    value = deepcopy(value)
+    at = value.setdefault("generated_at", value.get("evidence_cutoff") or value.get("operating_date", "2026-08-05") + "T08:00:00+02:00")
+    day = datetime.fromisoformat(at).date()
+    obligation = {"status": "available", "ledger_complete_through": at,
+        "delivery_debt_days": 1, "remaining_weekly_obligation_days": 1,
+        "completed_days": 3, "expected_days_by_now": 4,
+        "week_start": (day-timedelta(days=day.weekday())).isoformat()}
+    tasks = value.setdefault("recommendations", [])
+    for task in tasks:
+        if task.get("subject") == "C Camp":
+            task["subject"] = "C12345"
+        task.setdefault("weekly_obligation", deepcopy(obligation))
+    for zone in ("A12345", "B12345", "C12345", "E12345"):
+        if not any(task.get("subject") == zone for task in tasks):
+            tasks.append({"subject": zone, "status": "Hold", "zone_decision": "Hold",
+                "reason": "Complete current fixture evidence supports hold.",
+                "weekly_obligation": deepcopy(obligation)})
+    for zone, lifecycle in value.get("irrigation_lifecycle", {}).items():
+        lifecycle.update(contract_version="rootline_zone_lifecycle.v1", zone_id=zone,
+            next_action_owner="ROOTLINE")
+    return value
+
+
 def current(status="Hold", operating_date="2026-08-04"):
     from datetime import date, timedelta
     day = date.fromisoformat(operating_date)
     obligation = {"status":"available", "ledger_complete_through":operating_date+"T08:00:00+02:00",
         "delivery_debt_days":1,"remaining_weekly_obligation_days":1,"completed_days":3,
         "expected_days_by_now":4,"week_start":(day-timedelta(days=day.weekday())).isoformat()}
-    return {"success":True,"overall_status":"Plan ready","result_id":"R1","generation":"G1",
+    return complete_plan_fixture({"success":True,"overall_status":"Plan ready","result_id":"R1","generation":"G1",
         "operating_date":operating_date, "generated_at":operating_date+"T08:00:00+02:00",
         "current_power":{"battery_soc_pct":50},"battery_policy":{"governing_reserve_soc_pct":63},
         "recommendations":[{"subject":"C12345","status":status,"zone_decision":"Run now" if status == "Recommend" else "Hold","weekly_obligation":obligation,"reason":"Fresh evidence supports this C Camp decision."}],
-        "owner_brief":{"family_fact_needed":"","reassess":"At 10:00 or when material evidence changes."}}
+        "owner_brief":{"family_fact_needed":"","reassess":"At 10:00 or when material evidence changes."}})
 
 def memory_store():
     rows={}
@@ -65,8 +92,8 @@ def test_changed_reassessment_uses_family_rail_then_replay_is_zero_send():
 
 def test_first_no_action_reassessment_delivers_current_plan():
     rows, store = memory_store(); calls = []
-    quiet = {**current(), "irrigation_lifecycle": {
-        "B12345": {"state": "Eligible"}, "C12345": {"state": "Held"}}}
+    quiet = complete_plan_fixture({**current(), "irrigation_lifecycle": {
+        "B12345": {"state": "Eligible"}, "C12345": {"state": "Held"}}})
     outcome, status = handle_rootline_reassessment_trigger(payload(), HEADERS, ENV,
         specialist_loader=lambda: quiet, state_store=store,
         family_delivery=lambda *_args, **_kwargs: calls.append(1) or {"success": True, "telegram_message_id": "9000", "telegram_sends": 1})
@@ -140,7 +167,7 @@ def test_production_shaped_3986_to_3987_clock_only_change_is_silent():
         reason_b = "A completed irrigation is recorded for this zone today."
         reason_c = ("Continue the durable parent irrigation objective after verified "
                     "segment OFF and fresh reassessment.")
-        return {"success": True, "operating_date": "2026-08-24",
+        return complete_plan_fixture({"success": True, "operating_date": "2026-08-24",
             "generation": generation, "result_id": result_id,
             "evidence_cutoff": "2026-08-24T12:16:14+00:00",
             "recommendations": [
@@ -157,7 +184,7 @@ def test_production_shaped_3986_to_3987_clock_only_change_is_silent():
             "owner_brief": {"family_fact_needed": "", "reassess": ""},
             # This production trigger retained its moving clock in the old
             # material digest, even though only the rendered next-check line changed.
-            "next_reassessment": {"trigger": "durable_backend_schedule", "at": at}}
+            "next_reassessment": {"trigger": "durable_backend_schedule", "at": at}})
 
     def deliver(*_args, **_kwargs):
         calls.append(1)
@@ -201,7 +228,7 @@ def test_production_shaped_3997_to_4000_refresh_clock_only_change_is_silent():
         reason_b = "A completed irrigation is recorded for this zone today."
         reason_c = ("Continue the durable parent irrigation objective after verified "
                     "segment OFF and fresh reassessment.")
-        return {"success": True, "operating_date": "2026-08-24",
+        return complete_plan_fixture({"success": True, "operating_date": "2026-08-24",
             "generation": generation, "result_id": result_id,
             "recommendations": [
                 {"subject": "B12345", "status": "Do Not Run", "reason": reason_b,
@@ -215,7 +242,7 @@ def test_production_shaped_3997_to_4000_refresh_clock_only_change_is_silent():
             "owner_brief": {"family_fact_needed": "", "reassess": ""},
             "next_reassessment": {"trigger": "refresh_missing_or_stale_evidence",
                 "reason": reason, "also_on": ["material_power_change",
-                    "local_weather_change", "owner_water_observation"], "at": at}}
+                    "local_weather_change", "owner_water_observation"], "at": at}})
 
     def deliver(*_args, **_kwargs):
         calls.append(1)
@@ -271,7 +298,7 @@ def test_production_shaped_4000_to_4003_hidden_reason_churn_is_silent():
     calls = []
 
     def result(reason, at, generation):
-        return {"success": True, "operating_date": "2026-08-24",
+        return complete_plan_fixture({"success": True, "operating_date": "2026-08-24",
             "generation": generation, "result_id": "ROOTLINE-RESULT-20260824-" + generation,
             "recommendations": [
                 {"subject": "B12345", "status": "Do Not Run",
@@ -287,7 +314,7 @@ def test_production_shaped_4000_to_4003_hidden_reason_churn_is_silent():
             "owner_brief": {"family_fact_needed": "", "reassess": ""},
             "next_reassessment": {"trigger": "refresh_missing_or_stale_evidence",
                 "reason": reason, "also_on": ["material_power_change",
-                    "local_weather_change", "owner_water_observation"], "at": at}}
+                    "local_weather_change", "owner_water_observation"], "at": at}})
 
     def deliver(*_args, **_kwargs):
         calls.append(1)

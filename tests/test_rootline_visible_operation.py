@@ -9,7 +9,7 @@ from modules.oom_sakkie.rootline_transition_notifications import recover_transit
 from modules.oom_sakkie.family_message_lifecycle import deliver_family_result
 from modules.telemetry.rootline_cycle_budget import cycle_budget
 from tests.test_oom_sakkie_automatic_reassessment_scheduler import memory_store as schedule_store, scheduled_payload, NOW
-from tests.test_oom_sakkie_rootline_reassessment_delivery import memory_store as plan_store, ENV, HEADERS
+from tests.test_oom_sakkie_rootline_reassessment_delivery import memory_store as plan_store, complete_plan_fixture, ENV, HEADERS
 
 
 class Events:
@@ -61,11 +61,11 @@ def edges(kind='borehole'):
 
 
 def current():
-    return {'success':True,'operating_date':'2026-08-05','result_id':'R1','generation':'G1',
+    return complete_plan_fixture({'success':True,'operating_date':'2026-08-05','result_id':'R1','generation':'G1',
         'evidence_cutoff':'2026-08-05T08:14:00+00:00','owner_brief':{'family_fact_needed':''},
         'irrigation_lifecycle':{'B12345':{'state':'Eligible'}},
         'recommendations':[{'subject':'B12345','status':'Recommend','planned_duration_minutes':120,
-            'preferred_window':'now','reason':'Weekly target due.'}]}
+            'preferred_window':'now','reason':'Weekly target due.'}]})
 
 
 def gateway(events, sender, *, now=NOW, schedules=None, plans=None, control_success=False, unrelated=False):
