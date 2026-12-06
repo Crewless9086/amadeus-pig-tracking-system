@@ -423,3 +423,28 @@ class CharlieSupportedHashTargetTests(unittest.TestCase):
                 with patch("modules.charlie.private_planner.budgeted_urlopen", side_effect=OSError("synthetic")) as call:
                     self.assertEqual(plan_owner_intent(text, environ=fixture.ENV)["type"], "clarify")
                     call.assert_called_once()
+
+
+class CharlieModelOutputContractTests(unittest.TestCase):
+    def test_actual_outgoing_request_supplies_every_existing_admin_argument(self):
+        from modules.charlie.private_planner import ADMINISTRATIVE_OUTPUT_CONTRACT
+        fixture = CharlieAdminSemanticEntryTests()
+        proposal = fixture.proposal("create_admin_work_item", {"worker_type": "release_pr_scope_review"})
+        class Response:
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+            def read(self): return json.dumps({"choices": [{"message": {"content": json.dumps(proposal)}}]}).encode()
+        with patch("modules.charlie.private_planner.budgeted_urlopen", return_value=Response()) as call:
+            result = plan_owner_intent("Please review PR #1498", environ=fixture.ENV)
+        self.assertEqual(result["type"], "create_admin_work_item")
+        request = json.loads(call.call_args.args[0].data)
+        prompt = json.loads(request["messages"][-1]["content"])
+        contract = prompt["administrative_output_contract"]
+        self.assertEqual(contract, ADMINISTRATIVE_OUTPUT_CONTRACT)
+        self.assertEqual(set(contract["intents"]), {"create_admin_work_item", "read_admin_work_items", "read_admin_work_item", "complete_admin_work_item", "resume_admin_work_item"})
+        self.assertEqual(contract["closed_readonly_review"]["worker_type"], "release_pr_scope_review")
+        self.assertEqual(contract["closed_readonly_review"]["repository"], "Crewless9086/amadeus-pig-tracking-system")
+        self.assertEqual(contract["closed_readonly_review"]["pull_request_number"], 1498)
+        self.assertEqual(set(contract["administrative_meaning"]["exact_fields"]), {"speech_act", "polarity", "conditional", "desired_state"})
+        self.assertEqual(request["response_format"], {"type": "json_object"})
+        self.assertEqual(call.call_args.kwargs["purpose"], "charlie_private_plan")

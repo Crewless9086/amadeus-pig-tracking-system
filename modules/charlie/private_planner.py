@@ -339,12 +339,37 @@ def _validated_initial_admin_semantics(text, result):
         "details": text[:4000], "worker_type": worker}, explicit=True)
 
 
+ADMINISTRATIVE_OUTPUT_CONTRACT = {
+    "version": "charlie_admin_semantic_output_v1",
+    "envelope": {"type": "one allowed intent", "confidence": "finite JSON number 0..1; uncertain means clarify",
+        "args": "object conforming to the selected intent below", "risk_flags": "array; never hide a protected effect",
+        "explicit_owner_command": "advisory only; backend independently validates owner, source, target and effect"},
+    "administrative_meaning": {"required_for": ["create_admin_work_item", "complete_admin_work_item", "resume_admin_work_item"],
+        "exact_fields": {"speech_act": "request|question|report|conditional", "polarity": "affirmative|negative",
+            "conditional": "JSON boolean", "desired_state": "create|done|resume|read|other"}},
+    "intents": {
+        "create_admin_work_item": {"args": {"worker_type": "empty string for a retained commitment; release_pr_scope_review ONLY for the closed readonly review below"},
+            "meaning": "desired_state=create; a genuine affirmative unconditional owner request",
+            "source_content": "Backend derives title/details from owner_text and the fixed review title; proposed title/details never replace the source."},
+        "read_admin_work_items": {"args": {"include_closed": "JSON boolean: true for completed/all work, otherwise false"}},
+        "read_admin_work_item": {"args": {"work_item_id": "copy the one exact admin_target.work_item_id; never invent or select a different item"}},
+        "complete_admin_work_item": {"args": {"work_item_id": "copy exact admin_target.work_item_id"}, "meaning": "desired_state=done; affirmative unconditional completion request, never a question/report/waiting state"},
+        "resume_admin_work_item": {"args": {"work_item_id": "copy exact admin_target.work_item_id"}, "meaning": "desired_state=resume; affirmative unconditional same-item retry request"}},
+    "closed_readonly_review": {"repository": "Crewless9086/amadeus-pig-tracking-system", "pull_request_number": 1498,
+        "worker_type": "release_pr_scope_review", "selection": "Initial owner request to review/check/audit this exact PR without an existing AWI: create_admin_work_item with this worker_type, not investigate or generic tracking.",
+        "limits": "File-scope review only. No merge, deploy, migration, permission, customer, money or farm action. Conflicting/malformed target references require clarification."},
+    "retained_item_rule": "If admin_target identifies an existing AWI, use its read/complete/resume intent. Never create a replacement for a retry or status request. Ambiguous target: clarify.",
+    "callback_rule": "Do not invent expected_version, receipt, lease, owner binding or callback data; versioned retry-card identity is enforced by the existing backend callback path.",
+    "uncertainty": "Return clarify with args.question for unavailable, uncertain, negated, conditional or contradictory action meaning; no alternative authority."}
+
+
 def _llm_plan(text, context, policy, *, environ=None, http_open=None):
     source = environ or __import__("os").environ
     recent = [{"role": row.get("role"), "content": str(row.get("content") or "")[:500]} for row in (context.get("messages") or [])[-6:]]
     prompt = {
         "owner_text": text[:3000], "recent_context": recent, "allowed_intents": sorted(ALLOWED_INTENTS),
         "admin_target": _admin_subject(text, context),
+        "administrative_output_contract": ADMINISTRATIVE_OUTPUT_CONTRACT,
         "administrative_meaning_contract": {
             "speech_act": "request, question, report, or conditional",
             "polarity": "affirmative or negative",
