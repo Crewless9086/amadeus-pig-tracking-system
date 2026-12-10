@@ -146,6 +146,34 @@ def reassess_rootline(*, owner_user_id: str, chat_id: str, trigger: str,
     if matching:
         old = matching[0]
         old_kind = str(old.get("notification_kind") or "plan")
+        # A legacy pending template may differ only in prose that the current
+        # schedule semantics intentionally ignores. It is not a retry when the
+        # exact current plan is already confirmed delivered to this recipient.
+        # Keep that pending history unresolved; do not claim or reconcile it.
+        if (not kind and same_schedule and actual_state == previous_state == check_state == "confirmed"
+                and all(row.get("delivery_state") == "pending"
+                    and row.get("notification_kind") == "plan" for row in relevant)
+                and previous_fingerprint == schedule_fingerprint
+                and old.get("delivery_state") == "pending" and old_kind == "plan"
+                and delivered.get("notification_kind") == "plan"
+                and old.get("control_check_state") == "confirmed"
+                and old.get("confirmed_predecessor_identity") == delivered.get("identity")
+                and isinstance(delivered.get("provider_message_id"), str)
+                and bool(delivered["provider_message_id"].strip())
+                and all(old.get(key) == delivered.get(key) == expected for key, expected in (
+                    ("owner_user_id", owner_user_id), ("chat_id", chat_id),
+                    ("operating_date", operating_date), ("language", language),
+                    ("material_digest", material)))
+                and all(packet.get("owner_schedule_version") == "rootline_owner_schedule.v1"
+                    and isinstance(packet.get("owner_plan_fingerprint_version"), str)
+                    and packet["owner_plan_fingerprint_version"] in {
+                        "rootline_owner_plan_semantics.v4", OWNER_PLAN_FINGERPRINT_VERSION}
+                    for packet in (old, delivered))):
+            return {**_result("rootline_reassessment_unchanged", material, notify=False),
+                "operating_date": operating_date, "result_id": result_id,
+                "evidence_generation": evidence_generation, "next_due_at": _declared_next_due(current),
+                "evidence_cutoff": str(current.get("evidence_cutoff") or ""),
+                "unresolved_delivery_identities": unresolved_ids}
         if (not kind or old_kind != kind or _packet_check_state(old) != check_state
                 or (old.get("language") and old.get("language") != language)):
             return {**_contained("rootline_reassessment_pending_packet_requires_reconciliation"),

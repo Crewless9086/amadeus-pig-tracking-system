@@ -768,14 +768,28 @@ def ensure_saved_daily_program(operating_date, *, database_url=None, now=None,
 
 
 
+def _program_persistence_error(code, action, observed):
+    """Keep only finite diagnostic fields; preserve the existing RuntimeError fence."""
+    from modules.telemetry.rootline_failure_diagnostics import sanitize_failure
+    value = observed if isinstance(observed, dict) else {}
+    details = sanitize_failure(value.get("failure_diagnostics"))
+    details.update(sanitize_failure({"store_action": action, "plan_status": value.get("status"),
+        **({"cause_type": value["error_type"]} if "error_type" in value else {})}))
+    if "plan_status" not in details:
+        details.update(sanitize_failure({"plan_status": code}))
+    failure = RuntimeError(code)
+    failure.failure_diagnostics = details
+    return failure
+
+
 def _append_program_readback(plan, actor_identity, database_url, connection):
     written, status = append_water_energy_plan(plan, actor_identity, database_url, connection=connection)
     if status >= 400 or written.get("success") is not True:
-        raise RuntimeError("daily_program_append_failed")
+        raise _program_persistence_error("daily_program_append_failed", "append_water_energy_plan", written)
     current, read_status = get_current_water_energy_plan(plan["operating_date"], database_url, connection=connection)
     if (read_status >= 400 or current.get("success") is not True or
             any(current.get(k) != written.get(k) for k in ("plan_id", "generation", "evidence_sha256"))):
-        raise RuntimeError("daily_program_readback_mismatch")
+        raise _program_persistence_error("daily_program_readback_mismatch", "get_current_water_energy_plan", current)
     current.update(created=written.get("created"), superseded_generation=written.get("superseded_generation"))
     return current, status
 
@@ -1341,10 +1355,14 @@ def append_water_energy_plan(plan, actor_identity, database_url=None, *, connect
         result["authority"] = deepcopy(AUTHORITY)
         return result, 201 if created else 200
     except Exception as exc:
+        from modules.telemetry.rootline_failure_diagnostics import exception_failure, sanitize_failure
+        failure = exception_failure(exc)
+        failure.update(sanitize_failure({"sqlstate": getattr(exc, "sqlstate", None)}))
         return {
             "success": False,
             "status": "water_energy_plan_append_failed",
             "error_type": exc.__class__.__name__,
+            "failure_diagnostics": failure,
             "authority": deepcopy(AUTHORITY),
         }, 503
 
