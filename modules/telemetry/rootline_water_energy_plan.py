@@ -2221,12 +2221,10 @@ def _rain_effect(weather, weather_state, forecast, forecast_state):
 
 
 def _borehole_task(tanks, tank_state, demand, rain, reserve, *, power, now, owner_controls=None):
-    from modules.telemetry.rootline_energy_policy import managed_energy_decision
-    energy = managed_energy_decision(power, now=now, owner_controls=owner_controls)
-    sunshine = energy["borehole_sunshine_proxy"]
-    return _task("borehole", "Do Not Run" if sunshine else "Recommend",
-        "Keep borehole AC backup OFF while the sunshine proxy is sufficient; actual pumping on the separate solar supply is unverified." if sunshine else
-        "Protect water continuity by assessing borehole AC backup using battery and grid support; preserve local rain, explicit OFF and installed protections. Actual pumping is unverified.",
+    # Owner10 December: household PV no longer switches hybrid AC backup.
+    # This remains intended work, never authority to bypass runtime gates.
+    return _task("borehole", "Recommend",
+        "Protect water continuity. The hybrid pump selects solar or AC automatically. Assess AC backup subject to current battery/grid, rain, manual-isolation and protection checks; rain and safety stops take priority. This is advisory assessment; current operating eligibility and actual pumping remain unverified.",
         "standing_supply_with_owned_stop_supervision", ["fresh_energy_and_canonical_device_authority"], reserve)
 
 

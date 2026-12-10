@@ -19,9 +19,9 @@ def test_no_owner_overlay_keeps_existing_decisions():
         assert managed_energy_decision(packet, now=NOW) == managed_energy_decision(packet, now=NOW, owner_controls={"devices": {}})
 
 
-def test_borehole_thresholds_reach_actual_energy_decision():
+def test_borehole_advisory_reference_and_floor_reach_actual_energy_decision():
     packet = power(battery_soc_pct=40, solar_power_w=1600)
-    assert not managed_energy_decision(packet, now=NOW)["continuous_borehole_eligible"]
+    assert managed_energy_decision(packet, now=NOW)["continuous_borehole_eligible"]
     assert managed_energy_decision(packet, now=NOW, owner_controls=controls("borehole", solar_proxy_w=1800, battery_floor_pct=35))["continuous_borehole_eligible"]
     assert not managed_energy_decision(packet, now=NOW, owner_controls=controls("borehole", solar_proxy_w=1800, battery_floor_pct=45))["continuous_borehole_eligible"]
 

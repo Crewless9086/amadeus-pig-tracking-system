@@ -1,5 +1,18 @@
 # Vault Brain Changelog
 
+## 2026-12-10 - Hybrid borehole source selection
+
+- Record the owner's automatic hybrid-source fact and approved removal of
+  household-PV-driven AC-backup cycling, superseding the earlier sunshine-OFF
+  condition while retaining its history and the saved1500W advisory value.
+- Preserve the30% battery/grid semantics, current settings, weather/rain,
+  manual/isolation, protections, durable ownership, shutdown and nonretry rules.
+  Validate borehole raw power without Boolean/nonnumeric/nonfinite coercion.
+- Align the focused rule, owner decision and implementation map. Source
+  qualification, exact release and later natural operation remain distinct.
+
+
+
 ## 2026-12-06 - ROOTLINE reporting reliability successor
 
 - Preserve the last confirmed schedule when an unchanged safety condition coincides with unrelated incomplete evidence; changed safety notices retain the existing delivery path.
