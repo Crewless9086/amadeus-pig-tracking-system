@@ -51,9 +51,12 @@ files = ['tests/test_rootline_no_send_preparation_postgres.py',
          'tests/test_rootline_reporting116.py',
          'tests/test_rootline_lifecycle_day_binding.py',
          'tests/test_rootline_auxiliary_closed_interruption.py',
-         'tests/test_rootline_owner_injection_programme.py']
+         'tests/test_rootline_owner_injection_programme.py',
+         'tests/test_rootline_borehole_ac_backup.py',
+         'tests/test_rootline_home_assistant.py',
+         'tests/test_rootline_water_energy_plan.py',
+         'tests/test_rootline_plan_failure_diagnostics.py']
 sources = files + ['scripts/qualify_rootline_native_driver.sh',
-  'tests/test_rootline_water_energy_plan.py',
   'tests/test_rootline_specialist_result.py',
   'modules/telemetry/rootline_specialist_result.py',
   'modules/telemetry/rootline_water_energy_plan.py',
@@ -69,6 +72,11 @@ sources = files + ['scripts/qualify_rootline_native_driver.sh',
     'rootline_ewelink_oauth_store','rootline_ewelink_readback',
     'rootline_ewelink_request_budget','rootline_ifttt_transport',
     'rootline_irrigation_coordinator','rootline_irrigation_execution_store')]]
+# Hybrid follow-up: execute the actual raw borehole front door on both tuples;
+# other changed pure suites remain selected by the existing audit workflow.
+sources += ['modules/telemetry/rootline_energy_policy.py',
+  'tests/test_rootline_continuous_borehole.py', 'tests/test_rootline_continuous_demand.py',
+  'tests/test_rootline_owner_controls.py', 'tests/test_rootline_owner_energy_controls.py']
 # Exact focused control/reporting implementation is pinned for both driver tuples.
 sources += ['modules/telemetry/'+name+'.py' for name in (
   'rootline_command_acceptance','rootline_eskom_runtime','rootline_mixer_reservations',

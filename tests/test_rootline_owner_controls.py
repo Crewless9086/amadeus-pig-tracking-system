@@ -122,7 +122,7 @@ def preview_body(rows, **overrides):
 def test_preview_apply_readback_and_late_duplicate_replays_receipt(memory_api):
     preview, http = controls.preview_owner_control(preview_body(memory_api), ACTOR, now=NOW)
     assert http == 200 and preview["success"]
-    assert preview["preview"]["changes"] == [{"label": "Solar level to stop AC backup (W)", "before": 1500, "after": 1800.0}]
+    assert preview["preview"]["changes"] == [{"label": "Saved household solar reference (advisory) (W)", "before": 1500, "after": 1800.0}]
     assert preview["preview"]["expires_at"] == (NOW + timedelta(minutes=10)).isoformat()
     payload = {"preview_id": preview["preview"]["id"], "preview_digest": preview["preview"]["digest"],
         "idempotency_key": "apply-key-001"}

@@ -126,6 +126,7 @@ _REASONS = frozenset({
     'oauth_token_response_incomplete',
 })
 _ACTIONS = frozenset({"load_current_water_energy_evidence", "load_canonical_irrigation_history",
+    "append_water_energy_plan", "get_current_water_energy_plan",
     "load_active", "load_job_events", "load_zone_containment", "load_eligibility",
     "load_active_auxiliaries", "load_active_borehole", "load_eskom_events", "record_eligibility", "claim_before_on"})
 _RECORDER_STATUSES = frozenset({"database_url_not_configured", "psycopg_dependency_missing",
@@ -163,6 +164,7 @@ def sanitize_failure(value):
         if key in value:
             result[key] = value[key] if isinstance(value[key], str) and value[key] in _ERROR_TYPES else "UnknownError"
     for key, allowed in (("reason", _REASONS), ("store_action", _ACTIONS),
+            ("plan_status", {'daily_program_append_failed', 'water_energy_schema_unavailable', 'owner_identity_required', 'unsafe_or_invalid_plan', 'no_current_water_energy_plan', 'database_not_configured', 'daily_program_readback_mismatch', 'water_energy_plan_append_failed'}),
             ("read_stage", {"connection_setup", "candidate", "idle", "full_fallback"}),
             ("accounting_stage", {"locked", "append"}),
             ("accounting_operation", {"connection_acquire", "fence_enter", "fence_setup", "fence_acquire", "fenced_body", "fence_close",

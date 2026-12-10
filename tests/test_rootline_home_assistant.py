@@ -301,7 +301,8 @@ class BackendEdgeTests(unittest.TestCase):
         contract = find_device_contract("1002851416", 1)
         transport = RootlineIFTTTTransport(token_store=None, environ={**ENV, contract["authority_flag"]:"true"})
         for fault in (None,"old_claim","future_claim","deadline","adoption","wrong_permit","rain","protection",
-                "low_power","sunshine","stale_power","unknown_timer","unqualified","stale_output","on_output"):
+                "low_power","sunshine","sunshine_above_reference","high_pv_low_power",
+                "stale_power","unknown_timer","unqualified","stale_output","on_output"):
             item, snap = deepcopy(duty), deepcopy(snapshot)
             if fault == "old_claim": item["claimed_at"]=(NOW-timedelta(seconds=31)).isoformat()
             if fault == "future_claim": item["claimed_at"]=(NOW+timedelta(seconds=1)).isoformat()
@@ -312,6 +313,9 @@ class BackendEdgeTests(unittest.TestCase):
             if fault == "protection": item["condition_evidence"]["protection_safe"]=False
             if fault == "low_power": item["energy_context"]["battery_soc_pct"]=30
             if fault == "sunshine": item["energy_context"]["solar_power_w"]=1500
+            if fault == "sunshine_above_reference": item["energy_context"]["solar_power_w"]=6000
+            if fault == "high_pv_low_power":
+                item["energy_context"].update(battery_soc_pct=30, solar_power_w=6000)
             if fault == "stale_power": item["energy_context"]["observed_at"]=(NOW-timedelta(minutes=16)).isoformat()
             if fault == "unknown_timer": snap["channels"][0]["native_auto_off_enabled"]="Unknown"
             if fault == "unqualified": snap["observer_qualified"]=False
@@ -323,7 +327,8 @@ class BackendEdgeTests(unittest.TestCase):
                     patch.object(transport_module.time,"monotonic",return_value=1000), \
                     patch.object(transport,"_snapshot",return_value=snap):
                 Clock.value=NOW
-                if fault is not None:
+                # Approved hybrid rule: household PV alone cannot veto owned fresh AC.
+                if fault not in (None,"sunshine","sunshine_above_reference"):
                     with self.assertRaises(ValueError):
                         transport._home_assistant_borehole_on_guard(contract,"1002851416",1,item["execution_id"]+":ON")
                 else:

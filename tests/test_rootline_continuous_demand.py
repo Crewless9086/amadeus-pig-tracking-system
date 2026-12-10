@@ -819,7 +819,7 @@ def test_realistic_cycle_budget_reuses_program_and_narrows_managed_reads(monkeyp
 
 
 
-def test_missing_saved_program_allows_independent_continuous_ac_and_owned_sunshine_off(monkeypatch):
+def test_missing_saved_program_allows_continuous_hybrid_ac_and_owned_battery_floor_off(monkeypatch):
     monkeypatch.setattr("modules.telemetry.rootline_owner_controls.load_runtime_owner_controls", lambda *a, **k: {})
     from tests.test_rootline_borehole_ac_backup import Store, power
     from tests.test_rootline_continuous_borehole import NOW, Transport, snapshot
@@ -828,14 +828,14 @@ def test_missing_saved_program_allows_independent_continuous_ac_and_owned_sunshi
     from modules.telemetry import rootline_managed_devices_runtime as managed
     from modules.telemetry import rootline_borehole_commissioning as borehole
     from modules.telemetry import rootline_water_energy_plan as planning
-    store=Store();transport=Transport();solar={'watts':1499}
+    store=Store();transport=Transport();solar={'watts':1499,'soc':73}
     monkeypatch.setattr(managed,'_canonical_loader',lambda _:canonical)
     monkeypatch.setattr(managed,'canonical_timed_authority',lambda *a,**k:True)
     monkeypatch.setattr(borehole,'load_registered_borehole_baseline',lambda **_: {
         'current':True,'stop_mode':'conditions','registry_generation':3,'baseline_sha256':'b'*64,
         'maximum_routine_runtime_seconds':0,'native_fail_stop_seconds':0})
     monkeypatch.setattr('modules.telemetry.power_service.get_current_power_state',lambda **_: ({
-        'success':True,'current':power(solar_power_w=solar['watts']),
+        'success':True,'current':power(solar_power_w=solar['watts'],battery_soc_pct=solar['soc']),
         'source':{'last_reading_at':NOW.isoformat()}},200))
     monkeypatch.setattr('modules.telemetry.weather_service.get_weather_control_snapshot',lambda *a,**k:(snapshot(),200))
     monkeypatch.setattr(planning,'read_current_borehole_faults',lambda *a,**k:{'safe':True})
@@ -849,7 +849,7 @@ def test_missing_saved_program_allows_independent_continuous_ac_and_owned_sunshi
         return store(action,body)
     def evidence(**kwargs):
         return {'saved_daily_plan':{'success':False,'status':'no_current_water_energy_plan'},
-            'power':power(solar_power_w=solar['watts']),'forecast_mode':'live_only',
+            'power':power(solar_power_w=solar['watts'],battery_soc_pct=solar['soc']),'forecast_mode':'live_only',
             'evidence_purpose':'managed'},NOW.date().isoformat(),NOW
     env={'ROOTLINE_TIMED_CONTROL_ENABLED':'true','ROOTLINE_BOREHOLE_ENABLED':'true',
         'ROOTLINE_FERTILIZER_MIXING_ENABLED':'false','ROOTLINE_FERTILIZER_INJECTION_ENABLED':'false'}
@@ -862,9 +862,13 @@ def test_missing_saved_program_allows_independent_continuous_ac_and_owned_sunshi
     assert store.active is not None
     solar['watts']=4800
     second=run()
-    assert [row['state'] for row in transport.commands]==['ON','OFF'],second
+    assert [row['state'] for row in transport.commands]==['ON'],second
+    assert store.active is not None
+    solar['soc']=30
+    third=run()
+    assert [row['state'] for row in transport.commands]==['ON','OFF'],third
     assert store.active is None
     terminal=next(row for action,row in store.events if action=='record_borehole_completed')
-    assert terminal['stop_reason']=='sunshine_ac_backup_not_required'
+    assert terminal['stop_reason']=='battery_low_without_verified_grid_supply'
     run()
     assert [row['state'] for row in transport.commands]==['ON','OFF']

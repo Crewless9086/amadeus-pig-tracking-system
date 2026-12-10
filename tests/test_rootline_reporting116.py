@@ -157,3 +157,94 @@ def test_existing_eskom_adapter_and_cache_statuses_survive_closed_projection(sta
     result = _managed_outcomes({"managed_device": "rootline", "eskom": {
         "status": "eskom_readback_poll_deferred", "readback_status": status}})
     assert next(row for row in result if row["managed_device"] == "eskom")["readback_status"] == status
+
+
+# This is an observation-only duplicate-plan case, not pending-send recovery.
+def _confirmed_pending_duplicate116():
+    import hashlib
+    rows, store = memory_store(); sent = []; current = five_minute_plan()
+    first, http = gateway(store, sent, current)
+    assert http == 200 and first["notification_kind"] == "plan"
+    confirmed = rows[first["notification_identity"]]
+    pending = deepcopy(confirmed)
+    pending.update(delivery_state="pending", confirmed_predecessor_identity=confirmed["identity"],
+        owner_plan_fingerprint_version="rootline_owner_plan_semantics.v4")
+    pending.pop("provider_message_id", None)
+    binding = "|".join(("notice105", pending["owner_user_id"], pending["chat_id"],
+        pending["operating_date"], pending["language"], "plan", pending["owner_schedule_fingerprint"],
+        "confirmed", confirmed["identity"]))
+    pending["identity"] = "OOM-ROOTLINE-REASSESS-" + hashlib.sha256(binding.encode()).hexdigest()[:24].upper()
+    rows[pending["identity"]] = pending
+    return rows, store, sent, current, confirmed, pending
+
+
+def test116_confirmed_equivalent_pending_is_zero_send_without_history_reconciliation():
+    rows, store, sent, current, confirmed, pending = _confirmed_pending_duplicate116()
+    before = deepcopy(rows)
+    for _ in range(2):
+        out, http = gateway(store, sent, current)
+        assert http == 200 and out["status"] == "rootline_reassessment_unchanged"
+        assert out["telegram_sends"] == out["hardware_commands"] == 0
+        assert out["notify_owner"] is False
+        assert pending["identity"] in out["unresolved_delivery_identities"]
+        assert len(sent) == 1
+        assert all(rows[key] == row for key, row in before.items())
+
+
+@pytest.mark.parametrize("fault", ["missing_check", "stale_check", "future_check", "wrong_result_check",
+    "unconfirmed_check", "pending_check", "pending_language", "pending_material", "pending_day",
+    "pending_predecessor", "pending_kind", "pending_version", "pending_schedule_version",
+    "delivered_material", "delivered_language", "delivered_kind", "delivered_version",
+    "provider_missing", "provider_boolean", "provider_whitespace", "ambiguous", "multiple",
+    "distinct_ambiguous", "distinct_incident", "delivered_day", "delivered_owner", "delivered_chat",
+    "pending_version_list", "pending_version_dict", "delivered_version_list", "delivered_version_dict",
+    "pending_check_list", "pending_check_dict"])
+def test116_zero_send_equivalence_does_not_override_unproven_or_changed_binding(fault):
+    from datetime import timedelta
+    rows, store, sent, current, confirmed, pending = _confirmed_pending_duplicate116()
+    if fault == "missing_check": current.pop("control_check")
+    elif fault == "stale_check": current["control_check"]["observed_at"] = (NOW-timedelta(seconds=301)).isoformat()
+    elif fault == "future_check": current["control_check"]["observed_at"] = (NOW+timedelta(seconds=1)).isoformat()
+    elif fault == "wrong_result_check": current["control_check"]["result_id"] = "ANOTHER"
+    elif fault == "unconfirmed_check": current["control_observation"] = "unverified"
+    elif fault == "pending_check": pending["control_check_state"] = "unknown"
+    elif fault == "pending_language": pending["language"] = "af"
+    elif fault == "pending_material": pending["material_digest"] = "0"*64
+    elif fault == "pending_day": pending["operating_date"] = ""
+    elif fault == "pending_predecessor": pending["confirmed_predecessor_identity"] = "UNPROVEN"
+    elif fault == "pending_kind": pending["notification_kind"] = "control_incident"
+    elif fault == "pending_version": pending["owner_plan_fingerprint_version"] = "unknown"
+    elif fault == "pending_schedule_version": pending["owner_schedule_version"] = "unknown"
+    elif fault == "pending_version_list": pending["owner_plan_fingerprint_version"] = []
+    elif fault == "pending_version_dict": pending["owner_plan_fingerprint_version"] = {}
+    elif fault == "delivered_version_list": confirmed["owner_plan_fingerprint_version"] = []
+    elif fault == "delivered_version_dict": confirmed["owner_plan_fingerprint_version"] = {}
+    elif fault == "pending_check_list": pending["control_check_state"] = []
+    elif fault == "pending_check_dict": pending["control_check_state"] = {}
+    elif fault == "delivered_day": confirmed["operating_date"] = "2026-12-04"
+    elif fault == "delivered_owner": confirmed["owner_user_id"] = "FOREIGN"
+    elif fault == "delivered_chat": confirmed["chat_id"] = "FOREIGN"
+    elif fault == "delivered_material": confirmed["material_digest"] = "0"*64
+    elif fault == "delivered_language": confirmed["language"] = "af"
+    elif fault == "delivered_kind": confirmed["notification_kind"] = "control_recovery"
+    elif fault == "delivered_version": confirmed["owner_plan_fingerprint_version"] = "unknown"
+    elif fault == "provider_missing": confirmed.pop("provider_message_id")
+    elif fault == "provider_boolean": confirmed["provider_message_id"] = True
+    elif fault == "provider_whitespace": confirmed["provider_message_id"] = " "
+    elif fault == "ambiguous": pending["delivery_state"] = "ambiguous"
+    elif fault == "multiple":
+        second = deepcopy(pending); second["identity"] += "-SECOND"; rows[second["identity"]] = second
+    if fault in {"distinct_ambiguous", "distinct_incident"}:
+        second = deepcopy(pending); second["identity"] += "-DISTINCT"
+        second["owner_schedule_answer"] += "\nA different plan remains unresolved."
+        if fault == "distinct_ambiguous": second["delivery_state"] = "ambiguous"
+        else: second["notification_kind"] = "control_incident"
+        rows[second["identity"]] = second
+    before = deepcopy(rows)
+    from modules.oom_sakkie.rootline_reassessment_lifecycle import reassess_rootline
+    out = reassess_rootline(owner_user_id=pending["owner_user_id"], chat_id=pending["chat_id"],
+        trigger="offline_duplicate_regression", specialist_loader=lambda:deepcopy(current),
+        state_store=store, language="en", now=NOW)
+    assert out["status"] != "rootline_reassessment_unchanged"
+    assert out["telegram_sends"] == out["hardware_commands"] == 0 and len(sent) == 1
+    assert all(rows[key] == row for key, row in before.items())

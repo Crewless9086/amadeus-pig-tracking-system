@@ -5,13 +5,14 @@ Grid power measurements are not proof that a remote breaker is commissioned.
 """
 from datetime import datetime, timedelta, timezone
 import math
+from decimal import Decimal
 
 
 # Owner-editable values share this schema with the web control service. These
 # defaults are the existing policy; no settings are written by deployment.
 ENERGY_CONTROL_FIELDS = {
     "borehole": {
-        "solar_proxy_w": {"label": "Solar level to stop AC backup", "unit": "W", "min": 1, "max": None, "default": 1500},
+        "solar_proxy_w": {"label": "Saved household solar reference (advisory)", "unit": "W", "min": 1, "max": None, "default": 1500},
         "battery_floor_pct": {"label": "Battery floor without grid supply", "unit": "%", "min": 0, "max": 100, "default": 30},
     },
     "eskom": {
@@ -77,6 +78,16 @@ def managed_energy_decision(power, *, now, reserve_pct=70, owner_controls=None, 
         fresh = observed.tzinfo is not None and timedelta(0) <= now-observed <= timedelta(minutes=15)
     except (TypeError, ValueError):
         fresh = False
+    # Borehole evidence is validated from raw values before the shared parser.
+    # Do not let bool0/1 or numeric strings become a hardware eligibility fact.
+    # Eskom and mixer deliberately retain their unchanged parser/decision path.
+    borehole_values = {key: _borehole_number(power.get(key)) for key in (
+        "battery_soc_pct", "solar_power_w", "grid_power_w")}
+    if borehole_values["battery_soc_pct"] is not None and not 0 <= borehole_values["battery_soc_pct"] <= 100:
+        borehole_values["battery_soc_pct"] = None
+    if borehole_values["solar_power_w"] is not None and borehole_values["solar_power_w"] < 0:
+        borehole_values["solar_power_w"] = None
+    borehole_soc, borehole_solar, borehole_grid = (borehole_values[key] for key in borehole_values)
     values = {key: _number(power.get(key)) for key in (
         "battery_soc_pct", "solar_power_w", "load_power_w", "grid_power_w", "battery_power_w")}
     soc, solar, load, grid, battery = (values[key] for key in values)
@@ -108,42 +119,41 @@ def managed_energy_decision(power, *, now, reserve_pct=70, owner_controls=None, 
             grid_request = ("ON" if eskom_fresh and change["kind"] == "run" else
                 "OFF" if eskom_fresh and change["kind"] == "stop" and soc >= grid_off else "UNCHANGED")
     power_fresh = fresh and power.get("conflicting") is not True
-    sunshine = bool(power_fresh and solar is not None and solar >= solar_proxy)
-    backup_known = bool(power_fresh and soc is not None and 0 <= soc <= 100
-        and grid is not None and solar is not None and solar >= 0)
-    borehole_known = sunshine or backup_known
-    # This switch supplies AC backup; the pump has an independent solar supply.
+    sunshine = bool(power_fresh and borehole_solar is not None and borehole_solar >= solar_proxy)
+    backup_known = bool(power_fresh and all(value is not None for value in borehole_values.values()))
+    borehole_known = backup_known
+    # Owner10 December: the hybrid pump selects solar or AC automatically.
+    # Household PV is advisory; existing battery/grid evidence rules stay intact.
     # Owner3 December: fresh measured grid import supports mixing; a breaker
     # command or requested ON state is never evidence of available supply.
     grid_supply = usable and not isinstance(power.get("grid_power_w"), bool) and grid > 0
-    borehole_ok = not sunshine and backup_known and (soc > battery_floor or grid > 0)
+    borehole_ok = backup_known and (borehole_soc > battery_floor or borehole_grid > 0)
     return {"fresh": usable, "eskom_fresh": bool(eskom_fresh),
-        "eskom_effective_policy": "owner_soc_only_hysteresis_v2", "borehole_fresh": bool(sunshine or usable),
+        "eskom_effective_policy": "owner_soc_only_hysteresis_v2", "borehole_fresh": bool(usable and backup_known),
         "continuous_borehole_fresh": borehole_known,
         "continuous_borehole_eligible": bool(borehole_ok),
-        "continuous_borehole_reason": ("sunshine_ac_backup_not_required" if sunshine else
-            "fresh_supply_available" if borehole_ok else
+        "continuous_borehole_reason": ("fresh_supply_available" if borehole_ok else
             "battery_low_without_verified_grid_supply" if borehole_known else "fresh_power_evidence_required"),
-        "borehole_sunshine_proxy": sunshine, "borehole_solar_proxy_w": solar_proxy, "borehole_battery_floor_pct": battery_floor,
+        "borehole_sunshine_proxy": sunshine, "borehole_solar_proxy_w": solar_proxy,
+        "borehole_solar_reference_role": "advisory_only_hybrid_source_selection", "borehole_battery_floor_pct": battery_floor,
         "borehole_energy_metered": False, "estimated_grid_tariff_zar_per_kwh": 9.2,
-        "borehole_energy_context": {**values, "observed_at": observed.isoformat() if fresh else None,
+        "borehole_energy_context": {**values, **borehole_values, "observed_at": observed.isoformat() if fresh else None,
             "controlled_supply": "borehole_ac_backup", "pump_operation": "Unknown",
-            "ac_backup_off_for_sunshine": sunshine,
+            "household_solar_reference_role": "advisory_only_hybrid_source_selection",
+            "ac_backup_off_for_sunshine": False,
             "sunshine_proxy_available": sunshine, "battery_charging": battery < 0 if battery is not None else None,
             "pump_energy_kwh": None, "pump_grid_cost_zar": None,
             "grid_cost_tariff_zar_per_kwh": 9.2, "pump_energy_measured": False,
             "household_grid_import_is_pump_consumption": False,
             "eskom_requested_state": grid_request,
-            "backup_strategy": ("separate_solar_ac_backup_off" if sunshine else
-                "grid_support" if backup_known and grid > 0 else
+            "backup_strategy": ("grid_support" if backup_known and grid > 0 else
                 "battery_charging_above_floor" if backup_known and soc > battery_floor and battery is not None and battery < 0 else
                 "battery_discharging_above_floor" if backup_known and soc > battery_floor and battery is not None and battery > 0 else
                 "battery_above_floor_direction_unknown_or_idle" if backup_known and soc > battery_floor else
                 "battery_floor_requires_grid" if backup_known else "supply_evidence_unavailable")}, "observed_at": observed.isoformat() if fresh else None,
-        "borehole_eligible": bool(usable and not sunshine and (soc > battery_floor or grid > 0)),
-        "borehole_reason": ("sunshine_ac_backup_not_required" if sunshine else
-            "fresh_supply_available" if usable and (soc > battery_floor or grid > 0)
-            else "battery_low_without_verified_grid_supply" if usable else "fresh_power_evidence_required"),
+        "borehole_eligible": bool(usable and backup_known and (borehole_soc > battery_floor or borehole_grid > 0)),
+        "borehole_reason": ("fresh_supply_available" if usable and backup_known and (borehole_soc > battery_floor or borehole_grid > 0)
+            else "battery_low_without_verified_grid_supply" if usable and backup_known else "fresh_power_evidence_required"),
         "mixing_eligible": bool(usable and (grid_supply or solar-load >= 1000 or soc > max(50, reserve_pct))),
         "mixing_continue_eligible": bool(usable and (grid_supply or solar >= load or soc > max(50, reserve_pct))),
         "solar_charging_recovery": bool(solar_recovery), "eskom_requested_state": grid_request,
@@ -166,6 +176,17 @@ def eskom_connector_readiness(configuration, *, canonical=None):
         "commissioning_required":canonical.get("standing_authority") is not True,
         "status":"commissioning_required" if mapped else "connector_configuration_required",
         "enabled":False, "hardware_commands":0, "command_authority":False}
+
+
+def _borehole_number(value):
+    """Typed finite sensor evidence for this borehole only; no shared coercion."""
+    if isinstance(value, bool) or not isinstance(value, (int, float, Decimal)):
+        return None
+    try:
+        result = float(value)
+        return result if math.isfinite(result) else None
+    except (TypeError, ValueError, OverflowError):
+        return None
 
 
 def _number(value):
