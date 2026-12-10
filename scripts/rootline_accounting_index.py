@@ -55,7 +55,15 @@ REASSESSMENT_INDEX_NAME = 'idx_rootline_reassessment_pending_created'
 REASSESSMENT_DESCRIPTION = 'Add exact pending reassessment lookup index; preserve pending and ambiguous delivery states and canonical history.'
 REASSESSMENT_EXPECTED_DEFINITION = "CREATE INDEX idx_rootline_reassessment_pending_created ON public.sam_live_stock_conversation_review_events USING btree (created_at DESC, review_event_id DESC) WHERE ((event_source = 'oom_sakkie_rootline_reassessment'::text) AND (((review_json -> 'rootline_reassessment'::text) ->> 'delivery_state'::text) = ANY (ARRAY['pending'::text, 'ambiguous'::text])))"
 REASSESSMENT_CREATE_SQL = "CREATE INDEX CONCURRENTLY idx_rootline_reassessment_pending_created\nON public.sam_live_stock_conversation_review_events (created_at DESC, review_event_id DESC)\nWHERE event_source='oom_sakkie_rootline_reassessment'\n  AND review_json->'rootline_reassessment'->>'delivery_state' IN ('pending','ambiguous')"
-MIGRATION_IDS = frozenset((MIGRATION_ID, RESTORATION_MIGRATION_ID, CAMP_MIGRATION_ID, AUXILIARY_MIGRATION_ID, NOTIFICATION_MIGRATION_ID, BOREHOLE_MIGRATION_ID, PARENT_HISTORY_MIGRATION_ID, CONTAINMENT_MIGRATION_ID, REASSESSMENT_MIGRATION_ID))
+ESKOM_MIGRATION_ID = '20261210084036_rootline_eskom_device_history_index'
+ESKOM_INDEX_NAME = 'idx_rootline_eskom_device_created'
+ESKOM_DESCRIPTION = 'Add exact Eskom device-history and completion-identity lookup indexes; preserve all per-device actions, legacy completion matches and chronological history.'
+ESKOM_EXPECTED_DEFINITION = "CREATE INDEX idx_rootline_eskom_device_created ON public.sam_live_stock_conversation_review_events USING btree ((((review_json -> 'rootline_execution'::text) ->> 'device_key'::text)), created_at, review_event_id) WHERE ((event_source = 'rootline_irrigation_execution'::text) AND (((review_json -> 'rootline_execution'::text) ->> 'device_key'::text) IS NOT NULL))"
+ESKOM_CREATE_SQL = "CREATE INDEX CONCURRENTLY idx_rootline_eskom_device_created ON public.sam_live_stock_conversation_review_events (((review_json->'rootline_execution'->>'device_key')),created_at,review_event_id) WHERE event_source='rootline_irrigation_execution' AND review_json->'rootline_execution'->>'device_key' IS NOT NULL"
+ESKOM_COMPLETED_INDEX_NAME = 'idx_rootline_eskom_completed_execution'
+ESKOM_COMPLETED_EXPECTED_DEFINITION = "CREATE INDEX idx_rootline_eskom_completed_execution ON public.sam_live_stock_conversation_review_events USING btree ((((review_json -> 'rootline_execution'::text) ->> 'execution_id'::text))) WHERE ((event_source = 'rootline_irrigation_execution'::text) AND (((review_json -> 'rootline_execution'::text) ->> 'action'::text) = 'record_eskom_completed'::text))"
+ESKOM_COMPLETED_CREATE_SQL = "CREATE INDEX CONCURRENTLY idx_rootline_eskom_completed_execution ON public.sam_live_stock_conversation_review_events (((review_json->'rootline_execution'->>'execution_id'))) WHERE event_source='rootline_irrigation_execution' AND review_json->'rootline_execution'->>'action'='record_eskom_completed'"
+MIGRATION_IDS = frozenset((MIGRATION_ID, RESTORATION_MIGRATION_ID, CAMP_MIGRATION_ID, AUXILIARY_MIGRATION_ID, NOTIFICATION_MIGRATION_ID, BOREHOLE_MIGRATION_ID, PARENT_HISTORY_MIGRATION_ID, CONTAINMENT_MIGRATION_ID, REASSESSMENT_MIGRATION_ID, ESKOM_MIGRATION_ID))
 
 
 def _contracts(migration_id):
@@ -80,6 +88,10 @@ def _contracts(migration_id):
         return ((CONTAINMENT_INDEX_NAME, CONTAINMENT_EXPECTED_DEFINITION, CONTAINMENT_CREATE_SQL, "rootline_zone_containment_index"),)
     if migration_id == REASSESSMENT_MIGRATION_ID:
         return ((REASSESSMENT_INDEX_NAME, REASSESSMENT_EXPECTED_DEFINITION, REASSESSMENT_CREATE_SQL, "rootline_reassessment_pending_index"),)
+    if migration_id == ESKOM_MIGRATION_ID:
+        return ((ESKOM_INDEX_NAME, ESKOM_EXPECTED_DEFINITION, ESKOM_CREATE_SQL, "rootline_eskom_device_history_index"),
+                (ESKOM_COMPLETED_INDEX_NAME, ESKOM_COMPLETED_EXPECTED_DEFINITION,
+                 ESKOM_COMPLETED_CREATE_SQL, "rootline_eskom_completion_index"))
     raise ValueError("unregistered_concurrent_index_migration")
 
 

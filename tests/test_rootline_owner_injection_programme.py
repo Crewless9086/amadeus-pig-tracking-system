@@ -146,17 +146,18 @@ def admission(zone="B12345", *, minutes=10, count=2):
 
 
 @pytest.mark.parametrize("zone", ["A12345","B12345","C12345","E12345"])
-def test_all_commissioned_camps_real_coordinator_claim_and_duplicate(zone):
+@pytest.mark.parametrize("minutes", [5,10])
+def test_all_commissioned_camps_real_coordinator_claim_and_duplicate(zone,minutes):
     from modules.telemetry.rootline_irrigation_coordinator import advance_auxiliary_execution
     from modules.telemetry.rootline_irrigation_execution_store import _scheduled_auxiliary_claim_valid
     with timed_control_scope(ENV):
-        store,transport,clock,context,safety,artifact=admission(zone)
-        assert artifact["eligible"] and artifact["maximum_duration_seconds"]==600,artifact
+        store,transport,clock,context,safety,artifact=admission(zone,minutes=minutes)
+        assert artifact["eligible"] and artifact["maximum_duration_seconds"]==minutes*60,artifact
         result=advance_auxiliary_execution(eligibility=artifact,revalidate=lambda _:context,
             store=store,transport=transport,now=clock[0],clock=lambda:clock[0],auxiliary_device_id="FERTILIZER-INJECTION-CH1")
         assert result["status"]=="auxiliary_on_command_accepted",result
         active=store.auxiliary["FERTILIZER-INJECTION-CH1"]
-        assert active["injector_target"]["target_seconds"]==600
+        assert active["injector_target"]["target_seconds"]==minutes*60
         assert _scheduled_auxiliary_claim_valid(active,artifact,clock[0])
         altered={**active,"injection_policy":policy.owner_injection_policy(controls(pulse_minutes=3),now=clock[0])}
         assert not _scheduled_auxiliary_claim_valid(altered,artifact,clock[0])
@@ -266,18 +267,19 @@ def test_default_policy_does_not_enable_new_camps(zone):
         assert auxiliary._injection_gate(context,clock[0])=="exactly_one_bc_zone_required"
 
 
-def test_two_ten_minute_pulses_spacing_and_hour_boundary():
+@pytest.mark.parametrize("minutes", [5,10])
+def test_two_owner_pulses_spacing_and_hour_boundary(minutes):
     from modules.telemetry.rootline_irrigation_coordinator import advance_auxiliary_execution
     from modules.telemetry.rootline_water_energy_plan import _active_irrigation_context
     with timed_control_scope(ENV):
-        store,transport,clock,context,safety,artifact=admission()
+        store,transport,clock,context,safety,artifact=admission(minutes=minutes)
         initial=clock[0]-timedelta(minutes=10)
         for index in (1,2):
             if index==2:
                 context=_active_irrigation_context(store.active,store.rows,True,"TEST-BATCH",now=clock[0])
                 context.update(premix_command_accepted=True,fertilizer_history_complete_through=clock[0].isoformat())
                 context["zone_output_evidence"]=transport.read_output_state(device_id=store.active["device_id"],channel=store.active["channel"])
-                context=policy.injection_policy_context(context,controls(),now=clock[0])
+                context=policy.injection_policy_context(context,controls(pulse_minutes=minutes),now=clock[0])
                 assert auxiliary._injection_gate(context,clock[0])=="pulse_spacing_incomplete"
                 clock[0]+=timedelta(minutes=10)
                 context["fertilizer_history_complete_through"]=clock[0].isoformat()
@@ -289,16 +291,18 @@ def test_two_ten_minute_pulses_spacing_and_hour_boundary():
             result=advance_auxiliary_execution(eligibility=artifact,revalidate=lambda _:context,
                 store=store,transport=transport,now=clock[0],clock=lambda:clock[0],auxiliary_device_id="FERTILIZER-INJECTION-CH1")
             assert result["status"]=="auxiliary_on_command_accepted",result
-            clock[0]+=timedelta(minutes=10)
+            clock[0]+=timedelta(minutes=minutes)
             result=advance_auxiliary_execution(eligibility={},store=store,transport=transport,
                 now=clock[0],clock=lambda:clock[0],auxiliary_device_id="FERTILIZER-INJECTION-CH1")
             assert result["status"]=="auxiliary_off_command_accepted"
-        assert clock[0]==initial+timedelta(minutes=40)
+        assert clock[0]==initial+timedelta(minutes=20+2*minutes)
         onrows=[r for r in store.rows if r["action"]=="record_auxiliary_on_outcome"]
         assert len(onrows)==2
-        assert [ca.moment(r["on_outcome"]["accepted_at"]) for r in onrows]==[initial+timedelta(minutes=10),initial+timedelta(minutes=30)]
+        assert [ca.moment(r["on_outcome"]["accepted_at"]) for r in onrows]==[initial+timedelta(minutes=10),initial+timedelta(minutes=20+minutes)]
         terminals=[r for r in store.rows if r["action"]=="record_auxiliary_completed"]
-        assert all(ca.program_completed(r) and ca.injector_target_timing(r)["target_seconds"]==600 for r in terminals)
+        assert all(ca.program_completed(r) and ca.injector_target_timing(r)["target_seconds"]==minutes*60 for r in terminals)
+        assert len([c for c in transport.calls if c[0]=='100204d497' and c[1]==1 and c[2]=='ON'])==2
+        assert len([c for c in transport.calls if c[0]=='100204d497' and c[1]==1 and c[2]=='OFF'])==2
 
 from tests.test_rootline_owner_controls import memory_api
 

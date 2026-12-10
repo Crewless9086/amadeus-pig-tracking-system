@@ -15,6 +15,22 @@ import threading
 
 EVENT_SOURCE = "rootline_irrigation_execution"
 
+# Keep the exact production predicate visible to generic prepared plans. The
+# parameter still binds source identity, and the fallback below preserves custom
+# event sources. Full payloads and chronological history remain unchanged.
+_ESKOM_HISTORY_SQL = """select review_json->'rootline_execution'
+    from public.sam_live_stock_conversation_review_events
+    where event_source=%s and event_source='rootline_irrigation_execution'
+      and review_json->'rootline_execution'->>'device_key'=%s
+      and review_json->'rootline_execution'->>'action' in
+          ('claim_eskom_before_command','claim_eskom_dispatch','record_eskom_command_outcome','record_eskom_completed')
+    order by created_at,review_event_id"""
+_ESKOM_LOCKED_HISTORY_SQL = """select review_json->'rootline_execution'
+    from public.sam_live_stock_conversation_review_events
+    where event_source=%s and event_source='rootline_irrigation_execution'
+      and review_json->'rootline_execution'->>'device_key'=%s
+    order by created_at,review_event_id"""
+
 # Fixed reviewed camp predicate also matches the partial index under generic plans.
 # Keep every malformed envelope and historical proof; reducers remain unchanged.
 _CAMP_INVENTORY_ACTIONS = frozenset(['claim_before_on', 'contain_zone', 'mark_active', 'mark_stopping', 'record_ambiguous_shutdown', 'record_auxiliary_on_outcome', 'record_claim_recovery', 'record_completed', 'record_execution_not_dispatched', 'record_on_outcome'])
@@ -788,12 +804,14 @@ def _load(action, payload, *, connection=None):
                 from modules.telemetry.rootline_notification_disposition import load_candidates
                 return load_candidates(cursor, epoch, payload, source=EVENT_SOURCE)
             if action == "load_eskom_events":
-                cursor.execute("""select review_json->'rootline_execution'
+                query = (_ESKOM_HISTORY_SQL if EVENT_SOURCE == "rootline_irrigation_execution" else
+                    """select review_json->'rootline_execution'
                     from public.sam_live_stock_conversation_review_events
                     where event_source=%s and review_json->'rootline_execution'->>'device_key'=%s
                       and review_json->'rootline_execution'->>'action' in
                           ('claim_eskom_before_command','claim_eskom_dispatch','record_eskom_command_outcome','record_eskom_completed')
-                    order by created_at,review_event_id""", (EVENT_SOURCE,str(payload or "")))
+                    order by created_at,review_event_id""")
+                cursor.execute(query, (EVENT_SOURCE,str(payload or "")))
                 return [row[0] if isinstance(row[0],dict) else json.loads(row[0]) for row in cursor.fetchall()]
             if action in {"load_active", "load_active_auxiliary", "load_active_auxiliaries", "load_active_borehole"}:
                 borehole=action=="load_active_borehole"
@@ -1852,20 +1870,26 @@ def _claim_eskom_command(body):
                       and e.event_type in ('revoked','superseded')))""",(key,body.get("baseline_sha256")))
         if not cursor.fetchone():
             return {"success":True,"created":False,"status":"eskom_canonical_authority_changed"}
-        cursor.execute("""select 1 from public.sam_live_stock_conversation_review_events c
+        pending_query = """select 1 from public.sam_live_stock_conversation_review_events c
             where c.event_source=%s and c.review_json->'rootline_execution'->>'device_key'=%s
               and c.review_json->'rootline_execution'->>'action'='claim_eskom_before_command'
               and not exists(select 1 from public.sam_live_stock_conversation_review_events t
                 where t.event_source=%s and t.review_json->'rootline_execution'->>'action'='record_eskom_completed'
                   and t.review_json->'rootline_execution'->>'execution_id'=c.review_json->'rootline_execution'->>'execution_id')
-            limit 1""",(EVENT_SOURCE,key,EVENT_SOURCE))
+            limit 1"""
+        if EVENT_SOURCE == "rootline_irrigation_execution":
+            pending_query = pending_query.replace("where c.event_source=%s", "where c.event_source=%s and c.event_source='rootline_irrigation_execution'").replace("where t.event_source=%s", "where t.event_source=%s and t.event_source='rootline_irrigation_execution'")
+        cursor.execute(pending_query,(EVENT_SOURCE,key,EVENT_SOURCE))
         if cursor.fetchone():
             return {"success":True,"created":False,"status":"eskom_pending_command"}
-        cursor.execute("""select review_json->'rootline_execution'->>'execution_id'
+        latest_query = """select review_json->'rootline_execution'->>'execution_id'
             from public.sam_live_stock_conversation_review_events
             where event_source=%s and review_json->'rootline_execution'->>'device_key'=%s
               and review_json->'rootline_execution'->>'action'='record_eskom_completed'
-            order by created_at desc,review_event_id desc limit 1""",(EVENT_SOURCE,key))
+            order by created_at desc,review_event_id desc limit 1"""
+        if EVENT_SOURCE == "rootline_irrigation_execution":
+            latest_query = latest_query.replace("where event_source=%s", "where event_source=%s and event_source='rootline_irrigation_execution'")
+        cursor.execute(latest_query,(EVENT_SOURCE,key))
         latest=cursor.fetchone()
         if (latest[0] if latest else None)!=body.get("expected_transition_id"):
             return {"success":True,"created":False,"status":"eskom_observation_version_changed"}
@@ -1884,10 +1908,12 @@ def _claim_eskom_command(body):
 
 def _eskom_locked_events(connection, body):
     connection.execute("select pg_advisory_xact_lock(%s)",(1874320914,))
-    return [row[0] for row in connection.execute("""select review_json->'rootline_execution'
+    query = (_ESKOM_LOCKED_HISTORY_SQL if EVENT_SOURCE == "rootline_irrigation_execution" else
+        """select review_json->'rootline_execution'
         from public.sam_live_stock_conversation_review_events
         where event_source=%s and review_json->'rootline_execution'->>'device_key'=%s
-        order by created_at,review_event_id""",(EVENT_SOURCE,body.get("device_key"))).fetchall()]
+        order by created_at,review_event_id""")
+    return [row[0] for row in connection.execute(query,(EVENT_SOURCE,body.get("device_key"))).fetchall()]
 
 
 def _dispatch_eskom_command_edge(body):
@@ -2821,7 +2847,8 @@ def _auxiliary_containment_state(cursor, auxiliary_id):
                 resolved = row
     if pending and auxiliary_id in {"FERTILIZER-MIXER-CH2", "FERTILIZER-INJECTION-CH1"}:
         from modules.telemetry.rootline_mixer_reservations import (
-            closed_no_send_command_session, closed_recovered_command_session, closed_unknown_interrupted_session)
+            closed_no_send_command_session, closed_recovered_command_session,
+            closed_unknown_interrupted_session, closed_injector_interrupted_session)
         cursor.execute("select clock_timestamp()")
         now = cursor.fetchone()[0]
         histories = {}
@@ -2834,7 +2861,8 @@ def _auxiliary_containment_state(cursor, auxiliary_id):
                 closed = (closed_no_send_command_session(rows, now=now)
                     or closed_recovered_command_session(rows, now=now)
                     or closed_unknown_interrupted_session(rows, now=now)
-                    if auxiliary_id == "FERTILIZER-MIXER-CH2" else None)
+                    if auxiliary_id == "FERTILIZER-MIXER-CH2" else
+                    closed_injector_interrupted_session(rows, now=now))
                 local = next((r for r in rows if r.get("terminal_contract") in {"rootline_local_mixer_no_dispatch.v1", "rootline_backend_auxiliary_no_send.v1"} and _verified_not_dispatched(r, rows)), None)
                 histories[execution_id] = (rows, closed or ({"terminal":local} if local else None))
             rows, closed = histories[execution_id]

@@ -316,8 +316,15 @@ def active_irrigation_duty(rows, *, now):
     return active if len(natives) <= 1 else None
 
 
-def _closed_consumed_injection(value, rows):
-    """A closed accepted dose spends its ordinal, not completion credit."""
+def _closed_consumed_injection(value, rows, *, now=None):
+    """A strictly closed attempted dose spends its ordinal, never credit."""
+    if value.get("injector_timing_contract") == INJECTOR_TARGET_V2 and now is not None:
+        from modules.telemetry.rootline_mixer_reservations import closed_injector_interrupted_session
+        chain = [row for row in rows if isinstance(row, dict)
+            and row.get("execution_id") == value.get("execution_id")]
+        closed = closed_injector_interrupted_session(chain, now=now)
+        if closed is not None and closed["terminal"] == value:
+            return True
     if (value.get("injector_timing_contract") != INJECTOR_TARGET_V2
             or injector_target_binding(value) is None
             or not command_confirmed(value.get("command_on_receipt"), value, "ON")
@@ -362,7 +369,7 @@ def irrigation_context(active, auxiliary, *, fertilizer_needed, batch_generation
         and row.get("auxiliary_device_id") == "FERTILIZER-INJECTION-CH1"
         and row.get("zone_execution_id") == identity
         and all(row.get(key) == active.get(key) for key in ("job_id", "job_sha256", "segment_identity"))
-        and _closed_consumed_injection(row, auxiliary)]
+        and _closed_consumed_injection(row, auxiliary, now=now)]
     parent_children = {row.get("execution_id") for row in auxiliary if isinstance(row, dict)
         and row.get("auxiliary_device_id") == "FERTILIZER-INJECTION-CH1"
         and row.get("zone_execution_id") == identity}

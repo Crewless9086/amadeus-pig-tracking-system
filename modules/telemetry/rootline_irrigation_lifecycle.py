@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from modules.telemetry.rootline_device_registry import IRRIGATION_ZONE_IDS
 
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from typing import Any, Mapping
 
 
@@ -19,7 +19,8 @@ def project_zone_lifecycle(*, zone_id: str, recommendation: Mapping[str, Any] | 
                            history: Mapping[str, Any] | None = None,
                            execution: Mapping[str, Any] | None = None,
                            eligibility: Mapping[str, Any] | None = None,
-                           evidence_cutoff=None, presentation_at=None) -> dict[str, Any]:
+                           evidence_cutoff=None, presentation_at=None,
+                           operating_date=None) -> dict[str, Any]:
     recommendation = recommendation if isinstance(recommendation, Mapping) else {}
     history = history if isinstance(history, Mapping) else {}
     execution = execution if isinstance(execution, Mapping) else {}
@@ -49,7 +50,8 @@ def project_zone_lifecycle(*, zone_id: str, recommendation: Mapping[str, Any] | 
     parent_next_action = ("ROOTLINE must reconcile the unresolved parent through the existing "
                           "governed recovery path before another run.")
     completed = _completed(events, execution,
-                           allow_historical=not revalidating and not execution)
+                           allow_historical=not revalidating and not execution,
+                           operating_date=operating_date)
     failed = (action in {"contain_zone", "record_ambiguous_shutdown"}
               or execution_state in {"failed", "ambiguous", "contained"})
     from modules.telemetry.rootline_irrigation_job_contract import validate_weather_stopped_execution
@@ -432,16 +434,38 @@ def _aware_timestamp(value):
         return None
 
 
-def _completed(events, execution, *, allow_historical):
+def _completion_matches_day(row, operating_date):
+    """A closed prior programme is history, not today's completed watering.
+
+    Active/claimed/recovery and shutdown exceptions are deliberately not filtered
+    here. A cross-midnight terminal remains attributed to its original plan day.
+    Legacy callers without a selected day retain their non-daily projection.
+    """
+    if operating_date is None:
+        return True
+    try:
+        selected = date.fromisoformat(operating_date).isoformat()
+    except (TypeError, ValueError):
+        return False
+    execution = row.get("command_execution")
+    values = [value.get("operating_date") for value in (row, execution)
+              if isinstance(value, Mapping) and "operating_date" in value]
+    return bool(values) and all(type(value) is str and value == selected for value in values)
+
+
+def _completed(events, execution, *, allow_historical, operating_date=None):
     from modules.telemetry.rootline_command_acceptance import job_completed
-    if execution.get("action") == "record_completed" and job_completed(dict(execution)):
+    if (execution.get("action") == "record_completed" and _completion_matches_day(execution, operating_date)
+            and job_completed(dict(execution))):
         return execution
     if allow_historical:
         command = next((row for row in reversed(events) if row.get("command_job_completed") is True
+            and _completion_matches_day(row, operating_date)
             and job_completed(row.get("command_execution") or {})), None)
         if command:
             return command
     if (execution.get("action") == "record_completed"
+            and _completion_matches_day(execution, operating_date)
             and execution.get("state") == "Completed"
             and execution.get("shutdown_verified") is True
             and execution.get("objective_satisfied") is True):
@@ -450,6 +474,7 @@ def _completed(events, execution, *, allow_historical):
         return None
     return next((row for row in reversed(events)
                  if row.get("qualifies_as_completed_watering") is True
+                 and _completion_matches_day(row, operating_date)
                  and row.get("shutdown_verified") is True), None)
 
 

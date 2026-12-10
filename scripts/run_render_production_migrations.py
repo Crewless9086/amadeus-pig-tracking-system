@@ -127,6 +127,11 @@ ALLOWLIST = (
 ALLOWLIST += (AllowedMigration(charlie_access.MIGRATION_ID, charlie_access.FILENAME, charlie_access.SHA256),)
 ALLOWLIST += (AllowedMigration(charlie_ledger.MIGRATION_ID, charlie_ledger.FILENAME, charlie_ledger.SQL_SHA256),)
 
+# Exact initialized 21-item prefix, then one additive ROOTLINE lookup index.
+ALLOWLIST += (AllowedMigration(accounting_index.ESKOM_MIGRATION_ID,
+    accounting_index.ESKOM_MIGRATION_ID + '.sql',
+    '492174883aa5bf24cea8faee2db9f406c177104402591353a522c88ecf45be7b'),)
+
 # One recorded external migration changed an object already covered by prefix 8.
 # This is a closed transition, not an alternate baseline or a generic drift waiver.
 # The original checkpoint and historical migration execution remain immutable.
@@ -212,6 +217,7 @@ EXPECTED_MIGRATION_LOG_DESCRIPTIONS = {
     accounting_index.PARENT_HISTORY_MIGRATION_ID: accounting_index.PARENT_HISTORY_DESCRIPTION,
     accounting_index.CONTAINMENT_MIGRATION_ID: accounting_index.CONTAINMENT_DESCRIPTION,
     accounting_index.REASSESSMENT_MIGRATION_ID: accounting_index.REASSESSMENT_DESCRIPTION,
+    accounting_index.ESKOM_MIGRATION_ID: accounting_index.ESKOM_DESCRIPTION,
     PURPOSE_MIGRATION.migration_id: (
         "Admit exact-preview HERDMASTER purpose review and correction claims; "
         "no farm facts or delegated permissions are changed."
@@ -2463,6 +2469,10 @@ def _verify_catalog_checkpoint(connection, *, service_id: str | None = None) -> 
     if parent_history_id not in checkpoint_ids and any(item.migration_id == parent_history_id for item in ALLOWLIST):
         manifest = _prior_catalog_without_prepared_restoration(connection, manifest, migration_id=parent_history_id)
         digest = _json_sha256(manifest)
+    eskom_id = accounting_index.ESKOM_MIGRATION_ID
+    if eskom_id not in checkpoint_ids and any(item.migration_id == eskom_id for item in ALLOWLIST):
+        manifest = _prior_catalog_without_prepared_restoration(connection, manifest, migration_id=eskom_id)
+        digest = _json_sha256(manifest)
     transition = None
     if digest != latest[3] or manifest != latest[4]:
         try:
@@ -2883,14 +2893,23 @@ def _prepare_accounting_index(connection, runtime_env, *, service_id):
         baseline_ids = set(baseline["migration_ids"] if baseline else ())
         security_tail = any(item.migration_id == charlie_access.MIGRATION_ID for item in ALLOWLIST)
         ledger_tail = any(item.migration_id == charlie_ledger.MIGRATION_ID for item in ALLOWLIST)
-        if ledger_tail:
+        eskom_tail = selected.migration_id == accounting_index.ESKOM_MIGRATION_ID
+        if eskom_tail:
+            # This successor cannot prepare by batching either permission tail.
+            # The loop below verifies every existing receipt/baseline and postimage.
+            if (len(ALLOWLIST) != 22 or ALLOWLIST[-1] != selected
+                    or ALLOWLIST[-2].migration_id != charlie_ledger.MIGRATION_ID
+                    or ALLOWLIST[-3].migration_id != charlie_access.MIGRATION_ID
+                    or ALLOWLIST[-4].migration_id != accounting_index.REASSESSMENT_MIGRATION_ID):
+                raise RuntimeError("rootline_eskom_requires_exact_receipted_21_prefix")
+        if ledger_tail and not eskom_tail:
             if (ALLOWLIST[-1].migration_id != charlie_ledger.MIGRATION_ID
                     or ALLOWLIST[-2].migration_id != charlie_access.MIGRATION_ID
                     or ALLOWLIST[-3] != selected):
                 raise RuntimeError("charlie_ledger_requires_exact_receipted_security_prefix")
             if not connection.execute("select exists(select 1 from app_private.production_migration_receipts where migration_id=%s and outcome='applied')", (charlie_access.MIGRATION_ID,)).fetchone()[0]:
                 raise RuntimeError("charlie_ledger_requires_exact_receipted_security_prefix")
-        if security_tail:
+        if security_tail and not eskom_tail:
             offset = -2 if ledger_tail else -1
             if ALLOWLIST[offset].migration_id != charlie_access.MIGRATION_ID or ALLOWLIST[offset-1] != selected:
                 raise RuntimeError("charlie_access_requires_exact_receipted_index_prefix")
@@ -2907,10 +2926,10 @@ def _prepare_accounting_index(connection, runtime_env, *, service_id):
             if not exists:
                 # Only this exact security tail may be pending after the entire
                 # ROOTLINE index prefix. It does not grant concurrent DDL authority.
-                if ledger_tail and item.migration_id == charlie_ledger.MIGRATION_ID:
+                if ledger_tail and not eskom_tail and item.migration_id == charlie_ledger.MIGRATION_ID:
                     _verify_migration_log(connection, item.migration_id, required=False)
                     continue
-                if security_tail and not ledger_tail and item.migration_id == charlie_access.MIGRATION_ID:
+                if security_tail and not ledger_tail and not eskom_tail and item.migration_id == charlie_access.MIGRATION_ID:
                     _verify_migration_log(connection, item.migration_id, required=False)
                     continue
                 if item.migration_id != selected.migration_id:
@@ -2963,7 +2982,9 @@ def run(database_url: str, environ: dict[str, str] | None = None) -> dict:
     with psycopg.connect(database_url, connect_timeout=10, autocommit=True) as connection:
         _acquire_migration_lock(connection)
         try:
-            preparation_key = ("reassessment_pending_index_preparation" if any(
+            preparation_key = ("eskom_device_history_index_preparation" if any(
+                item.migration_id == accounting_index.ESKOM_MIGRATION_ID for item in ALLOWLIST) else
+                "reassessment_pending_index_preparation" if any(
                 item.migration_id == accounting_index.REASSESSMENT_MIGRATION_ID for item in ALLOWLIST) else
                 "zone_containment_index_preparation" if any(
                 item.migration_id == accounting_index.CONTAINMENT_MIGRATION_ID for item in ALLOWLIST) else

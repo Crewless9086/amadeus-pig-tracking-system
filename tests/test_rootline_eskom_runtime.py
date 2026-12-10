@@ -264,3 +264,42 @@ def test_off_only_deferral_still_refuses_stale_soc():
     result=run(store,switch,power=power(battery_soc_pct=90,observed_at=(NOW-timedelta(hours=1)).isoformat()),
         allow_new_commands=False,allow_automatic_off=True)
     assert not switch.calls and not store.rows
+
+
+def test_history_timeout_retains_sanitized_cause_and_cannot_reach_readback_or_command():
+    from modules.telemetry.rootline_irrigation_execution_store import RootlineExecutionStoreUnavailable
+    failure = RootlineExecutionStoreUnavailable("load_eskom_events")
+    failure.failure_diagnostics = {"cause_type": "QueryCanceled", "sqlstate": "57014",
+        "message": "PRIVATE SQL AND CONNECTION DETAILS"}
+    def unavailable(action, payload):
+        assert action == "load_eskom_events"
+        raise failure
+    result = run_eskom_cycle(power=power(), configuration=CONFIG, canonical=canonical(),
+        store=unavailable, now=NOW,
+        readback=lambda: pytest.fail("failed history must not reach readback"),
+        dispatch=lambda *_: pytest.fail("failed history must not dispatch"))
+    assert result["status"] == "eskom_evidence_or_persistence_unavailable"
+    assert result["failure_stage"] == "history_load"
+    assert result["current_failure"]["cause_type"] == "QueryCanceled"
+    assert result["current_failure"]["sqlstate"] == "57014"
+    assert result["hardware_commands"] == 0 and result["writes_farm_data"] is False
+    assert result["effects_unknown"] is False and result["blocks_bc"] is False
+    assert "PRIVATE" not in json.dumps(result)
+
+
+@pytest.mark.parametrize("action,stage,commands", [
+    ("claim_eskom_before_command", "claim", 0),
+    ("dispatch_eskom_command_edge", "dispatch", 0),
+    ("record_eskom_completed", "complete", 1),
+])
+def test_persistence_failure_stage_preserves_existing_effect_accounting(action, stage, commands):
+    store, switch = Store(), Switch()
+    store.fail = action
+    result = run(store, switch)
+    assert result["status"] == "eskom_evidence_or_persistence_unavailable"
+    assert result["failure_stage"] == stage
+    assert result["current_failure"] == {"error_type": "RuntimeError"}
+    assert result["hardware_commands"] == commands
+    assert result["effects_unknown"] is (commands > 0)
+    assert result["writes_farm_data"] is (action != "claim_eskom_before_command")
+    assert "synthetic persistence failure" not in json.dumps(result)

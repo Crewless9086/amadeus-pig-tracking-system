@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from modules.telemetry.rootline_device_registry import IRRIGATION_ZONE_IDS
-import hashlib, json
+import hashlib, html, json
 import re
 from datetime import datetime, timezone
 from typing import Any, Callable, Mapping
@@ -16,7 +16,7 @@ from modules.oom_sakkie.rootline_material import (
 )
 
 
-OWNER_PLAN_FINGERPRINT_VERSION = "rootline_owner_plan_semantics.v4"
+OWNER_PLAN_FINGERPRINT_VERSION = "rootline_owner_plan_semantics.v5"
 
 
 def reassess_rootline(*, owner_user_id: str, chat_id: str, trigger: str,
@@ -548,8 +548,18 @@ def _exact_predecessor_binding(delivered, owner_user_id, chat_id, operating_date
 
 def _stable_owner_plan(value):
     lines = []
-    for raw in str(value or "").splitlines():
+    raw_lines = str(value or "").splitlines()
+    # The existing input incident/recovery rail owns these observations. They
+    # remain in the delivered plan text, but do not change the watering plan.
+    # Only the renderer's closed header grammar is neutralized, including for
+    # old immutable packets; unknown prose and all zone/safety text stay material.
+    input_header = bool(raw_lines and raw_lines[0].startswith("<b>🌿 ROOTLINE · "))
+    for raw in raw_lines:
         line = " ".join(raw.split())
+        if re.match(r"(?:•|✅)\s*<b>[ABCE] (?:Camp|Kamp):", line):
+            input_header = False
+        if input_header and _transient_input_header(line):
+            continue
         folded = line.casefold()
         if (folded.startswith("<b>next automatic reassessment")
                 or folded.startswith("<b>volgende outomatiese herbeoordeling")
@@ -560,8 +570,40 @@ def _stable_owner_plan(value):
             line = re.sub(r"\b(around|omtrent)\s+\d{1,2}:\d{2}\b",
                           r"\1 <volatile-clock>", line,
                           flags=re.IGNORECASE)
-        lines.append(line)
+        if line or (lines and lines[-1]):
+            lines.append(line)
     return "\n".join(lines).strip()
+
+
+def _transient_input_header(line):
+    """Recognize only complete sentences emitted by input_health_text/credit."""
+    if not line:
+        return False
+    from modules.telemetry.weather_service import FORECAST_ATTRIBUTION
+    providers = "(?:" + "|".join(re.escape(item[0]) for item in FORECAST_ATTRIBUTION.values()) + ")"
+    day = r"(?:[0-3][0-9] [A-Z][a-z]{2}|unknown date|onbekende datum)"
+    # Links are display attribution, never authority. Unknown linked names do
+    # not match the closed provider names below and therefore remain material.
+    plain = html.unescape(re.sub(r'<a href="https://[^"<>]+">([^<>]+)</a>', r"\1", line))
+    sentences = (
+        r"The latest weather, power and forecast inputs could not be verified\.",
+        r"Current local weather readings are unavailable\.",
+        r"Current battery, solar and grid conditions are unavailable\.",
+        rf"The forecast for {day} is available from (?:the backup source|{providers} \(backup\))\.",
+        rf"The nightly forecast acquisition for {day} failed; older data is not fresh\.",
+        rf"The nightly forecast for {day} is (?:unconfirmed|still being acquired)\.",
+        rf"Forecast by {providers}\.",
+        r"Die jongste weer-, krag- en voorspellingslesings kon nie bevestig word nie\.",
+        r"Huidige plaasweerlesings is nie beskikbaar nie\.",
+        r"Huidige battery-, sonkrag- en netwerktoestande is nie beskikbaar nie\.",
+        rf"Die voorspelling vir {day} is deur (?:die rugsteunbron|{providers} \(rugsteun\)) beskikbaar\.",
+        rf"Die nagtelike voorspellingsverkryging vir {day} het misluk; ou data is nie vars nie\.",
+        rf"Die nagtelike voorspelling vir {day} is nog onbevestig\.",
+        rf"Die nagtelike voorspelling vir {day} word nog verkry\.",
+        rf"Weervoorspelling deur {providers}\.",
+    )
+    sentence = "(?:" + "|".join(sentences) + ")"
+    return re.fullmatch(sentence + r"(?:\s+" + sentence + r")*", plain) is not None
 
 
 def _owner_plan_fingerprint(value, reassessment=None, execution_exceptions=None):
