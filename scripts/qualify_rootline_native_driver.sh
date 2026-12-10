@@ -52,7 +52,8 @@ files = ['tests/test_rootline_no_send_preparation_postgres.py',
          'tests/test_rootline_lifecycle_day_binding.py',
          'tests/test_rootline_auxiliary_closed_interruption.py',
          'tests/test_rootline_owner_injection_programme.py',
-         'tests/test_rootline_borehole_ac_backup.py']
+         'tests/test_rootline_borehole_ac_backup.py',
+         'tests/test_rootline_home_assistant.py']
 sources = files + ['scripts/qualify_rootline_native_driver.sh',
   'tests/test_rootline_water_energy_plan.py',
   'tests/test_rootline_specialist_result.py',
