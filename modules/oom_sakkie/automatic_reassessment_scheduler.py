@@ -34,7 +34,8 @@ def safe_daily_plan_diagnostics(result):
             "saved_daily_program_missing_new_starts_held",
             "scheduled_reassessment_evidence_unavailable",
             "scheduled_reassessment_evidence_cutoff_unproven",
-            "scheduled_reassessment_evidence_after_cutoff"},
+            "scheduled_reassessment_evidence_after_cutoff",
+            "reporting_preparation_not_admitted"},
         "daily_plan_error_type": {"RootlineCycleDeadlineExceeded", "RootlineReadGroupDeadlineExceeded", "TimeoutError",
             "RuntimeError", "ValueError", "TypeError", "ConnectionError", "OperationalError"},
     }
@@ -118,7 +119,12 @@ def report_recovery_source(value, *, now=None, target_due=None):
     if (not isinstance(value, Mapping) or value.get("specialist") != "ROOTLINE"
             or value.get("scheduler_identity") != SCHEDULER_IDENTITY
             or value.get("status") != "contained" or value.get("report_work_due") is not True
-            or value.get("report_recovery") or value.get("daily_plan_stage") != "evidence_load"
+            or value.get("report_recovery")
+            or not (value.get("daily_plan_stage") == "evidence_load" or (
+                value.get("daily_plan_stage") == "not_started"
+                and value.get("daily_plan_status") == "reporting_preparation_not_admitted"
+                and value.get("daily_plan_error_type") == "RootlineCycleDeadlineExceeded"
+                and value.get("report_effects_unknown") is False))
             or value.get("daily_plan_error_type") not in {
                 "RootlineCycleDeadlineExceeded", "RootlineReadGroupDeadlineExceeded"}
             or value.get("terminal_outcome") not in {

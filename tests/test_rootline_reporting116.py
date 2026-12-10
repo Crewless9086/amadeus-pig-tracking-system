@@ -248,3 +248,177 @@ def test116_zero_send_equivalence_does_not_override_unproven_or_changed_binding(
     assert out["status"] != "rootline_reassessment_unchanged"
     assert out["telegram_sends"] == out["hardware_commands"] == 0 and len(sent) == 1
     assert all(rows[key] == row for key, row in before.items())
+
+
+"""Private full gateway/recovery/family composition; synthetic stores and measured timings."""
+from copy import deepcopy
+from datetime import timedelta
+import time
+import pytest
+from modules.oom_sakkie import automatic_reassessment_scheduler as scheduler
+from tests.test_rootline_report_recovery import record, Memory
+from tests.test_rootline_active_supervision import reports
+
+@pytest.mark.parametrize('changes', [
+    {'daily_plan_status':'other'}, {'daily_plan_stage':'evidence_load','daily_plan_error_type':'ValueError'},
+    {'daily_plan_error_type':'RootlineReadGroupDeadlineExceeded'}, {'report_effects_unknown':True},
+    {'report_effects_unknown':0}, {'report_effects_unknown':None}, {'daily_plan_stage':'receipt_readback'},
+    {'report_recovery':{'mode':'idle_report_recovery'}}, {'invocation_receipt':'wrong'},
+    {'report_work_due':False}])
+def test_no_work_recovery_rejects_unproven_variants(changes):
+    from tests.test_rootline_report_recovery import NOW
+    value=record(NOW-timedelta(minutes=1),daily_plan_stage='not_started',
+        daily_plan_status='reporting_preparation_not_admitted',daily_plan_error_type='RootlineCycleDeadlineExceeded',
+        report_effects_unknown=False,**{})
+    value.update(changes)
+    assert scheduler.report_recovery_source(value,now=NOW,target_due=NOW) is None
+
+def test_no_work_keeps_atomic_one_recovery_then_normal_admission():
+    from tests.test_rootline_report_recovery import NOW,invoke
+    prior=record(NOW-timedelta(minutes=1),daily_plan_stage='not_started',
+        daily_plan_status='reporting_preparation_not_admitted',daily_plan_error_type='RootlineCycleDeadlineExceeded',
+        report_effects_unknown=False)
+    memory=Memory(prior);calls=[]
+    invoke(memory,NOW,lambda:calls.append('normal') or {'success':True},lambda:calls.append('recovery') or {'success':False})
+    invoke(memory,NOW+timedelta(minutes=1),lambda:calls.append('normal') or {'success':True},lambda:pytest.fail('no recovery-of-recovery'))
+    invoke(memory,NOW,lambda:pytest.fail('no replay'),lambda:pytest.fail('no replay'))
+    assert calls==['recovery','normal'] and len(memory.consumed)==1
+
+# Exact measured managed-control profiles; values are seconds, no production identities.
+PROFILES=[(68.302,12.005,9.258,12.779,14.659,3.844),
+          (66.941,12.243,9.136,13.072,14.879,3.855),
+          (77.835,15.061,9.102,13.775,14.953,4.076),
+          (68.616,11.995,9.338,13.178,14.681,3.907)]
+
+@pytest.mark.parametrize('profile',PROFILES)
+@pytest.mark.parametrize('mandatory_write',[False,True])
+@pytest.mark.parametrize('claim_failure',[False,True])
+def test_full_normal_profile_honest_carryover_real_cas_family_and_next_normal(
+        monkeypatch,reports,profile,mandatory_write,claim_failure):
+    from modules.oom_sakkie import telegram_gateway as gateway, automatic_reassessment_store as schedules_module
+    from modules.oom_sakkie import rootline_operational_adapter as adapter, bounded_postgres_read as bounded
+    from modules.telemetry import rootline_cycle_budget as budget,rootline_specialist_result as specialist
+    from modules.telemetry import rootline_water_energy_plan as plans,rootline_managed_devices_runtime as managed
+    from modules.telemetry import rootline_controller_availability as availability,rootline_owner_controls as controls
+    from modules.oom_sakkie.family_message_lifecycle import deliver_family_result,PROVIDER_DELIVERY_RESERVE_SECONDS,ROOTLINE_CLAIM_RESERVE_SECONDS
+    from tests.test_oom_sakkie_family_message_lifecycle import Memory as DeliveryMemory
+    from tests.test_oom_sakkie_rootline_reassessment_delivery import memory_store
+    from tests.test_rootline_water_energy_plan import MemoryProgrammeDB,daily_program_facts
+    from tests.test_rootline_active_supervision import ENV,HEADERS,payload
+    from tests.test_rootline_borehole_observation_bookmark import Case,NOW
+    from tests.test_rootline_borehole_external_off import reported
+    elapsed=[0.0];epoch=[0];events=[];loader_calls=[];admissions=[];passes=[]
+    monkeypatch.setattr(time,'monotonic',lambda:elapsed[0])
+    def clock():return NOW+timedelta(minutes=epoch[0],seconds=elapsed[0])
+    def spend(label,seconds,check=True):
+        elapsed[0]+=seconds;events.append((epoch[0],label,elapsed[0]))
+        if check:budget.remaining_seconds()
+    facts=daily_program_facts(NOW);owner=controls.project_owner_controls([],now=NOW)
+    owner['devices']['camp_a'].update(mode='paused',reason='Synthetic owner paused A',scope='today');facts['owner_controls']=owner
+    db=MemoryProgrammeDB();saved=plans.build_daily_program(facts,NOW.date().isoformat(),now=NOW-timedelta(minutes=30))
+    saved['generation']=1;db.plans[saved['operating_date']]=deepcopy(saved)
+    native=db.connect
+    def connect(**kwargs):
+        c=native();original=c.cursor
+        def cursor():
+            v=original();execute=v.execute
+            def query(sql,params=None):
+                if sql.strip()=='select 1':c.rows=[(1,)];return
+                if 'where i.operating_date=%s' in sql and len(params)==2:params=(params[-1],)
+                return execute(sql,params)
+            v.execute=query;return v
+        c.cursor=cursor;return c
+    monkeypatch.setattr(bounded,'connect_bounded_rootline_postgres',connect)
+    monkeypatch.setattr(bounded,'connect_bounded_read',connect)
+    monkeypatch.setenv('DATABASE_URL','synthetic-report-admission')
+    def evidence(**kwargs):
+        loader_calls.append(epoch[0]);assert kwargs['evidence_cutoff']==NOW+timedelta(minutes=epoch[0])
+        spend('canonical evidence',6.844)
+        kwargs['_reporting_results'].update(presentation_provider_availability={'status':'unknown','scopes':[]},presentation_input_health={'inputs':{}})
+        return deepcopy(facts),NOW.date().isoformat(),kwargs['now']
+    monkeypatch.setattr(specialist,'read_current_water_energy_evidence',evidence)
+    monkeypatch.setattr(adapter,'recover_pending_manager_rootline_observation',lambda **kw:spend('manager recovery',1.078) or {'success':True})
+    monkeypatch.setattr(plans,'ensure_due_daily_program',lambda **kw:spend('due programme',2.4) or ({'success':True,'status':'ready'},200))
+    monkeypatch.setattr(availability,'notify_controller_availability',lambda **kw:{'success':True,'status':'controller_availability_notifications_observed','telegram_sends':0})
+    schedules=Memory(record(NOW-timedelta(minutes=1)));schedules.rows={}
+    monkeypatch.setattr(schedules_module,'automatic_reassessment_store',schedules)
+    _,state=memory_store();delivery=DeliveryMemory();case=Case()
+    original_read=case.transport.read_output_state
+    def provider_read(**kw):
+        spend('owned borehole provider observation',5.3,False)
+        case.transport.report=reported(now=clock(),state='ON');return original_read(**kw)
+    case.transport.read_output_state=provider_read
+    def short(**kwargs):spend('owned short supervision',2.5,False);return {'success':True,'status':'no_owned_short_injector','auxiliary_inventory_empty':True}
+    def active(**kwargs):
+        spend('mandatory active supervision',2.4,False)
+        return {'success':True,'status':'no_active_irrigation','active_execution_found':False,'writes_farm_data':mandatory_write}
+    def admission(**kwargs):
+        admissions.append(epoch[0]);spend('ordinary irrigation admission',profile[4]);return {'success':True,'status':'durable_parent_job_deferred','hardware_commands':0,'writes_farm_data':False}
+    def managed_cycle(**kwargs):
+        start=elapsed[0];full=kwargs['allow_new_starts'];n=3 if full else 1
+        target,inventory,facts_cost,conditions,_,preparation=profile if full else (25.904,4.051,3.803,4.434,0,0)
+        original_store=case.store
+        def store(action,body):
+            if action in {'load_active_auxiliaries','load_active_borehole'}:spend('fresh '+action,inventory/(2*n),False)
+            return original_store(action,body)
+        def energy():
+            spend('fresh borehole energy/protection bundle',facts_cost/n,False)
+            return {'continuous_borehole_fresh':True,'continuous_borehole_eligible':True,'borehole_fresh':True,'borehole_eligible':True}
+        def condition(**kw):spend('fresh condition assessment',conditions/n,False);passes.append((epoch[0],'condition'));return {'success':True,'stop_required':False}
+        def factory(**kw):spend('optional managed preparation',preparation);return {'irrigation_auxiliary_tasks':[]}
+        result=managed.run_rootline_managed_device_cycle(evidence={},store=store,transport=case.transport,
+            environ=kwargs['environ'],canonical_loader=lambda key:None,now=clock(),clock=clock,
+            energy_reader=energy,borehole_safety_reader=lambda:{'safe':True},borehole_conditions_reader=condition,
+            after_safety=kwargs.get('after_safety'),evidence_factory=factory if full else None,
+            allow_new_starts=full,allow_borehole_starts=False,refresh_after_safety=kwargs['refresh_after_safety'])
+        # Residual includes existing grid/readback and unlabelled setup, preserving measured inclusive total.
+        residual=target-(elapsed[0]-start);assert residual>=-0.001,(target,elapsed[0]-start,events)
+        spend('grid and remaining managed overhead',max(0,residual),False)
+        return {**result,'eskom':{'success':True,'status':'eskom_current_state_retained','hardware_commands':0}}
+    original_store=delivery.store
+    def family_store(action,identity,body):
+        result=original_store(action,identity,body)
+        if claim_failure and action=='record' and body.get('state')=='delivery_attempted':return None
+        return result
+    def sender(chat,text,*,deadline_monotonic):
+        assert deadline_monotonic==140 and budget.remaining_seconds()>=PROVIDER_DELIVERY_RESERVE_SECONDS
+        events.append((epoch[0],'actual synthetic provider send',elapsed[0]));spend('provider response',2);return delivery.send(chat,text)
+    def deliver(parsed,result,**kwargs):return deliver_family_result(parsed,result,event_store=family_store,sender=sender,**kwargs)
+    def run(minute):
+        epoch[0]=minute;elapsed[0]=0;at=NOW+timedelta(minutes=minute)
+        return gateway.handle_rootline_reassessment_trigger(payload(trigger_id='SYNTHETIC-NORMAL-'+str(minute),due_at=at.isoformat(),trigger_timestamp=at.isoformat(),evidence_cutoff=at.isoformat()),HEADERS,
+            {**ENV,'DATABASE_URL':'synthetic-report-admission','ROOTLINE_BOREHOLE_ENABLED':'true','ROOTLINE_FERTILIZER_MIXING_ENABLED':'true','ROOTLINE_FERTILIZER_INJECTION_ENABLED':'true','ROOTLINE_INPUT_HEALTH_ENABLED':'false'},
+            scheduler_now=at,supervision_clock=clock,schedule_store=None,state_store=state,active_supervision_cycle=active,
+            short_auxiliary_supervision_cycle=short,managed_device_cycle=managed_cycle,execution_cycle=admission,family_delivery=deliver,
+            equipment_notification_cycle=lambda **kw:{'success':True,'status':'observed','telegram_sends':0})
+    first,_=run(0)
+    assert first['daily_plan_stage']=='not_started' and first['daily_plan_status']=='reporting_preparation_not_admitted',first
+    assert first['report_effects_unknown'] is False and first['writes_farm_data'] is mandatory_write
+    assert loader_calls==[] and db.appends==0 and not delivery.sent and admissions==[0]
+    assert len([x for x in passes if x[0]==0])==3
+    latest=schedules('load_latest_outcome','ROOTLINE',None)
+    assert scheduler.report_recovery_source(latest,now=NOW+timedelta(minutes=1),target_due=NOW+timedelta(minutes=1))
+    second,status=run(1)
+    assert second['idle_report_recovery_eligible'] is True and admissions==[0]
+    assert loader_calls==[1] and db.appends==1,(second,events)
+    assert second.get('report_effects_unknown') is not True
+    assert schedules('load_latest_outcome','ROOTLINE',None)['report_effects_unknown'] is False
+    assert len([x for x in passes if x[0]==1])==1
+    assert elapsed[0]<140 and budget.CYCLE_WORK_SECONDS==140 and budget.REPORT_MINIMUM_SECONDS==25
+    assert PROVIDER_DELIVERY_RESERVE_SECONDS==30 and ROOTLINE_CLAIM_RESERVE_SECONDS==10
+    if claim_failure:
+        assert not delivery.sent and second['plan_delivery_underlying_status']=='family_message_delivery_ambiguous',second
+    else:
+        assert status==200 and second['plan_delivery_status']=='delivered_current_irrigation_plan',second
+        assert len(delivery.sent)==1
+    sent=len(delivery.sent);third,_=run(2)
+    assert admissions==[0,2] and not third.get('report_recovery') and len(schedules.consumed)==1
+    assert len(delivery.sent)==sent and not case.transport.commands
+    # Existing same-bucket delivery-only recovery may revalidate fresh reporting
+    # evidence. This first replay can commit the not-yet-started current bucket's
+    # distinct cutoff revision; repeating that SAME cutoff must not repeat its CAS.
+    replay,_=run(2)
+    assert admissions==[0,2] and loader_calls==[1,2] and db.appends==2 and len(delivery.sent)==sent
+    replay_again,_=run(2)
+    assert admissions==[0,2] and loader_calls==[1,2,2] and db.appends==2 and len(delivery.sent)==sent
+    assert len(schedules.consumed)==1
