@@ -857,6 +857,14 @@ def test_closed_unknown_requires_every_unique_ordered_canonical_edge(action,defe
     elif defect=='duplicate':rows.append(deepcopy(selected))
     elif defect=='forged':selected['event_id']='FORGED'
     else:rows.remove(selected);rows.insert(0,selected) if action!='claim_auxiliary_before_on' else rows.append(selected)
+    if action=='record_auxiliary_on_outcome' and defect=='missing':
+        # Consumed dispatch may outlive an interrupted ON-outcome writer. Only
+        # full final-OFF closure makes its conservative exposure chargeable.
+        assert mixer.closed_unknown_interrupted_session(rows,now=NOW) is not None
+        result=mixer.project_mixer_sessions(rows,now=NOW)
+        assert result['session_history_valid'] and result['command_accounted_microseconds']==0
+        assert result['session_reserved_microseconds']==362_000_000
+        return
     assert mixer.closed_unknown_interrupted_session(rows,now=NOW) is None
     result=mixer.project_mixer_sessions(rows,now=NOW)
     assert not result['session_history_valid'] and result['mixer_session'] is None
@@ -988,6 +996,78 @@ def test_closed_unknown_remaining_ceiling_is_not_accepted_shortfall_or_full_prog
     assert mixer.DAY_CAP-after['session_reserved_microseconds']==895_389
     assert after['mixer_session'] is None  # fraction cannot become a new ON
     assert after['physical_outcome']=='Unknown'
+
+
+def missing_on_chain(**kwargs):
+    return [r for r in unknown_chain(**kwargs) if r['action']!='record_auxiliary_on_outcome']
+
+
+def test_consumed_dispatch_without_on_outcome_closes_exposure_not_mixing_or_refund():
+    at=datetime.fromisoformat('2026-12-09T00:00:42.829015+02:00')
+    rows=missing_on_chain(at=at,duration=600,exposure=10_167.183587,
+        attempts=34,earlier_outcomes=True,session=mixer.initial_session(at))
+    rows.insert(0,event('record_auxiliary_eligibility',{'execution_id':rows[0]['execution_id'],'eligible':True}))
+    original=deepcopy(rows)
+    assert len(rows)==73
+    now=at+timedelta(hours=10)
+    closed=mixer.closed_unknown_interrupted_session(rows,now=now)
+    assert closed['uncertain_microseconds']==10_167_183_587
+    assert ca.duty_closed(closed['terminal'])
+    assert mixer.closed_no_send_command_session(rows,now=now) is None
+    result=mixer.project_mixer_sessions(rows,now=now)
+    assert result['session_history_valid'] and result['session_count']==1
+    assert result['session_reserved_microseconds']==10_167_183_587
+    assert result['command_accounted_microseconds']==result['known_residual_microseconds']==0
+    assert result['mixer_session'] is None
+    next_day=mixer.project_mixer_sessions(rows,now=now+timedelta(days=1))
+    assert next_day['session_history_valid'] and next_day['session_count']==0
+    assert next_day['session_reserved_microseconds']==next_day['command_accounted_microseconds']==0
+    assert next_day['mixer_session']['maximum_duration_seconds']==600
+    assert next_day['mixer_session']['kind']=='reservation'
+    assert rows==original
+
+
+@pytest.mark.parametrize('defect',['missing_dispatch','duplicate_dispatch','dispatch_after_off',
+    'changed_dispatch','missing_final_off','unconfirmed_off','foreign_off','retained_off',
+    'missing_terminal','duplicate_terminal','terminal_credit','numeric_closure','active',
+    'hidden_on_receipt','hidden_on_outcome','manual','missing_barrier','extra_barrier',
+    'outcome_before_barrier','future_off','terminal_hash','duplicate_on'])
+def test_missing_on_closure_requires_complete_unambiguous_off_and_exact_consumed_history(defect):
+    rows=missing_on_chain(duration=600,exposure=700,attempts=3,earlier_outcomes=True)
+    claim=rows[0];terminal=rows[-1]
+    barriers=[r for r in rows if r['action']=='claim_auxiliary_off_attempt']
+    final=next(r for r in rows if r['action']=='record_auxiliary_off_outcome' and r['attempt']==3)
+    if defect=='missing_dispatch':rows.pop(1)
+    elif defect=='duplicate_dispatch':rows.insert(2,deepcopy(rows[1]))
+    elif defect=='dispatch_after_off':rows.append(rows.pop(1))
+    elif defect=='changed_dispatch':rows[1]['maximum_duration_seconds']=599
+    elif defect=='missing_final_off':rows.remove(final)
+    elif defect=='unconfirmed_off':final['outcome'].pop('controller_acceptance')
+    elif defect=='foreign_off':final['outcome']['device_id']='OTHER'
+    elif defect=='retained_off':final['outcome']['controller_acceptance']['retained']=True
+    elif defect=='missing_terminal':rows.remove(terminal)
+    elif defect=='duplicate_terminal':rows.append(deepcopy(terminal))
+    elif defect=='terminal_credit':terminal['command_accounted_mixing_seconds']=600
+    elif defect=='numeric_closure':terminal['command_duty_closed']=1
+    elif defect=='active':rows.insert(2,event('mark_auxiliary_active',{**mixer._body(claim),'state':'Active'}))
+    elif defect=='hidden_on_receipt':claim['command_on_receipt']={'accepted_unambiguous':True}
+    elif defect=='hidden_on_outcome':claim['on_outcome']={'accepted_unambiguous':True}
+    elif defect=='manual':claim['manual_off_active']=True
+    elif defect=='missing_barrier':rows.remove(barriers[1])
+    elif defect=='extra_barrier':rows.append(event('claim_auxiliary_off_attempt',{**mixer._body(barriers[-1]),'attempt':4}))
+    elif defect=='outcome_before_barrier':rows.remove(final);rows.insert(2,final)
+    elif defect=='future_off':final['outcome']['accepted_at']=(NOW+timedelta(days=1)).isoformat()
+    elif defect=='terminal_hash':terminal['event_id']='FORGED'
+    elif defect=='duplicate_on':
+        on=unknown_chain()[2]
+        rows[2:2]=[on,deepcopy(on)]
+    if defect!='terminal_hash':rows=rehash_unknown(rows)
+    original=deepcopy(rows)
+    assert mixer.closed_unknown_interrupted_session(rows,now=NOW) is None
+    result=mixer.project_mixer_sessions(rows,now=NOW)
+    assert not result['session_history_valid'] and result['mixer_session'] is None
+    assert result['command_accounted_microseconds']==result['known_residual_microseconds']==0
+    assert rows==original
 
 
 def closed_unknown_containment(rows,monkeypatch,*,holds=None,device=mixer.DEVICE):

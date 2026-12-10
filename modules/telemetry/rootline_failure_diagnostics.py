@@ -127,7 +127,7 @@ _REASONS = frozenset({
 })
 _ACTIONS = frozenset({"load_current_water_energy_evidence", "load_canonical_irrigation_history",
     "load_active", "load_job_events", "load_zone_containment", "load_eligibility",
-    "load_active_auxiliaries", "load_active_borehole", "record_eligibility", "claim_before_on"})
+    "load_active_auxiliaries", "load_active_borehole", "load_eskom_events", "record_eligibility", "claim_before_on"})
 _RECORDER_STATUSES = frozenset({"database_url_not_configured", "psycopg_dependency_missing",
     "sam_live_stock_review_event_write_failed"})
 

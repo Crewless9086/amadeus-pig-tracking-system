@@ -7,7 +7,13 @@ from scripts import charlie_admin_ledger_contract as ledger
 from tests import test_charlie_mission_access_migration_rail as security
 for name,obj in vars(security).items():
  if hasattr(obj,'_fixture_function_marker') or hasattr(obj,'_pytestfixturefunction'):globals()[name]=obj
-ALL=rail.ALLOWLIST
+ALL=rail.ALLOWLIST[:next(i+1 for i,item in enumerate(rail.ALLOWLIST) if item.migration_id==ledger.MIGRATION_ID)]
+
+@pytest.fixture(autouse=True)
+def closed_ledger_profile(request):
+ if request.module.__name__==__name__:
+  with patch.object(rail,"ALLOWLIST",ALL):yield
+ else:yield
 @pytest.fixture(autouse=True)
 def clear_new_disposable_relation():
  if not security.legacy.DATABASE_URL:pytest.skip('Explicit disposable migration database is not configured in this non-PG job')

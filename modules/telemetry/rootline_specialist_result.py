@@ -78,7 +78,8 @@ def build_rootline_specialist_result(
     owner_questions = _owner_questions(plan, evidence, recommendations)
     overall = _overall_status(recommendations)
     cutoff = _evidence_cutoff(plan, generated_at)
-    irrigation_lifecycle = _irrigation_lifecycle(recommendations, evidence.get("irrigation_history"), generated_at)
+    irrigation_lifecycle = _irrigation_lifecycle(recommendations, evidence.get("irrigation_history"), generated_at,
+        operating_date=selected_date)
     identity_material = {
         "contract": CONTRACT_VERSION,
         "operating_date": selected_date,
@@ -131,7 +132,7 @@ def build_rootline_specialist_result(
     return result
 
 
-def _irrigation_lifecycle(recommendations, irrigation_history, now=None):
+def _irrigation_lifecycle(recommendations, irrigation_history, now=None, *, operating_date=None):
     histories = ((irrigation_history or {}).get("zones") or {}
                  if isinstance(irrigation_history, dict) else {})
     indexed = {str(row.get("subject") or ""): row for row in recommendations
@@ -139,7 +140,8 @@ def _irrigation_lifecycle(recommendations, irrigation_history, now=None):
     return {zone: project_zone_lifecycle(zone_id=zone,
         recommendation=indexed.get(zone), history=histories.get(zone),
         execution=(histories.get(zone) or {}).get("latest_execution"),
-        evidence_cutoff=(irrigation_history or {}).get("snapshot_cutoff"), presentation_at=now)
+        evidence_cutoff=(irrigation_history or {}).get("snapshot_cutoff"), presentation_at=now,
+        operating_date=operating_date)
         for zone in IRRIGATION_ZONE_IDS}
 
 
@@ -467,7 +469,8 @@ def project_water_energy_plan(plan, now=None):
 
 def _project_existing_plan(plan, now):
     recommendations = _recommendations_from_tasks(plan.get("candidate_tasks", []))
-    irrigation_lifecycle = _irrigation_lifecycle(recommendations, plan.get("recent_irrigation_history"), now)
+    irrigation_lifecycle = _irrigation_lifecycle(recommendations, plan.get("recent_irrigation_history"), now,
+        operating_date=plan.get("operating_date"))
     generation = plan.get("evidence_generation") or UNAVAILABLE
     exceptions = _lifecycle_exceptions(irrigation_lifecycle)
     if exceptions:

@@ -46,7 +46,12 @@ files = ['tests/test_rootline_no_send_preparation_postgres.py',
          'tests/test_rootline_conditions_native_postgres.py',
          'tests/test_rootline_reporting_session.py',
          'tests/test_rootline_reporting_cutoff.py',
-         'tests/test_rootline_reporting_overlap.py']
+         'tests/test_rootline_reporting_overlap.py',
+         'tests/test_rootline_eskom_runtime.py',
+         'tests/test_rootline_reporting116.py',
+         'tests/test_rootline_lifecycle_day_binding.py',
+         'tests/test_rootline_auxiliary_closed_interruption.py',
+         'tests/test_rootline_owner_injection_programme.py']
 sources = files + ['scripts/qualify_rootline_native_driver.sh',
   'tests/test_rootline_water_energy_plan.py',
   'tests/test_rootline_specialist_result.py',
@@ -64,6 +69,15 @@ sources = files + ['scripts/qualify_rootline_native_driver.sh',
     'rootline_ewelink_oauth_store','rootline_ewelink_readback',
     'rootline_ewelink_request_budget','rootline_ifttt_transport',
     'rootline_irrigation_coordinator','rootline_irrigation_execution_store')]]
+# Exact focused control/reporting implementation is pinned for both driver tuples.
+sources += ['modules/telemetry/'+name+'.py' for name in (
+  'rootline_command_acceptance','rootline_eskom_runtime','rootline_mixer_reservations',
+  'rootline_irrigation_lifecycle','rootline_owner_status','rootline_failure_diagnostics','power_service')]
+sources += ['tests/test_rootline_mixer_reservations.py']
+sources += ['modules/oom_sakkie/automatic_reassessment_scheduler.py',
+  'modules/oom_sakkie/rootline_reassessment_lifecycle.py',
+  'scripts/rootline_accounting_index.py', 'scripts/run_render_production_migrations.py',
+  'supabase/migrations/20261210084036_rootline_eskom_device_history_index.sql']
 sources += ['supabase/migrations/'+name for name in (
   '202605210001_foundation_migration_log.sql',
   '202605210005_create_telemetry_power_tables.sql',

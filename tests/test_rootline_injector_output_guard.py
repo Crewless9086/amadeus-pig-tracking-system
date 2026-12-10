@@ -43,7 +43,9 @@ def test_actual_readback_normalizer_and_transport_preserve_all_provider_outputs(
     from tests.test_rootline_ewelink_readback import provider, Store, env, NOW as at
     from modules.telemetry.rootline_ewelink_readback import read_current_device
     request, calls = provider()
+    requests = []
     def fake_request(method, url, **kwargs):
+        requests.append((method, url, deepcopy(kwargs.get("body"))))
         value = request(method, url, **kwargs)
         if "thingList" in value:
             for row in value["thingList"][0]["itemData"]["params"]["switches"]:
@@ -54,7 +56,9 @@ def test_actual_readback_normalizer_and_transport_preserve_all_provider_outputs(
         readback=lambda **_: snapshot).read_output_state(device_id=LEFT, channel=selected)
     assert verified(output, channel=selected, now=at) is expected
     assert output["irrigation_output_evidence"]["channels"] == snapshot["channels"]
-    assert len(calls) == 3 and all(method == "GET" for method, _ in calls)
+    assert calls == [("POST", "/v2/device/thing")]
+    assert requests == [("POST", "https://eu-apia.coolkit.cc/v2/device/thing",
+        {"thingList": [{"itemType": 1, "id": LEFT}]})]
 
 
 BAD = ["both_bc", "a_on", "e_on", "unknown", "missing", "duplicate", "extra",

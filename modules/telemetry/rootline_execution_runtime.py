@@ -1664,7 +1664,8 @@ def _planning_observation(initial, owner, chat, next_due):
                 history=histories.get(zone),
                 execution=(histories.get(zone) or {}).get("latest_execution"),
                 eligibility=artifact if artifact.get("zone_id") == zone else {},
-                evidence_cutoff=history.get("snapshot_cutoff"))})
+                evidence_cutoff=history.get("snapshot_cutoff"),
+                operating_date=operating_date)})
     material = {"operating_date": operating_date, "generation": generation,
                 "evidence_cutoff": cutoff, "zones": zones}
     digest = _digest(material)
