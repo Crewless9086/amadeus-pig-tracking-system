@@ -42,10 +42,14 @@ async def async_setup(hass, config):
     receiver = Receiver(state, store,
         lambda coroutine: hass.async_create_background_task(coroutine, DOMAIN + ":receive"),
         discovery=EndpointDiscovery(shared))
+    transport = None
+    if private.get("command_transport") == "sonoff_cloud":
+        from .sonoff import SonoffTransport
+        transport = SonoffTransport(hass, receiver)
     try:
         commands = VerifiedStore(Store(hass, 1, DOMAIN + "_commands", private=True, atomic_writes=True),
             hass.async_add_executor_job)
-        command_adapter = CommandAdapter(receiver, commands, await commands.async_load())
+        command_adapter = CommandAdapter(receiver, commands, await commands.async_load(), transport=transport)
     except Exception:
         command_adapter = None
     reported_adapter = None
@@ -63,11 +67,13 @@ async def async_setup(hass, config):
     # None deliberately avoids RecordManager's cached-record seed path.
     shared.async_add_listener(listener, None)
     hass.data[DOMAIN] = {"receiver": receiver, "listener": listener, "zeroconf": shared,
-        "command_adapter": command_adapter, "reported_adapter": reported_adapter}
+        "command_adapter": command_adapter, "reported_adapter": reported_adapter, "transport": transport}
 
     async def stop(_event):
         listener.closed = True
         shared.async_remove_listener(listener)
+        if transport is not None:
+            transport.close()
         await receiver.stop()
     hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, stop)
     websocket_api.async_register_command(hass, snapshot)
@@ -98,10 +104,13 @@ async def snapshot(hass, connection, message):
     if receiver is None:
         return
     try:
-        result = receiver.state.snapshot(message["device_id"])
+        transport = hass.data[DOMAIN].get("transport")
+        result = transport.snapshot(message["device_id"]) if transport is not None else receiver.state.snapshot(message["device_id"])
         adapter = hass.data[DOMAIN]["command_adapter"]
         result["command_capability"] = {"contract_version": "rootline_controller_command.v1",
-            "available": adapter is not None and not adapter.failed, "physical_state_proof": False}
+            "available": adapter is not None and not adapter.failed
+                and (transport is None or result["command_capability"]["available"]),
+            "transport": "sonoff_cloud" if transport is not None else "sonoff_lan", "physical_state_proof": False}
         reported = hass.data[DOMAIN].get("reported_adapter")
         result["reported_command_capability"] = {"contract_version": "rootline_ha_reported_command.v1",
             "available": reported is not None and not reported.failed and adapter is not None and not adapter.failed,
@@ -141,8 +150,10 @@ async def query(hass, connection, message):
     if receiver is None:
         return
     try:
-        status = await receiver.query(message["device_id"], async_get_clientsession(hass))
-        result = receiver.state.snapshot(message["device_id"])
+        transport = hass.data[DOMAIN].get("transport")
+        status = (await transport.query(message["device_id"]) if transport is not None
+                  else await receiver.query(message["device_id"], async_get_clientsession(hass)))
+        result = transport.snapshot(message["device_id"]) if transport is not None else receiver.state.snapshot(message["device_id"])
         result["query_status"] = status
         result["controller_availability"] = receiver.availability.get(message["device_id"], {"state": "unknown"})
     except InvalidObservation:
@@ -165,7 +176,9 @@ async def command(hass, connection, message):
             raise InvalidObservation("command_adapter_unavailable")
         request = {key: message[key] for key in
             ("device_id", "channel", "state", "attempt_id", "issued_at", "expires_at")}
-        result = await hass.data[DOMAIN]["command_adapter"].command(request, async_get_clientsession(hass))
+        runtime = hass.data[DOMAIN]
+        result = await runtime["command_adapter"].command(request,
+            None if runtime.get("transport") is not None else async_get_clientsession(hass))
     except Exception:
         connection.send_error(message["id"], "command_unproven", "Controller command outcome is unproven")
         return

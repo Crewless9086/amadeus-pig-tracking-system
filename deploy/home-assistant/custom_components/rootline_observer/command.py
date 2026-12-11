@@ -43,7 +43,8 @@ def validate(request, now):
 class CommandAdapter:
     """A consumed request is never sent again, including after HA restart."""
 
-    def __init__(self, receiver, store, persisted=None):
+    def __init__(self, receiver, store, persisted=None, *, transport=None):
+        self.transport = transport
         self.receiver, self.store = receiver, store
         self.locks = {identity: asyncio.Lock() for identity in CHANNELS}
         self.storage_lock = asyncio.Lock()
@@ -128,48 +129,57 @@ class CommandAdapter:
             # The durable claim precedes discovery and network. Cancellation leaves it consumed.
             network_started = False
             try:
-                device = self.receiver.state.config["devices"][identity]
-                endpoint = device.get("endpoint")
-                discovery = self.receiver.discovery
-                need(discovery is not None, "command_discovery_unavailable")
-                resolved, token = await discovery.resolve(identity)
-                need(endpoint is None or (endpoint["address"] == resolved["address"]
-                     and endpoint["port"] == resolved["port"]), "discovery_config_conflict")
-                discovery.validate_command_endpoint(identity, token)
-                need(self.receiver.state.utcnow() <= timestamp(request["expires_at"]), "command_request_expired")
-                sequence = str(int(issued.timestamp()*1000))
-                state = request["state"].lower()
-                if identity == "1002851416":
-                    path, params = "switch", {"switch": state}
+                if self.transport is not None:
+                    def mark_sent():
+                        nonlocal network_started
+                        need(not self.receiver.closed
+                            and self.receiver.state.utcnow() <= timestamp(request["expires_at"]), "command_request_expired")
+                        network_started = True
+                        result["controller_command_attempted"] = True
+                    result.update(await self.transport.execute(request, mark_sent))
                 else:
-                    path, params = "switches", {"switches": [{"outlet": request["channel"]-1, "switch": state}]}
-                iv = os.urandom(16)
-                payload = {"deviceid": identity, "sequence": sequence, "selfApikey": "123", "encrypt": True,
-                    "iv": base64.b64encode(iv).decode(),
-                    "data": base64.b64encode(crypt(json.dumps(params).encode(), device["device_key"], iv, encrypt=True)).decode()}
-                async with asyncio.timeout(5):
-                    need(not self.receiver.closed
-                        and self.receiver.state.utcnow() <= timestamp(request["expires_at"]), "command_request_expired")
-                    network_started = True
-                    result["controller_command_attempted"] = True
-                    async with session.post(f"http://{resolved['address']}:{resolved['port']}/zeroconf/{path}",
-                            json=payload, allow_redirects=False, headers={"Connection": "close"}) as response:
-                        need(response.status == 200, "command_http_unproven")
-                        raw = await response.content.read(MAX_BYTES+1)
-                        need(len(raw) <= MAX_BYTES, "command_response_too_large")
-                        data = json.loads(raw)
-                        need(isinstance(data, dict), "command_response_invalid")
-                        need("deviceid" not in data or data["deviceid"] == identity, "command_identity_mismatch")
-                        need("sequence" not in data or data["sequence"] == sequence, "command_sequence_mismatch")
-                        discovery.validate_command_endpoint(identity, token)
-                        result = {**result, "availability": "online", "responded_at": self.receiver.state.utcnow().isoformat(),
-                            "response_digest": digest(data), "status": "controller_rejected"}
-                        if type(data.get("error")) is int and data["error"] == 0:
-                            result.update(accepted=True, status="controller_accepted")
-                            if hasattr(self.receiver, "availability"):
-                                self.receiver.availability[identity] = {"state": "online",
-                                    "checked_at": result["responded_at"], "source": "controller_command_response",
-                                    "output_state": "Unknown"}
+                    device = self.receiver.state.config["devices"][identity]
+                    endpoint = device.get("endpoint")
+                    discovery = self.receiver.discovery
+                    need(discovery is not None, "command_discovery_unavailable")
+                    resolved, token = await discovery.resolve(identity)
+                    need(endpoint is None or (endpoint["address"] == resolved["address"]
+                         and endpoint["port"] == resolved["port"]), "discovery_config_conflict")
+                    discovery.validate_command_endpoint(identity, token)
+                    need(self.receiver.state.utcnow() <= timestamp(request["expires_at"]), "command_request_expired")
+                    sequence = str(int(issued.timestamp()*1000))
+                    state = request["state"].lower()
+                    if identity == "1002851416":
+                        path, params = "switch", {"switch": state}
+                    else:
+                        path, params = "switches", {"switches": [{"outlet": request["channel"]-1, "switch": state}]}
+                    iv = os.urandom(16)
+                    payload = {"deviceid": identity, "sequence": sequence, "selfApikey": "123", "encrypt": True,
+                        "iv": base64.b64encode(iv).decode(),
+                        "data": base64.b64encode(crypt(json.dumps(params).encode(), device["device_key"], iv, encrypt=True)).decode()}
+                    async with asyncio.timeout(5):
+                        need(not self.receiver.closed
+                            and self.receiver.state.utcnow() <= timestamp(request["expires_at"]), "command_request_expired")
+                        network_started = True
+                        result["controller_command_attempted"] = True
+                        async with session.post(f"http://{resolved['address']}:{resolved['port']}/zeroconf/{path}",
+                                json=payload, allow_redirects=False, headers={"Connection": "close"}) as response:
+                            need(response.status == 200, "command_http_unproven")
+                            raw = await response.content.read(MAX_BYTES+1)
+                            need(len(raw) <= MAX_BYTES, "command_response_too_large")
+                            data = json.loads(raw)
+                            need(isinstance(data, dict), "command_response_invalid")
+                            need("deviceid" not in data or data["deviceid"] == identity, "command_identity_mismatch")
+                            need("sequence" not in data or data["sequence"] == sequence, "command_sequence_mismatch")
+                            discovery.validate_command_endpoint(identity, token)
+                            result = {**result, "availability": "online", "responded_at": self.receiver.state.utcnow().isoformat(),
+                                "response_digest": digest(data), "status": "controller_rejected"}
+                            if type(data.get("error")) is int and data["error"] == 0:
+                                result.update(accepted=True, status="controller_accepted")
+                                if hasattr(self.receiver, "availability"):
+                                    self.receiver.availability[identity] = {"state": "online",
+                                        "checked_at": result["responded_at"], "source": "controller_command_response",
+                                        "output_state": "Unknown"}
             except asyncio.CancelledError:
                 raise
             except Exception:

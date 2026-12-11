@@ -26,7 +26,7 @@ def report_after_command(value, observation, *, now):
         reported = moment(row.get("observed_at"))
         attempted = moment(value["command_on_receipt"].get("command_attempted_at"))
         if (row.get("observation_fresh") is True and row.get("output_state") in {"ON", "OFF"}
-                and row.get("observation_source") in {"mdns", "query"}
+                and row.get("observation_source") in {"mdns", "query", "sonoff_cloud_query"}
                 and reported is not None and attempted is not None and attempted < reported <= now):
             native_report = {"source": "home_assistant_native_observer", "state": row["output_state"],
                 "reported_at": row["observed_at"], "entity_id": row["entity_id"],

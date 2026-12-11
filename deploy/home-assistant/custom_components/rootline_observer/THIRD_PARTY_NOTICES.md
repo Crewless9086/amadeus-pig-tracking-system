@@ -3,6 +3,12 @@
 SONOFF AES-CBC wire compatibility and empty `getState` request shape were adapted
 from AlexxIT/SonoffLAN v3.13.3, `custom_components/sonoff/core/ewelink/local.py`
 and `base.py`. No SonoffLAN control loop, cloud login or integration is bundled.
+The optional `sonoff.py` bridge calls the separately installed maintained
+SonoffLAN v3.13.3 session and raw message dispatcher at exact commit
+`3f329db36477fcc6ebc148db7b35e1187c20097d`. It does not bundle that integration
+or copy its cloud login/client implementation. The bounded pre-send throttle
+condition follows that pinned client so the final send guard remains adjacent
+to outbound payload construction.
 Sources: https://github.com/AlexxIT/SonoffLAN/tree/v3.13.3
 
 MIT License
@@ -27,7 +33,8 @@ SOFTWARE.
 
 The observer imports Home Assistant's existing python-zeroconf package; it does
 not bundle or modify that LGPL-2.1-or-later library. Raw-record API review targets
-python-zeroconf 0.150.0. Home Assistant APIs target Core 2026.8.3. Cryptography
+the exact pairs Core2026.8.3 / python-zeroconf0.150.0 and
+Core2026.12.2 / python-zeroconf0.154.0. Other and mixed pairs are refused. Cryptography
 uses Home Assistant's bundled `cryptography` package. This protocol uses legacy
 MD5 key derivation and AES-CBC for device compatibility, not authenticated
 cryptographic source or hostile-network replay protection.

@@ -104,12 +104,41 @@ def duty_closed(value):
             or reported_confirmed(value["command_off_receipt"], value, "OFF")))
 
 
+def sonoff_provider_confirmed(proof):
+    if not isinstance(proof, dict) or proof.get("transport") != "sonoff_cloud":
+        return False
+    confirmation = proof.get("provider_confirmation")
+    if not isinstance(confirmation, dict):
+        return False
+    issued, received = moment(proof.get("issued_at")), moment(confirmation.get("received_at"))
+    acknowledged, expires = moment(confirmation.get("command_acknowledged_at")), moment(proof.get("expires_at"))
+    first, second = confirmation.get("command_sequence"), confirmation.get("query_sequence")
+    return (confirmation.get("version") == "rootline_sonoff_cloud_confirmation.v1"
+        and confirmation.get("source") == "authenticated_provider_query"
+        and type(proof.get("channel")) is int and type(confirmation.get("channel")) is int
+        and re.fullmatch(r"[0-9a-f]{64}", str(proof.get("response_digest") or "")) is not None
+        and type(confirmation.get("command_error")) is int and confirmation["command_error"] == 0
+        and type(confirmation.get("query_error")) is int and confirmation["query_error"] == 0
+        and isinstance(confirmation.get("sonoff_entry_id"), str)
+        and re.fullmatch(r"[A-Za-z0-9_-]{8,128}", confirmation["sonoff_entry_id"]) is not None
+        and re.fullmatch(r"[0-9a-f]{64}", str(confirmation.get("command_response_digest") or "")) is not None
+        and all(confirmation.get(key) == proof.get(key) for key in ("device_id", "channel", "state"))
+        and isinstance(first, str) and re.fullmatch(r"[0-9]{1,20}", first) is not None
+        and isinstance(second, str) and re.fullmatch(r"[0-9]{1,20}", second) is not None
+        and int(first) < int(second) and issued is not None and acknowledged is not None and received is not None
+        and expires is not None and issued <= acknowledged <= received <= expires
+        and received == moment(proof.get("responded_at"))
+        and isinstance(confirmation.get("observer_epoch"), str) and re.fullmatch(r"[0-9a-f]{32}", confirmation["observer_epoch"]) is not None)
+
+
 def controller_accepted(receipt, execution, state):
     """Actual correlated device acceptance, distinct from historical HA queue receipts."""
     if not accepted(receipt, execution, state):
         return False
     proof = receipt.get("controller_acceptance")
     if not isinstance(proof, dict):
+        return False
+    if proof.get("transport") == "sonoff_cloud" and not sonoff_provider_confirmed(proof):
         return False
     issued, expires = moment(proof.get("issued_at")), moment(proof.get("expires_at"))
     responded = moment(proof.get("responded_at"))
