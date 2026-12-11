@@ -15,16 +15,19 @@ from .command import CommandAdapter
 from .reported_command import ReportedCommandAdapter
 
 DOMAIN = "rootline_observer"
-# Exact initial qualification target, not an untested minimum-version promise.
-QUALIFIED_HA_VERSION = "2026.8.3"
-QUALIFIED_ZEROCONF_VERSION = "0.150.0"
+# Exact qualified runtime pairs; neither mixed pairs nor other versions inherit support.
+QUALIFIED_RUNTIME_PAIRS = frozenset({
+    ("2026.8.3", "0.150.0"),
+    ("2026.12.2", "0.154.0"),
+})
 CONFIG_SCHEMA = vol.Schema({vol.Optional(DOMAIN): dict}, extra=vol.ALLOW_EXTRA)
 
 
 async def async_setup(hass, config):
     if DOMAIN not in config:
         return True
-    if HA_VERSION != QUALIFIED_HA_VERSION or zeroconf_library.__version__ != QUALIFIED_ZEROCONF_VERSION:
+    if (type(HA_VERSION) is not str or type(zeroconf_library.__version__) is not str
+            or (HA_VERSION, zeroconf_library.__version__) not in QUALIFIED_RUNTIME_PAIRS):
         return False
     try:
         private = config_validate(config[DOMAIN])
