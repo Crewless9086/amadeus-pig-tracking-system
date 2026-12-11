@@ -1077,3 +1077,123 @@ def test_outer_timeout_translates_cancellation_without_retry(monkeypatch):
   assert state.snapshot(IDENTITY)["diagnostics"]["query"]["last_result"]=="query_timeout"
   assert receiver.availability[IDENTITY]["state"]=="offline"
  asyncio.run(run())
+
+
+
+def setup_component(monkeypatch, tmp_path, ha_version, zeroconf_version):
+    """Load the real HA entrypoint against synthetic public HA interfaces."""
+    observer_module()
+    vol = pytest.importorskip("voluptuous")
+    import zeroconf as native_zeroconf
+    monkeypatch.setattr(native_zeroconf, "__version__", zeroconf_version)
+    modules = {}
+    for name in ("homeassistant", "homeassistant.components", "homeassistant.const",
+                 "homeassistant.helpers", "homeassistant.helpers.aiohttp_client", "homeassistant.helpers.storage"):
+        modules[name] = types.ModuleType(name)
+        monkeypatch.setitem(sys.modules, name, modules[name])
+    registered, stores, listeners, stops = [], [], [], []
+    def command(schema):
+        def decorate(function):
+            function.command_schema = vol.Schema({vol.Required("id"): int, **schema})
+            return function
+        return decorate
+    modules["homeassistant.components"].websocket_api = types.SimpleNamespace(
+        websocket_command=command, async_response=lambda fn: fn,
+        async_register_command=lambda hass, fn: registered.append(fn.__name__))
+    shared = types.SimpleNamespace(done=False,
+        async_add_listener=lambda listener, question: listeners.append((listener, question)),
+        async_remove_listener=lambda listener: listeners.remove((listener, None)))
+    async def get_instance(hass): return shared
+    modules["homeassistant.components"].zeroconf = types.SimpleNamespace(async_get_instance=get_instance)
+    modules["homeassistant.const"].EVENT_HOMEASSISTANT_STOP = "stop"
+    modules["homeassistant.const"].__version__ = ha_version
+    def forbidden(*args, **kwargs): raise AssertionError("Unexpected network or command")
+    modules["homeassistant.helpers.aiohttp_client"].async_get_clientsession = forbidden
+    class NativeStore:
+        def __init__(self, hass, version, key, *, private, atomic_writes):
+            assert version == 1 and private is True and atomic_writes is True
+            self.key, self.path = key, str(tmp_path / key)
+            stores.append(self)
+        async def async_save(self, value):
+            raise AssertionError("Startup must not rewrite replay history")
+    modules["homeassistant.helpers.storage"].Store = NativeStore
+    name = "rootline_observer_setup_test"
+    spec = importlib.util.spec_from_file_location(name, PACKAGE / "__init__.py", submodule_search_locations=[str(PACKAGE)])
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, name, module)
+    spec.loader.exec_module(module)
+    async def execute(function): return function()
+    hass = types.SimpleNamespace(data={}, async_add_executor_job=execute,
+        async_create_background_task=forbidden,
+        bus=types.SimpleNamespace(async_listen_once=lambda event, fn: stops.append((event, fn))))
+    return module, hass, registered, stores, listeners, stops
+
+
+@pytest.mark.parametrize("ha_version,zeroconf_version", [
+    ("2026.8.3", "0.150.0"), ("2026.12.2", "0.154.0")])
+def test_async_setup_exact_runtime_pairs_preserve_stores_and_register_routes(monkeypatch, tmp_path, ha_version, zeroconf_version):
+    module, hass, registered, stores, listeners, stops = setup_component(
+        monkeypatch, tmp_path, ha_version, zeroconf_version)
+    clock, state = setup_state()
+    accept(state, clock, 10)
+    metadata = {"sequence": state.metadata(), "commands": {"version": 1, "devices": {}},
+        "reported_commands": {"version": "rootline_ha_reported_command.v1", "devices": {}}}
+    before = {}
+    for suffix, data in metadata.items():
+        key = "rootline_observer_" + suffix
+        path = tmp_path / key
+        raw = json.dumps({"key": key, "version": 1, "minor_version": 1, "data": data}).encode()
+        path.write_bytes(raw)
+        before[path] = raw
+    async def run():
+        assert await module.async_setup(hass, {module.DOMAIN: state.config}) is True
+        runtime = hass.data[module.DOMAIN]
+        assert registered == ["snapshot", "query", "command", "reported_command"]
+        assert [store.key for store in stores] == ["rootline_observer_" + suffix for suffix in metadata]
+        assert len(listeners) == 1 and listeners[0][1] is None
+        assert runtime["receiver"].state.highwater == state.highwater
+        assert all(not channel["fresh"] for channel in runtime["receiver"].state.snapshot(IDENTITY)["channels"])
+        assert runtime["command_adapter"] is not None and not runtime["command_adapter"].failed
+        assert runtime["reported_adapter"] is not None and not runtime["reported_adapter"].failed
+        assert runtime["command_adapter"].reported_adapter is runtime["reported_adapter"]
+        assert runtime["command_adapter"].ledger == metadata["commands"]
+        assert runtime["reported_adapter"].ledger == metadata["reported_commands"]
+        assert len(stops) == 1 and stops[0][0] == "stop"
+        await stops[0][1](None)
+        assert not listeners and runtime["listener"].closed and runtime["receiver"].closed
+    asyncio.run(run())
+    assert all(path.read_bytes() == raw for path, raw in before.items())
+
+
+@pytest.mark.parametrize("ha_version,zeroconf_version", [
+    ("2026.8.3", "0.154.0"), ("2026.12.2", "0.150.0"),
+    ("2026.12.1", "0.154.0"), ("2026.12.3", "0.154.0"),
+    ("2026.12.2", "0.154.1"), ("2026.8.3 ", "0.150.0"),
+    (None, "0.154.0"), (True, "0.154.0"), (2026.12, "0.154.0"),
+    ([], "0.154.0"), ({}, "0.154.0"), ("2026.12.2", None),
+    ("2026.12.2", True), ("2026.12.2", 0.154), ("2026.12.2", []), ("2026.12.2", {})])
+def test_async_setup_unknown_or_mixed_runtime_refuses_before_stores(monkeypatch, tmp_path, ha_version, zeroconf_version):
+    module, hass, registered, stores, listeners, stops = setup_component(
+        monkeypatch, tmp_path, ha_version, zeroconf_version)
+    assert asyncio.run(module.async_setup(hass, {module.DOMAIN: {}})) is False
+    assert not hass.data and not registered and not stores and not listeners and not stops
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("ha_version,zeroconf_version", [
+    ("2026.8.3", "0.150.0"), ("2026.12.2", "0.154.0")])
+def test_async_setup_supported_pair_preserves_corrupt_replay_hold(monkeypatch, tmp_path, ha_version, zeroconf_version):
+    module, hass, registered, stores, listeners, stops = setup_component(
+        monkeypatch, tmp_path, ha_version, zeroconf_version)
+    path = tmp_path / "rootline_observer_sequence"
+    path.write_bytes(b"unreadable synthetic replay history")
+    _, state = setup_state()
+    assert asyncio.run(module.async_setup(hass, {module.DOMAIN: state.config})) is False
+    assert path.read_bytes() == b"unreadable synthetic replay history"
+    assert len(stores) == 1 and not hass.data and not registered and not listeners and not stops
+
+
+def test_async_setup_absent_component_keeps_noop_semantics(monkeypatch, tmp_path):
+    module, hass, registered, stores, listeners, stops = setup_component(monkeypatch, tmp_path, None, None)
+    assert asyncio.run(module.async_setup(hass, {})) is True
+    assert not hass.data and not registered and not stores and not listeners and not stops
