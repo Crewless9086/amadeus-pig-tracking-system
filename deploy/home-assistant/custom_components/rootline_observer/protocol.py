@@ -61,7 +61,12 @@ def digest(value):
 
 
 def config_validate(config):
-    need(isinstance(config, dict) and set(config) == {"allowed_user_ids", "devices"}, "configuration_invalid")
+    need(isinstance(config, dict) and {"allowed_user_ids", "devices"} <= set(config)
+         and set(config) <= {"allowed_user_ids", "devices", "command_transport", "sonoff_entry_id"}, "configuration_invalid")
+    if "command_transport" in config or "sonoff_entry_id" in config:
+        need(config.get("command_transport") == "sonoff_cloud"
+             and isinstance(config.get("sonoff_entry_id"), str)
+             and re.fullmatch(r"[A-Za-z0-9_-]{8,128}", config["sonoff_entry_id"]), "sonoff_entry_binding_invalid")
     users = config["allowed_user_ids"]
     need(isinstance(users, list) and bool(users) and all(isinstance(u, str) and re.fullmatch(r"[0-9a-f]{32}", u) for u in users), "user_binding_invalid")
     devices = config["devices"]

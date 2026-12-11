@@ -30,7 +30,8 @@ assert source_path.read_bytes() == source_bytes
 PY
 "$probe_env/bin/python" -m pip install --only-binary=psycopg,psycopg-binary \
   --report "$probe_evidence/install.json" -r "$probe_evidence/requirements.txt" \
-  -c "$probe_evidence/constraints.txt" pytest openai==2.24.0 httpx==0.28.1
+  -c "$probe_evidence/constraints.txt" -r deploy/home-assistant/test-requirements.txt \
+  pytest openai==2.24.0 httpx==0.28.1
 "$probe_env/bin/python" -m pip check
 "$probe_env/bin/python" -B - <<'PY'
 import hashlib, importlib.metadata as metadata, json, os, platform, subprocess, sys
@@ -57,7 +58,8 @@ files = ['tests/test_rootline_no_send_preparation_postgres.py',
          'tests/test_rootline_water_energy_plan.py',
          'tests/test_rootline_plan_failure_diagnostics.py',
          'tests/test_rootline_delivery_reserve.py',
-         'tests/test_rootline_reporting_continuity.py']
+         'tests/test_rootline_reporting_continuity.py',
+         'tests/test_rootline_sonoff_transport.py']
 sources = files + ['scripts/qualify_rootline_native_driver.sh',
   'tests/test_rootline_specialist_result.py',
   'modules/telemetry/rootline_specialist_result.py',
@@ -98,6 +100,15 @@ sources += ['supabase/migrations/'+name for name in (
   '202605230003_create_telemetry_rollup_tables.sql',
   '202607280001_create_rootline_water_energy_plans.sql',
   '202608030001_extend_rootline_fraction_observations.sql')]
+# The new portable bridge tests execute the current HA entrypoint and all three
+# adapters against synthetic HA/provider interfaces; no vendor login or socket.
+sources += ['deploy/home-assistant/test-requirements.txt',
+  'tests/test_rootline_ha_observer.py', 'tests/test_rootline_ha_command_adapter.py',
+  'tests/test_rootline_ha_reported_command.py',
+  *['deploy/home-assistant/custom_components/rootline_observer/'+name+'.py' for name in (
+    '__init__','command','protocol','sonoff','reported_command','observer','storage')],
+  'modules/telemetry/rootline_home_assistant.py',
+  'modules/telemetry/rootline_camp_confirmation.py']
 before = {p:hashlib.sha256(Path(p).read_bytes()).hexdigest() for p in sources}
 revision = subprocess.check_output(['git','rev-parse','HEAD'], text=True).strip()
 record = dict(revision=revision, python=platform.python_version(),
