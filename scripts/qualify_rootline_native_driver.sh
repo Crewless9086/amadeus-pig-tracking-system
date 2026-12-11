@@ -55,7 +55,9 @@ files = ['tests/test_rootline_no_send_preparation_postgres.py',
          'tests/test_rootline_borehole_ac_backup.py',
          'tests/test_rootline_home_assistant.py',
          'tests/test_rootline_water_energy_plan.py',
-         'tests/test_rootline_plan_failure_diagnostics.py']
+         'tests/test_rootline_plan_failure_diagnostics.py',
+         'tests/test_rootline_delivery_reserve.py',
+         'tests/test_rootline_reporting_continuity.py']
 sources = files + ['scripts/qualify_rootline_native_driver.sh',
   'tests/test_rootline_specialist_result.py',
   'modules/telemetry/rootline_specialist_result.py',
@@ -82,7 +84,9 @@ sources += ['modules/telemetry/'+name+'.py' for name in (
   'rootline_command_acceptance','rootline_eskom_runtime','rootline_mixer_reservations',
   'rootline_irrigation_lifecycle','rootline_owner_status','rootline_failure_diagnostics','power_service')]
 sources += ['tests/test_rootline_mixer_reservations.py']
-sources += ['modules/oom_sakkie/automatic_reassessment_scheduler.py',
+sources += ['modules/oom_sakkie/telegram_gateway.py',
+  'tests/test_rootline_report_recovery.py',
+  'modules/oom_sakkie/automatic_reassessment_scheduler.py',
   'modules/oom_sakkie/rootline_reassessment_lifecycle.py',
   'scripts/rootline_accounting_index.py', 'scripts/run_render_production_migrations.py',
   'supabase/migrations/20261210084036_rootline_eskom_device_history_index.sql']
