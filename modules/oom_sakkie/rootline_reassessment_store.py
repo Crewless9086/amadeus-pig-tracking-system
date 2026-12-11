@@ -249,7 +249,9 @@ def _scope_pending_anchor(body, identity, owner, chat, event_id):
         schedule = body.get("owner_schedule_fingerprint")
         predecessor = body.get("confirmed_predecessor_identity")
         if (body.get("owner_schedule_version") == "rootline_owner_schedule.v1"
-                and body.get("owner_plan_fingerprint_version") == "rootline_owner_plan_semantics.v4"
+                and isinstance(body.get("owner_plan_fingerprint_version"), str)
+                and body.get("owner_plan_fingerprint_version") in (
+                    "rootline_owner_plan_semantics.v4", "rootline_owner_plan_semantics.v5")
                 and body.get("language") in {"en", "af"}
                 and body.get("notification_kind") in {"plan", "control_incident", "control_recovery"}
                 and body.get("control_check_state") in {"confirmed", "unconfirmed", "unknown"}

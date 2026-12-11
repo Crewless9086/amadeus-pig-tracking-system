@@ -25,16 +25,19 @@ UPSTREAM_COMMIT = "3f329db36477fcc6ebc148db7b35e1187c20097d"
 def outputs(identity, params):
     need(isinstance(params, dict), "cloud_query_state_missing")
     if identity == "1002851416":
-        need(params.get("switch") in ("on", "off"), "cloud_query_state_missing")
-        return {1: params["switch"].upper()}
+        need("switch" not in params, "cloud_query_state_invalid")
     rows = params.get("switches")
     need(isinstance(rows, list) and rows, "cloud_query_state_missing")
+    need(identity != "1002851416" or len(rows) <= 4, "cloud_query_state_invalid")
     result = {}
     for row in rows:
         need(isinstance(row, dict) and type(row.get("outlet")) is int
              and 0 <= row["outlet"] < 4 and row.get("switch") in ("on", "off")
              and row["outlet"] + 1 not in result, "cloud_query_state_invalid")
         result[row["outlet"] + 1] = row["switch"].upper()
+    if identity == "1002851416":
+        need(1 in result, "cloud_query_state_missing")
+        return {1: result[1]}
     return result
 
 
@@ -255,12 +258,15 @@ class SonoffTransport:
 
     async def execute(self, request, mark_sent):
         identity = request["device_id"]
+        if identity == "1002851416":
+            need(type(request.get("channel")) is int and request["channel"] == 1,
+                 "command_channel_not_allowed")
         generation, device = self._bind(identity)
         expires = timestamp(request["expires_at"])
         remaining = (expires - self.receiver.state.utcnow()).total_seconds()
         need(remaining > 0, "command_request_expired")
-        params = ({"switch": request["state"].lower()} if identity == "1002851416" else
-                  {"switches": [{"outlet": request["channel"]-1, "switch": request["state"].lower()}]})
+        params = {"switches": [{"outlet": request["channel"]-1,
+                                "switch": request["state"].lower()}]}
         async with asyncio.timeout(min(5, remaining)):
             command_sequence, ack, _, acknowledged, _ = await self._exchange(identity, generation, device,
                 params, query=False, expires=expires, before_send=mark_sent)
