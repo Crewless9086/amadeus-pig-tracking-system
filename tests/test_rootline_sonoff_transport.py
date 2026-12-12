@@ -523,3 +523,148 @@ def test_wallclock_backstep_after_synchronous_mark_refuses_before_vendor_wait(mo
         assert cloud.sent==[] and transport.pending=={}
         transport.close()
     asyncio.run(run())
+
+
+# SonoffLAN3.13.3/3f329db maps UIID138 to Switch1=XSwitches(channel=0,uid=1).
+# Cached dd4c diagnostics export only four valid outlet shapes, no state values.
+# Every on/off value below is SYNTHETIC; it is not a controller observation.
+def _minir4_vendor_vector(outlet0="off"):
+    return {"switches": [{"outlet": 0, "switch": outlet0},
+                         {"outlet": 1, "switch": "on"},
+                         {"outlet": 2, "switch": "off"},
+                         {"outlet": 3, "switch": "on"}]}
+
+
+def _minir4_fixture(state="OFF"):
+    now, receiver, cloud, registry, hass, transport, request = fixture()
+    request = {**request, "device_id": "1002851416", "channel": 1, "state": state}
+    assert registry.devices[request["device_id"]]["extra"]["uiid"] == 138
+    assert registry.devices[request["device_id"]]["productModel"] == "MINIR4"
+    cloud.transform = lambda frame, query: ({**frame, "params": _minir4_vendor_vector(state.lower())}
+                                           if query else frame)
+    return now, receiver, cloud, registry, hass, transport, request
+
+
+@pytest.mark.parametrize("state", ["on", "off"])
+def test_minir4_vendor_switch1_decodes_only_root_channel1_from_actual_four_outlet_shape(state):
+    from itertools import permutations
+    params = _minir4_vendor_vector(state)
+    for ordered in permutations(params["switches"]):
+        assert s.outputs("1002851416", {"switches": list(ordered)}) == {1: state.upper()}
+    assert s.outputs("1002851416", {"switches": [{"outlet": 0, "switch": state}]}) == {1: state.upper()}
+    # This closed vendor profile has no scalar; ambiguous dual representations
+    # are rejected even if the scalar happens to agree with outlet0.
+    for scalar in ("on", "off"):
+        with pytest.raises(ValueError, match="cloud_query_state_invalid"):
+            s.outputs("1002851416", {**params, "switch": scalar})
+
+
+@pytest.mark.parametrize("params", [
+    None, {}, {"switch": "off"}, {"switches": None}, {"switches": {}}, {"switches": []},
+    {"switches": [{"outlet": 1, "switch": "off"}]},
+    {"switches": [{"outlet": 0, "switch": "off"}, {"outlet": 0, "switch": "on"}]},
+    {"switches": [{"outlet": 0, "switch": "off"}, {"outlet": 1, "switch": "on"},
+                  {"outlet": 1, "switch": "off"}]},
+    {"switches": [{"outlet": -1, "switch": "off"}]},
+    {"switches": [{"outlet": 0, "switch": "off"}, {"outlet": 4, "switch": "on"}]},
+    {"switches": [{"outlet": False, "switch": "off"}]},
+    {"switches": [{"outlet": 0.0, "switch": "off"}]},
+    {"switches": [{"outlet": "0", "switch": "off"}]},
+    {"switches": [{"outlet": 0, "switch": "OFF"}]},
+    {"switches": [{"outlet": 0, "switch": False}]},
+    {"switches": [{"outlet": 0, "switch": "off"}, None]},
+    {"switches": [{"outlet": 0, "switch": "off"}] * 5},
+])
+def test_minir4_vector_rejects_missing_duplicate_out_of_range_and_malformed_rows(params):
+    with pytest.raises(ValueError, match="cloud_query_state_"):
+        s.outputs("1002851416", params)
+
+
+@pytest.mark.parametrize("state", ["ON", "OFF"])
+def test_minir4_full_command_emits_only_vendor_outlet0_then_correlated_query_and_no_replay(state):
+    async def run():
+        _, receiver, cloud, _, _, transport, request = _minir4_fixture(state)
+        store = Store()
+        adapter = c.CommandAdapter(receiver, store, transport=transport)
+        result = await adapter.command(request, None)
+        assert result["accepted"] is True and len(cloud.sent) == 2
+        assert cloud.sent[0][1] == {"switches": [{"outlet": 0, "switch": state.lower()}]}
+        assert cloud.sent[1][1] is None and cloud.sent[0][2] != cloud.sent[1][2]
+        proof = result["provider_confirmation"]
+        assert proof["device_id"] == "1002851416" and proof["channel"] == 1 and proof["state"] == state
+        assert proof["command_sequence"] == cloud.sent[0][2] and proof["query_sequence"] == cloud.sent[1][2]
+        snapshot = transport.snapshot("1002851416")
+        assert len(snapshot["channels"]) == 1 and snapshot["channels"][0]["channel"] == 1
+        assert snapshot["channels"][0]["state"] == state and snapshot["channels"][0]["fresh"] is True
+        replay = await c.CommandAdapter(receiver, store, store.value, transport=transport).command(request, None)
+        assert replay == result and len(cloud.sent) == 2
+        transport.close()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("channel", [True, False, None, 0, 2, 3, 4, 1.0, "1"])
+def test_minir4_direct_transport_rejects_every_noninteger_or_nonchannel1_before_bind_or_send(channel):
+    async def run():
+        _, _, cloud, _, _, transport, request = _minir4_fixture()
+        marks = []
+        with pytest.raises(ValueError, match="command_channel_not_allowed"):
+            await transport.execute({**request, "channel": channel}, lambda: marks.append(True))
+        assert marks == [] and cloud.sent == [] and transport.generation is None
+        transport.close()
+    asyncio.run(run())
+
+
+def test_minir4_final_before_send_callback_is_preserved_and_expiry_still_prevents_any_send():
+    async def run():
+        now, _, cloud, _, _, transport, request = _minir4_fixture()
+        marks = []
+        def expire():
+            marks.append(len(cloud.sent))
+            now[0] = datetime.fromisoformat(request["expires_at"]) + timedelta(microseconds=1)
+        with pytest.raises(ValueError, match="command_request_expired"):
+            await transport.execute(request, expire)
+        assert marks == [0] and cloud.sent == [] and transport.pending == {}
+        transport.close()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("params", [
+    {"switch": "off"},
+    {"switch": "on", "switches": [{"outlet": 0, "switch": "off"}]},
+    {"switch": "off", "switches": [{"outlet": 0, "switch": "off"}]},
+    {"switches": [{"outlet": 1, "switch": "off"}]},
+    {"switches": [{"outlet": 0, "switch": "off"}, {"outlet": 0, "switch": "off"}]},
+])
+def test_minir4_invalid_correlated_vector_never_confirms_and_owned_attempt_remains_consumed(params):
+    async def run():
+        _, receiver, cloud, _, _, transport, request = _minir4_fixture()
+        cloud.transform = lambda frame, query: {**frame, "params": deepcopy(params)} if query else frame
+        store = Store();adapter = c.CommandAdapter(receiver, store, transport=transport)
+        task = asyncio.create_task(adapter.command(request, None))
+        for _ in range(8):await asyncio.sleep(0)
+        if not task.done():task.cancel()
+        try:
+            result = await task
+            assert result["accepted"] is False
+        except asyncio.CancelledError:pass
+        assert len(cloud.sent) == 2
+        count = len(cloud.sent)
+        replay = await c.CommandAdapter(receiver, store, store.value, transport=transport).command(request, None)
+        assert replay["accepted"] is False and len(cloud.sent) == count
+        assert transport.snapshot("1002851416")["channels"][0]["state"] == "Unknown"
+        transport.close()
+    asyncio.run(run())
+
+
+def test_minir4_readonly_query_accepts_vector_without_command_or_cached_state_freshening():
+    async def run():
+        now, _, cloud, _, _, transport, request = _minir4_fixture()
+        assert transport.snapshot("1002851416")["channels"][0]["fresh"] is False
+        assert await transport.query("1002851416") == "query_provider_reported"
+        assert len(cloud.sent) == 1 and cloud.sent[0][1] is None
+        assert transport.snapshot("1002851416")["channels"][0]["state"] == "OFF"
+        now[0] += timedelta(seconds=s.MAX_AGE + 1)
+        assert transport.snapshot("1002851416")["channels"][0]["state"] == "Unknown"
+        assert len(cloud.sent) == 1
+        transport.close()
+    asyncio.run(run())
