@@ -1,5 +1,20 @@
 # Vault Brain Changelog
 
+## 2026-12-12 - Focused ROOTLINE notification-candidate index
+
+Prepare one ordered partial index for the existing eight equipment-transition
+action types through the existing closed concurrent-index migration rail:
+`20261212211759_rootline_notification_candidate_index`, ordinal24 after the
+complete immutable23-entry prefix. Preserve notification query semantics,
+recovery epoch, full history, delivery ambiguity handling, farm settings and
+existing safety timers. Qualify complete output/order under custom and generic
+prepared plans and preserve prior catalogue, receipts and role custody.
+
+The never-applied Gmail source tail moves to the future separately reviewed
+ordinal25 and remains omitted from the production allowlist. This technical
+source preparation does not establish migration, deployment, message delivery,
+physical equipment outcome or full unattended ROOTLINE acceptance.
+
 ## 2026-12-12 - CHARLIE Gmail successor after ROOTLINE prefix22
 
 Reconcile the retained Gmail Admin branch with the deployed ROOTLINE source.

@@ -182,3 +182,132 @@ def test_indexed_custom_and_generic_plan_with_full_history(db):
     if output:
         from pathlib import Path
         Path(output).write_text(json.dumps({'materialized_baseline':baseline,'plans':plans,'rows':len(expected),'limitation':'Local synthetic warmed fixture only; no live timing claim.'},indent=2),encoding='utf-8')
+
+
+# Exact current four-column/128-row notification candidate query index regression.
+"""Owned disposable PG fixture only; supplied connection, TEMP rows, unconditional rollback.
+No connection factory, environment reads, production observer or application import.
+"""
+from datetime import datetime, timedelta, timezone
+from hashlib import sha256
+import json
+import re
+ROOT24_SOURCE_REVISION = '1c92365e91e8acb155d1c2b4ee7ac1025b4f03d4'
+ROOT24_SOURCE = 'rootline_irrigation_execution'
+ROOT24_TABLE = 'public.sam_live_stock_conversation_review_events'
+ROOT24_TEMP = 'pg_temp.root24_notification_candidates'
+ROOT24_CANDIDATE_SQL = "select e.review_json->'rootline_execution',\n    n.review_json->'rootline_execution',e.review_event_id,e.created_at\nfrom public.sam_live_stock_conversation_review_events e\nleft join lateral (\n select r.review_json from public.sam_live_stock_conversation_review_events r\n where r.event_source=%s\n and r.review_json->'rootline_execution'->>'action'='record_notification_delivery'\n and r.review_json->'rootline_execution'->>'transition_event_id'=e.review_event_id\n and (r.review_json->'rootline_execution'->>'notification_disposition' is null\n      or coalesce(r.review_json->'rootline_execution'->>'delivery_confirmed','false')='true'\n      or coalesce(r.review_json->'rootline_execution'->>'delivery_ambiguous','false')='true'\n      or coalesce(r.review_json->'rootline_execution'->>'notification_projection_rejected','false')='true')\n order by (coalesce(r.review_json->'rootline_execution'->>'delivery_confirmed','false')='true') desc,\n r.created_at desc,r.review_event_id desc limit 1\n) n on true\nwhere e.event_source=%s and e.created_at >= %s and e.created_at <= clock_timestamp()\n and (%s::timestamptz is null or (e.created_at,e.review_event_id)>(%s::timestamptz,%s::text))\n and e.review_json->'rootline_execution'->>'action' in\n ('mark_active','record_completed','mark_auxiliary_active','record_auxiliary_completed',\n  'record_auxiliary_control_pulse_stopped','mark_borehole_active','record_borehole_completed','record_eskom_completed')\n and coalesce(n.review_json->'rootline_execution'->>'delivery_confirmed','false')!='true'\n and coalesce(n.review_json->'rootline_execution'->>'delivery_ambiguous','false')!='true'\n and coalesce(n.review_json->'rootline_execution'->>'notification_projection_rejected','false')!='true'\norder by e.created_at,e.review_event_id limit %s"
+ROOT24_CANDIDATE_SQL_SHA256 = '5eee219defebd6d101a58fc1dd1db3eadd41880f4cfe0f5166fe73397ed63f60'
+ROOT24_EXISTING_INNER_CREATE_SQL = "CREATE INDEX CONCURRENTLY idx_rootline_notification_transition_delivery ON public.sam_live_stock_conversation_review_events (event_source, ((review_json->'rootline_execution'->>'transition_event_id')), ((coalesce(review_json->'rootline_execution'->>'delivery_confirmed','false')='true')) DESC, created_at DESC, review_event_id DESC) WHERE review_json->'rootline_execution'->>'action'='record_notification_delivery'"
+ROOT24_ACTIONS = ('mark_active', 'record_completed', 'mark_auxiliary_active', 'record_auxiliary_completed', 'record_auxiliary_control_pulse_stopped', 'mark_borehole_active', 'record_borehole_completed', 'record_eskom_completed')
+ROOT24_SINCE = datetime(2000, 1, 1, tzinfo=timezone.utc)
+
+def root24_canonical(value):
+    return json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=False, default=str).encode('utf-8')
+
+def root24_fixture_sql(sql):
+    if not isinstance(sql, str) or sql.count(ROOT24_TABLE) != 1 or ';' in sql or (not sql.startswith('CREATE INDEX CONCURRENTLY ')):
+        raise ValueError('exact_owned_index_create_sql_required')
+    return sql.replace('CREATE INDEX CONCURRENTLY ', 'CREATE INDEX ', 1).replace(ROOT24_TABLE, ROOT24_TEMP)
+
+def root24_parameters():
+    return (ROOT24_SOURCE, ROOT24_SOURCE, ROOT24_SINCE, None, None, '', 128)
+
+def root24_plan_nodes(value):
+    result = []
+    if isinstance(value, dict):
+        if 'Node Type' in value:
+            result.append({key: value[key] for key in ('Node Type', 'Index Name', 'Plan Rows', 'Actual Rows', 'Total Cost') if key in value})
+        for child in value.values():
+            result.extend(root24_plan_nodes(child))
+    elif isinstance(value, list):
+        for child in value:
+            result.extend(root24_plan_nodes(child))
+    return result
+
+class _Root24RollbackFixture(Exception):
+    pass
+
+def run_candidate_index_query_fixture(connection, index_create_sql):
+    'Use only a connection guarded by the existing leased db fixture or the independently verified owned local caller. TEMP rows are rolled back; this helper never commits or closes the supplied connection. EXPLAIN ANALYZE is local test evidence only.'
+    if connection is None or not isinstance(index_create_sql, str):
+        raise ValueError('supplied_owned_connection_and_exact_index_required')
+    if sha256(ROOT24_CANDIDATE_SQL.encode()).hexdigest() != ROOT24_CANDIDATE_SQL_SHA256:
+        raise AssertionError('exact_M_query_source_changed')
+    create = root24_fixture_sql(index_create_sql)
+    output = None
+    try:
+        with connection.transaction():
+            connection.execute('create temporary table root24_notification_candidates(review_event_id text primary key,event_source text not null,created_at timestamptz not null,review_json jsonb not null) on commit drop')
+            from psycopg.types.json import Jsonb
+
+            def add(key, at, body, source=ROOT24_SOURCE):
+                connection.execute('insert into ' + ROOT24_TEMP + ' values(%s,%s,%s,%s)', (key, source, at, Jsonb({'rootline_execution': body})))
+
+            def notice(key, target, seconds, **fields):
+                add(key, ROOT24_SINCE + timedelta(seconds=seconds), {'action': 'record_notification_delivery', 'transition_event_id': target, **fields})
+            connection.execute('insert into ' + ROOT24_TEMP + " select 'noise-'||i,%s,%s::timestamptz+interval '5 seconds',jsonb_build_object('rootline_execution',jsonb_build_object('action','claim_before_on','full_history',repeat('x',64))) from generate_series(1,20000) i", (ROOT24_SOURCE, ROOT24_SINCE))
+            for i in range(220):
+                add(f'edge-{i:03}', ROOT24_SINCE + timedelta(seconds=i // 2), {'action': ROOT24_ACTIONS[i % 8], 'execution_id': f'fixture-{i}', 'event_id': f'edge-{i:03}', 'full': {'unicode': 'ÃŽÂ©Ã°Å¸Å’Â±', 'nested': [None, False, {'i': i}]}})
+            notice('confirmed-old', 'edge-000', 300, delivery_confirmed=True)
+            notice('confirmed-new-unsent', 'edge-000', 301, delivery_definitely_not_sent=True)
+            notice('ambiguous', 'edge-001', 302, delivery_ambiguous=True)
+            notice('rejected', 'edge-002', 303, notification_projection_rejected=True)
+            notice('string-true', 'edge-003', 304, delivery_confirmed='true')
+            notice('string-True-retained', 'edge-004', 305, delivery_confirmed='True')
+            notice('null-flag-retained', 'edge-005', 306, delivery_confirmed=None)
+            notice('historical-suppressed', 'edge-006', 307, notification_disposition='historical_suppressed', delivery_confirmed=False, delivery_ambiguous=False, notification_projection_rejected=False)
+            notice('tie-A', 'edge-007', 308, delivery_ambiguous=True)
+            notice('tie-B', 'edge-007', 308, delivery_definitely_not_sent=True)
+            add('before-epoch', ROOT24_SINCE - timedelta(microseconds=1), {'action': ROOT24_ACTIONS[0]})
+            add('future', ROOT24_SINCE + timedelta(days=1000000), {'action': ROOT24_ACTIONS[0]})
+            add('wrong-source', ROOT24_SINCE, {'action': ROOT24_ACTIONS[0]}, 'other')
+            for i, body in enumerate((None, [], True, 7, 'broken', {'action': None}, {'action': 'record_notification_delivery'})):
+                add('malformed-' + str(i), ROOT24_SINCE, body)
+            connection.execute(root24_fixture_sql(ROOT24_EXISTING_INNER_CREATE_SQL))
+            connection.execute('analyze ' + ROOT24_TEMP)
+            query = ROOT24_CANDIDATE_SQL.replace(ROOT24_TABLE, ROOT24_TEMP)
+            params = root24_parameters()
+            before = connection.execute(query, params).fetchall()
+            if len(before) != 128 or any((len(row) != 4 for row in before)):
+                raise AssertionError('complete_four_column_first128_required')
+            ids = [row[2] for row in before]
+            if ids[:4] != ['edge-004', 'edge-005', 'edge-006', 'edge-007']:
+                raise AssertionError('notification_precedence_or_history_changed')
+            if not all((before[i][3:] + (before[i][2],) <= before[i + 1][3:] + (before[i + 1][2],) for i in range(len(before) - 1))):
+                raise AssertionError('created_at_id_order_changed')
+            baseline_plan = connection.execute('explain (analyze,buffers,format json) ' + query, params).fetchone()[0]
+            connection.execute(create)
+            connection.execute('analyze ' + ROOT24_TEMP)
+            after = connection.execute(query, params).fetchall()
+            if before != after:
+                raise AssertionError('full_raw_result_changed_by_index')
+            expected_hash = sha256(root24_canonical(before)).hexdigest()
+            prepared = query
+            for number in range(1, 8):
+                prepared = prepared.replace('%s', '$' + str(number), 1)
+            plans = {}
+            call = "execute root24_candidate_fixture('rootline_irrigation_execution','rootline_irrigation_execution','2000-01-01T00:00:00Z',NULL,NULL,'',128)"
+            for mode in ('force_custom_plan', 'force_generic_plan'):
+                connection.execute('set local plan_cache_mode=' + mode)
+                connection.execute('prepare root24_candidate_fixture(text,text,timestamptz,timestamptz,timestamptz,text,integer) as ' + prepared)
+                try:
+                    plan = connection.execute('explain (analyze,buffers,format json) ' + call).fetchone()[0]
+                    rows = connection.execute(call).fetchall()
+                    if rows != before:
+                        raise AssertionError('prepared_full_result_changed')
+                    plans[mode] = {'plan': plan, 'nodes': root24_plan_nodes(plan), 'rows': len(rows), 'full_row_sha256': sha256(root24_canonical(rows)).hexdigest()}
+                finally:
+                    connection.execute('deallocate root24_candidate_fixture')
+            output = {'status': 'PASS_OWNED_LOCAL_EXACT_QUERY_INDEX_EQUIVALENCE', 'source_revision': ROOT24_SOURCE_REVISION, 'query_sha256': ROOT24_CANDIDATE_SQL_SHA256, 'rows': len(before), 'full_row_sha256': expected_hash, 'full_utf8_bytes': len(root24_canonical(before)), 'baseline_plan': baseline_plan, 'plans': plans, 'all_four_columns_equal': True, 'unchanged_exact_query': True, 'notification_policy_or_epoch_change': False, 'limitation': 'Owned synthetic warmed fixture only; no production latency, capacity or planner-selection inference.', 'fixture_rollback_requested': True}
+            raise _Root24RollbackFixture()
+    except _Root24RollbackFixture:
+        return output
+
+
+def test_outer_candidate_index_custom_generic_and_complete_output(db):
+    from scripts import rootline_accounting_index as index
+    result=run_candidate_index_query_fixture(db[0],index.NOTIFICATION_CANDIDATE_CREATE_SQL)
+    assert result['all_four_columns_equal'] is True
+    for mode in ('force_custom_plan','force_generic_plan'):
+        assert any(n.get('Index Name')==index.NOTIFICATION_CANDIDATE_INDEX_NAME for n in result['plans'][mode]['nodes'])
