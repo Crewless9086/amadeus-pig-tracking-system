@@ -374,3 +374,205 @@ def test_selected_camp_projection_and_legacy_limit_are_truthful():
     schema=owner_device_settings("injection",state,{},now)
     cap=next(field for field in schema["fields"] if field["key"]=="legacy_pulse_cap")
     assert cap["value"]==1 and cap["editable"] is False and "replaces" in cap["reason"]
+
+
+from contextlib import contextmanager
+import json
+
+
+class _InjectorSenderReadFixture:
+    """SQL/provider seams around the real locked sender and full parent reducer."""
+    def __init__(self, monkeypatch):
+        import datetime as datetime_module
+        from modules.telemetry import rootline_irrigation_execution_store as store
+        from modules.oom_sakkie import bounded_postgres_read
+        self.store = store
+        self.now, _, rows, self.parents = fixture()
+        self.claim = {k: v for k, v in rows[0].items() if k != "action"}
+        self.rows = [{**self.claim, "action": "claim_auxiliary_before_on"}]
+        self.extra_global = []
+        self.connections = []
+        self.commands = []
+        self.leaked = []
+        self.fail_read = self.fail_callback = False
+        owner = self
+
+        class Clock(datetime_module.datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return owner.now if tz else owner.now.replace(tzinfo=None)
+
+        # The local imports in the owning sender and its module clock agree.
+        monkeypatch.setattr(datetime_module, "datetime", Clock)
+        monkeypatch.setattr(store, "datetime", Clock)
+        monkeypatch.setenv("DATABASE_URL", "offline-sender-no-network")
+        monkeypatch.setenv("PYTHON_DOTENV_DISABLED", "1")
+        monkeypatch.setattr(bounded_postgres_read, "connect_bounded_rootline_postgres", self.connect)
+
+    @contextmanager
+    def connect(self, **kwargs):
+        context = self.store._COMMAND_ON_SENDER.get()
+        assert context is None or context.get("read_capability") is None, "nested reader acquisition"
+        assert kwargs.get("database_url") == "offline-sender-no-network"
+        connection = self.Connection(self, len(self.connections) + 1)
+        self.connections.append(connection)
+        before = deepcopy(self.rows)
+        try:
+            yield connection
+        finally:
+            if connection.failed:
+                self.rows[:] = before
+            connection.closed = True
+
+    class Connection:
+        def __init__(self, owner, number):
+            self.owner, self.number = owner, number
+            self.closed = self.failed = False
+            self.global_reads = 0
+        def cursor(self): return _InjectorSenderReadFixture.Cursor(self)
+        def commit(self): pytest.fail("a borrowed reader cannot commit its owner")
+        def rollback(self): pytest.fail("a borrowed reader cannot roll back its owner")
+        def close(self): pytest.fail("a borrowed reader cannot close its owner")
+
+    class Cursor:
+        def __init__(self, connection):
+            self.connection = connection
+            self.owner = connection.owner
+            self.result = []
+            self.rowcount = 0
+        def __enter__(self): return self
+        def __exit__(self, *_): pass
+        def execute(self, sql, args=()):
+            d = self.owner
+            if sql == d.store._CAMP_INVENTORY_SQL:
+                assert d.store._COMMAND_ON_SENDER.get()["read_capability"].connection is self.connection
+                assert self.connection.number == 2
+                self.connection.global_reads += 1
+                if d.fail_read:
+                    self.connection.failed = True
+                    raise RuntimeError("synthetic SQL read failure")
+                self.result = [(deepcopy(row),) for row in reversed(d.parents + d.extra_global)]
+            elif "pg_advisory_xact_lock" in sql:
+                self.result = []
+            elif "clock_timestamp" in sql:
+                self.result = [(d.now,)]
+            elif "rootline_operational_intake" in sql:
+                self.result = []  # No changed owner policy in this isolated fixture.
+            elif "from public.sam_live_stock_conversation_review_events event" in sql or (
+                    "auxiliary_device_id'=%s" in sql and "contain_auxiliary_device" in sql):
+                self.result = []  # The other pump output has no fixture duty/hold.
+            elif "select 1 from public.sam_live_stock_conversation_review_events claim" in sql:
+                self.result = [(1,)]  # The exact parent claim seeded by fixture().
+            elif "chatwoot_conversation_id=%s" in sql:
+                selected = d.rows if args[-1] == d.claim["execution_id"] else d.parents
+                self.result = [(deepcopy(row),) for row in selected]
+            elif "insert into" in sql:
+                value = json.loads(args[-1])["rootline_execution"]
+                self.rowcount = int(not any(row.get("event_id") == value["event_id"] for row in d.rows))
+                if self.rowcount: d.rows.append(value)
+                self.result = []
+            else:
+                raise AssertionError(sql)
+            return self
+        def fetchone(self): return self.result[0] if self.result else None
+        def fetchall(self): return self.result
+
+    def dispatch(self):
+        from modules.telemetry.rootline_irrigation_coordinator import _injection_parent_still_on
+        def callback():
+            if self.fail_callback:
+                raise RuntimeError("synthetic callback failure")
+            cap = self.store._COMMAND_ON_SENDER.get()["read_capability"]
+            self.leaked.append(cap)
+            if not _injection_parent_still_on(self.claim, self.store.rootline_irrigation_execution_store,
+                    None, self.now, clock=lambda: self.now):
+                return {"accepted_unambiguous": False, "provider_command_attempted": False}
+            self.store.authorize_command_on_sender(self.claim)
+            self.commands.append("ON")
+            return receipt(self.claim, "ON", at=self.now)
+        return self.store._dispatch_managed_on_edge({**self.claim, "dispatch": callback}, borehole=False)
+
+
+@pytest.fixture
+def injector_sender_read(monkeypatch):
+    with timed_control_scope(ENV):
+        yield _InjectorSenderReadFixture(monkeypatch)
+
+
+def test_sender_borrow_preserves_locked_global_read_and_duplicate_on_fence(injector_sender_read):
+    d = injector_sender_read
+    original = deepcopy(d.claim)
+    assert d.dispatch()["accepted_unambiguous"] is True
+    assert d.commands == ["ON"]
+    assert len(d.connections) == 2 and d.connections[1].global_reads == 1
+    assert all(c.closed for c in d.connections)
+    assert d.claim == original
+    assert d.store._COMMAND_ON_SENDER.get() is None
+    assert all(not cap.active and cap.connection is None for cap in d.leaked)
+    assert d.dispatch()["accepted_unambiguous"] is False
+    assert d.commands == ["ON"]
+    assert sum(row["action"] == "claim_auxiliary_dispatch" for row in d.rows) == 1
+
+
+@pytest.mark.parametrize("fault", ["competing", "manual", "stopping", "malformed", "SQL", "callback"])
+def test_sender_borrow_keeps_full_global_parent_refusals(injector_sender_read, fault):
+    d = injector_sender_read
+    if fault == "competing":
+        d.extra_global.append({**d.parents[0], "execution_id": "NEWER-COMPETING", "action": "claim_before_on"})
+    elif fault == "manual": d.parents[-1]["manual_off_active"] = True
+    elif fault == "stopping": d.extra_global.append({**d.parents[-1], "action": "mark_stopping", "state": "stopping"})
+    elif fault == "malformed": d.extra_global.append("[]")
+    elif fault == "SQL": d.fail_read = True
+    else: d.fail_callback = True
+    assert d.dispatch()["accepted_unambiguous"] is False
+    assert d.commands == [] and len(d.connections) == 2
+    assert all(c.closed for c in d.connections)
+    assert d.store._COMMAND_ON_SENDER.get() is None
+
+
+@pytest.mark.parametrize("escape", ["retained", "copy", "thread", "task", "expired", "changed_claim", "authorized"])
+def test_sender_borrow_scope_cannot_escape_or_extend_original_lease(injector_sender_read, escape):
+    from contextvars import copy_context
+    import asyncio
+    import threading
+    d = injector_sender_read
+    store = d.store
+    owner = d.Connection(d, 2)
+    with store._command_on_sender_scope(d.claim, connection=owner):
+        manager = store._load_connection("load_active")
+        if escape == "retained": pass
+        elif escape == "copy":
+            with pytest.raises(store.RootlineExecutionStoreUnavailable):
+                copy_context().run(lambda: store._load("load_active", None))
+        elif escape == "thread":
+            copied = copy_context(); refused = []
+            def foreign():
+                try: copied.run(lambda: store._load("load_active", None))
+                except store.RootlineExecutionStoreUnavailable: refused.append(True)
+            thread = threading.Thread(target=foreign); thread.start(); thread.join(timeout=2)
+            assert not thread.is_alive() and refused == [True]
+        elif escape == "task":
+            async def foreign():
+                with pytest.raises(store.RootlineExecutionStoreUnavailable): store._load("load_active", None)
+            asyncio.run(foreign())
+        else:
+            if escape == "expired": d.now += timedelta(seconds=31)
+            elif escape == "changed_claim": store._COMMAND_ON_SENDER.get()["claim"]["primary_stop_deadline"] = "changed"
+            else:
+                store._load("load_active", None)
+                store.authorize_command_on_sender(d.claim)
+            with pytest.raises(store.RootlineExecutionStoreUnavailable): store._load("load_active", None)
+    if escape == "retained":
+        with pytest.raises(store.RootlineExecutionStoreUnavailable):
+            with manager: pass
+    assert store._COMMAND_ON_SENDER.get() is None and d.connections == [] and d.commands == []
+
+
+def test_sender_borrow_default_and_other_devices_keep_independent_readers(injector_sender_read):
+    d = injector_sender_read
+    # Outside the qualified injector scope, the existing connection route remains selected.
+    with d.store._load_connection("load_active"): pass
+    mixer = {**d.claim, "auxiliary_device_id": "FERTILIZER-MIXER-CH2", "device_type": "fertilizer_mixer", "channel": 2}
+    with d.store._command_on_sender_scope(mixer):
+        with d.store._load_connection("load_active"): pass
+    assert len(d.connections) == 2 and all(c.closed for c in d.connections)
