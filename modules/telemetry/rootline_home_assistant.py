@@ -89,11 +89,12 @@ def _unique_id(device_id, channel):
 
 
 def bind_entities(device_id, devices, entities, *, environ=None):
-    """Resolve actual entity IDs from exact immutable MQTT unique IDs."""
+    """Resolve switch entities from the exact selected provider identity."""
     if device_id not in MODELS or not isinstance(devices, list) or not isinstance(entities, list):
         raise HomeAssistantUnavailable("home_assistant_registry_invalid")
     entry = sonoff_entry(environ or {})
     platform = "sonoff" if entry else "mqtt"
+    cloud_minir4 = entry is not None and device_id == "1002851416"
     matches = [d for d in devices if isinstance(d, dict)
         and [platform, device_id] in (d.get("identifiers") or [])
         and (entry is None or entry in (d.get("config_entries") or []))]
@@ -107,9 +108,18 @@ def bind_entities(device_id, devices, entities, *, environ=None):
     for channel in range(1, count + 1):
         rows = [e for e in entities if isinstance(e, dict)
             and e.get("platform") == platform
-            and e.get("unique_id") == ((device_id if device_id == "1002851416" else f"{device_id}_{channel}")
+            and e.get("unique_id") == (f"{device_id}_{channel}"
                 if entry else _unique_id(device_id, channel))
             and (entry is None or e.get("config_entry_id") == entry)]
+        if cloud_minir4:
+            # SonoffLAN's optional selector shares this UID in another domain.
+            # Ignore only that exact companion; malformed/unknown rows still fail.
+            selectors = [e for e in rows if e.get("device_id") == device["id"]
+                and e.get("disabled_by") is None
+                and re.fullmatch(r"select\.[a-z0-9_]+", str(e.get("entity_id") or ""))]
+            if len(selectors) > 1:
+                raise HomeAssistantUnavailable("home_assistant_entity_binding_invalid")
+            rows = [e for e in rows if e not in selectors]
         if (len(rows) != 1 or rows[0].get("device_id") != device["id"]
                 or rows[0].get("disabled_by") is not None
                 or not re.fullmatch(r"switch\.[a-z0-9_]+", str(rows[0].get("entity_id") or ""))):
