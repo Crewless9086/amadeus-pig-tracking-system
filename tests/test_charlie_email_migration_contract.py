@@ -1,9 +1,8 @@
-"""Exact future Gmail24 schema, effective ACL, parent preservation and full trigger custody."""
+"""Exact Gmail24 schema, effective ACL, parent preservation and full trigger custody."""
 
 from copy import deepcopy
 from hashlib import sha256
 from pathlib import Path
-from unittest.mock import patch
 
 import pytest
 
@@ -12,14 +11,6 @@ from scripts import run_render_production_migrations as rail
 from tests.test_charlie_email_postgres import URL, schema, setup
 
 pytestmark = pytest.mark.skipif(not URL, reason="explicit disposable CHARLIE_EMAIL_TEST_DATABASE_URL required")
-
-FUTURE24 = rail.ALLOWLIST + (rail.AllowedMigration(email.MIGRATION_ID,email.FILENAME,email.SQL_SHA256),)
-
-@pytest.fixture(autouse=True)
-def future_email24_profile():
-    # Source-stage23 stays dormant; only this owned fixture appends futureGmail24.
-    with patch.object(rail,"ALLOWLIST",FUTURE24):yield
-
 
 @pytest.fixture
 def fresh(setup):

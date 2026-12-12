@@ -1,4 +1,4 @@
-"""Closed future Gmail24 catalogue/preservation contract; no apply CLI or selectable SQL."""
+"""Closed Gmail24 catalogue/preservation contract; no apply CLI or selectable SQL."""
 
 from copy import deepcopy
 from hashlib import sha256
