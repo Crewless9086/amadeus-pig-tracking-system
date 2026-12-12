@@ -6,6 +6,7 @@ import pytest
 from psycopg.types.json import Jsonb
 from modules.oom_sakkie import rootline_reassessment_store as store
 from tests.test_rootline_camp_inventory_index import db, connection, NOW
+from scripts.rootline_accounting_index import DELIVERED_CREATE_SQL, DELIVERED_INDEX_NAME
 
 
 @pytest.fixture
@@ -13,6 +14,7 @@ def ledger(db,monkeypatch):
     with connection() as c:
         c.execute(db.query('alter table public.sam_live_stock_conversation_review_events add column chatwoot_conversation_id text'))
         c.execute(db.query('create index idx_packet on public.sam_live_stock_conversation_review_events(chatwoot_conversation_id,created_at desc)'))
+        c.execute(db.query(DELIVERED_CREATE_SQL.replace('CREATE INDEX CONCURRENTLY','CREATE INDEX',1)))
     queries=[]
     class Cursor:
         def __init__(self,c):self.c=c
@@ -53,7 +55,8 @@ def test_observations_cannot_hide_delivery_and_pending_payload(ledger):
     assert result['provider_message_id']=='m1' and result['answer']=='complete plan'
     assert result['zones']==[{'zone_id':'A12345'}] and result['delivery_state']=='delivered'
     assert len(ledger.queries)==2
-    assert 'offset 0' in ledger.queries[0][0] and ledger.queries[1][1]==(store.EVENT_SOURCE,'PLAN','PLAN','42','42')
+    assert ledger.queries[0][1]==(store.EVENT_SOURCE,'42','42')
+    assert ledger.queries[1][1]==(store.EVENT_SOURCE,'PLAN','PLAN','42','42')
 
 
 def test_latest_confirmed_remains_strongest_and_exact_owner_packet(ledger):
@@ -189,6 +192,8 @@ def test_unresolved_conflicting_dates_and_envelope_fail_closed(ledger):
 def test_unresolved_lookup_existing_indexes_and_three_second_bound(ledger,db):
     import time, os
     from pathlib import Path
+    if not os.environ.get('ROOTLINE_INDEX69_REPORT'):
+        pytest.skip('explicit optional inventory benchmark report path required')
     ledger.add('old',packet('OLD','ambiguous',answer='unchanged historical packet'))
     with connection() as c:
         for start in range(1,60001,10000):
@@ -217,3 +222,135 @@ def test_unresolved_lookup_existing_indexes_and_three_second_bound(ledger,db):
     target=Path(os.environ['ROOTLINE_INDEX69_REPORT'])
     target.write_text(json.dumps({'rows':60001,'seconds':measurements,'plans':plans,
         'indexes':'existing source/time and conversation/time only','statement_timeout_ms':3000},indent=2),encoding='utf-8')
+
+
+# Frozen pre-pushdown selection oracle. The complete selected body is compared,
+# including legacy JSON text/null semantics; no narrowed payload is the oracle.
+_PRE_PUSHDOWN_DELIVERED_SQL = "select body from (\n                    select review_json->'rootline_reassessment' as body,\n                           created_at,review_event_id\n                    from public.sam_live_stock_conversation_review_events\n                    where event_source=%s\n                    order by created_at desc,review_event_id desc offset 0\n                ) ordered_source\n                where body->>'owner_user_id'=%s and body->>'chat_id'=%s\n                  and body->>'delivery_state'='delivered'\n                order by created_at desc,review_event_id desc limit 1"
+
+def _assert_latest_delivery_sql_equivalent(ledger,db):
+    before=len(ledger.queries)
+    loaded=ledger.load()
+    actual_sql,params=ledger.queries[before]
+    assert params==(store.EVENT_SOURCE,'42','42')
+    with connection() as c:
+        reference=c.execute(db.query(_PRE_PUSHDOWN_DELIVERED_SQL),params).fetchall()
+        actual=c.execute(db.query(actual_sql),params).fetchall()
+    assert actual==reference
+    return loaded
+
+@pytest.mark.parametrize('latest',[
+    None,[],False,3,'{"delivery_state":"delivered"}',{},
+    {'owner_user_id':None,'chat_id':'42','delivery_state':'delivered'},
+    {'owner_user_id':'42','chat_id':None,'delivery_state':'delivered'},
+    packet('OTHER',owner='99',provider_message_id='foreign'),
+    dict(packet('OTHER',provider_message_id='foreign-chat'),chat_id='99'),
+    packet('PENDING',state='pending',provider_message_id='not-confirmed'),
+    packet('AMBIGUOUS',state='ambiguous',provider_message_id='not-confirmed'),
+    packet(None,provider_message_id='unbound-latest'),
+    packet(owner=42,provider_message_id='legacy-number'),
+])
+def test_delivered_filter_pushdown_exact_json_and_recipient_equivalence(ledger,db,latest):
+    ledger.add('pending',packet(state='pending',answer='retained plan'),0)
+    ledger.add('confirmed',packet(provider_message_id='confirmed'),1)
+    ledger.add('latest',latest,2,conversation='latest')
+    _assert_latest_delivery_sql_equivalent(ledger,db)
+
+def test_delivered_filter_pushdown_null_timestamp_and_tie_equivalence(ledger,db):
+    ledger.add('a',packet('A',provider_message_id='a'),0)
+    ledger.add('z',packet('Z',provider_message_id='z'),0)
+    assert _assert_latest_delivery_sql_equivalent(ledger,db)['provider_message_id']=='z'
+    with connection() as c:
+        c.execute(db.query('insert into public.sam_live_stock_conversation_review_events values(%s,%s,%s,%s,%s)'),
+            ('null-created-at',store.EVENT_SOURCE,None,Jsonb({'rootline_reassessment':packet('NULLTIME',provider_message_id='nulltime')}),'NULLTIME'))
+    assert _assert_latest_delivery_sql_equivalent(ledger,db)['provider_message_id']=='nulltime'
+
+def test_delivered_filter_pushdown_large_history_preserves_full_enrichment(ledger,db):
+    answer='R\u00e9sum\u00e9 \u6f22\U0001f33f '*32768
+    ledger.add('pending',packet(state='pending',answer=answer,zones=[{'zone_id':'A12345'}]),0)
+    ledger.add('confirmed',packet(provider_message_id='confirmed'),1)
+    with connection() as c:
+        c.execute(db.query("""insert into public.sam_live_stock_conversation_review_events
+            select 'large-observation-'||i,%s,%s::timestamptz+i*interval '1 second',
+              jsonb_build_object('rootline_reassessment',jsonb_build_object('identity','OBS-'||i,
+                'owner_user_id','42','chat_id','42','delivery_state','observation_only',
+                'detail',repeat(md5(i::text),256))),'OBS-'||i
+            from generate_series(2,2049) i"""),(store.EVENT_SOURCE,NOW))
+    result=_assert_latest_delivery_sql_equivalent(ledger,db)
+    assert result['answer']==answer and result['zones']==[{'zone_id':'A12345'}]
+    assert result['provider_message_id']=='confirmed' and result['delivery_state']=='delivered'
+
+
+def test_delivered_timestamp_search_empty_and_entire_tie_bucket(ledger,db):
+    assert _assert_latest_delivery_sql_equivalent(ledger,db) is None
+    with connection() as c:
+        c.execute(db.query("""insert into public.sam_live_stock_conversation_review_events
+            select 'tie-'||lpad(i::text,4,'0'),%s,%s::timestamptz,
+              jsonb_build_object('rootline_reassessment',jsonb_build_object('identity','TIE-'||i,
+                'owner_user_id','42','chat_id','42','delivery_state','delivered',
+                'provider_message_id','tie-'||i)),'TIE-'||i
+            from generate_series(0,127) i"""),(store.EVENT_SOURCE,NOW))
+    assert _assert_latest_delivery_sql_equivalent(ledger,db)['provider_message_id']=='tie-127'
+
+
+def test_delivered_timestamp_search_null_bucket_filters_and_tie_order(ledger,db):
+    ledger.add('dated',packet('DATED',provider_message_id='dated'),0)
+    with connection() as c:
+        for key,body in [('null-a',packet('NULL-A',provider_message_id='null-a')),
+                         ('null-z',packet('NULL-Z',provider_message_id='null-z')),
+                         ('zz-foreign',packet('FOREIGN',owner='99',provider_message_id='foreign')),
+                         ('zzz-pending',packet('PENDING',state='pending',provider_message_id='pending'))]:
+            c.execute(db.query('insert into public.sam_live_stock_conversation_review_events values(%s,%s,%s,%s,%s)'),
+                (key,store.EVENT_SOURCE,None,Jsonb({'rootline_reassessment':body}),body['identity']))
+    assert _assert_latest_delivery_sql_equivalent(ledger,db)['provider_message_id']=='null-z'
+
+
+@pytest.mark.parametrize('field',['owner_user_id','chat_id'])
+def test_delivered_index_does_not_bound_legacy_recipient_text(ledger,db,field):
+    ledger.add('confirmed',packet(provider_message_id='confirmed'))
+    ledger.add('oversized-recipient',dict(packet('OVERSIZED',provider_message_id='foreign'),**{field:'legacy-'*4096}),1)
+    assert _assert_latest_delivery_sql_equivalent(ledger,db)['provider_message_id']=='confirmed'
+
+
+@pytest.mark.parametrize('mode',['force_custom_plan','force_generic_plan'])
+def test_delivered_partial_index_large_history_prepared_modes(ledger,db,mode):
+    import time
+    from psycopg import sql
+    ledger.add('pending',packet(state='pending',answer='retained answer',zones=[{'zone_id':'A12345'}]),0)
+    ledger.add('confirmed',packet(provider_message_id='confirmed'),1)
+    assert _assert_latest_delivery_sql_equivalent(ledger,db)['provider_message_id']=='confirmed'
+    candidate,params=ledger.queries[0]
+    with connection() as c:
+        reference=c.execute(db.query(_PRE_PUSHDOWN_DELIVERED_SQL),params).fetchall()
+        for start in range(1,25001,2500):
+            c.execute(db.query("""insert into public.sam_live_stock_conversation_review_events
+                select 'mixed-history-'||i,
+                  case when i%%11=0 then 'other_source' else %s end,
+                  %s::timestamptz+i*interval '1 second',
+                  jsonb_build_object('rootline_reassessment',jsonb_build_object(
+                    'identity','HISTORY-'||i,
+                    'owner_user_id',case when i%%200=0 then '99' else '42' end,
+                    'chat_id',case when i%%100=0 then '99' else '42' end,
+                    'delivery_state',case when i%%100=0 then 'delivered' when i%%5=1 then 'pending' when i%%5=2 then 'ambiguous' else 'observation_only' end,
+                    'detail',(select string_agg(md5(i::text||':'||g::text),'') from generate_series(1,128) g))),
+                  'HISTORY-'||i
+                from generate_series(%s::integer,%s::integer) i"""),(store.EVENT_SOURCE,NOW,start,start+2499))
+        c.execute(db.query('analyze public.sam_live_stock_conversation_review_events'))
+        c.execute('set local plan_cache_mode='+mode)
+        pieces=db.query(candidate).split('%s')
+        assert len(pieces)==4
+        prepared=pieces[0]+'$1'+pieces[1]+'$2'+pieces[2]+'$3'+pieces[3]
+        c.execute('prepare delivered_lookup(text,text,text) as '+prepared)
+        invocation=sql.SQL('execute delivered_lookup({},{},{})').format(*(sql.Literal(x) for x in params))
+        elapsed=[]
+        for _ in range(2):
+            started=time.perf_counter();found=c.execute(invocation).fetchall();elapsed.append(time.perf_counter()-started)
+            assert found==reference
+        plan=c.execute(sql.SQL('explain (format json) ')+invocation).fetchone()[0]
+        def nodes(value):
+            yield value
+            for child in value.get('Plans',[]):yield from nodes(child)
+        assert any(n.get('Index Name')==DELIVERED_INDEX_NAME for n in nodes(plan[0]['Plan']))
+        assert max(elapsed)<3
+    result=ledger.load()
+    assert result['answer']=='retained answer' and result['provider_message_id']=='confirmed'

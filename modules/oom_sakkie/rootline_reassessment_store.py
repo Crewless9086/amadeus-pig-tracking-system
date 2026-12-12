@@ -57,19 +57,18 @@ def _load(action, identity, *, payload=None):
                 return latest
             else:
                 owner, chat = identity.split("|", 1)
-                # Use the existing source/time index in order, rather than
-                # sorting every observation. No age or intermediate row limit:
-                # observations cannot hide the last confirmed delivery.
-                cursor.execute("""select body from (
-                    select review_json->'rootline_reassessment' as body,
-                           created_at,review_event_id
+                # Keep the fixed source literal visible to generic partial-index plans.
+                # Filter the same recipient/delivery predicates before ordering.
+                # No age or intermediate row limit: observations cannot hide
+                # the last confirmed delivery; exact tie ordering is unchanged.
+                cursor.execute("""select review_json->'rootline_reassessment'
                     from public.sam_live_stock_conversation_review_events
                     where event_source=%s
-                    order by created_at desc,review_event_id desc offset 0
-                ) ordered_source
-                where body->>'owner_user_id'=%s and body->>'chat_id'=%s
-                  and body->>'delivery_state'='delivered'
-                order by created_at desc,review_event_id desc limit 1""",
+                      and event_source='oom_sakkie_rootline_reassessment'
+                      and review_json->'rootline_reassessment'->>'owner_user_id'=%s
+                      and review_json->'rootline_reassessment'->>'chat_id'=%s
+                      and review_json->'rootline_reassessment'->>'delivery_state'='delivered'
+                    order by created_at desc,review_event_id desc limit 1""",
                     (EVENT_SOURCE, owner, chat))
                 rows = cursor.fetchall()
                 if not rows:

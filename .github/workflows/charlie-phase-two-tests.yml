@@ -95,7 +95,7 @@ jobs:
           assert psycopg.__version__ == metadata.version('psycopg-binary') == os.environ['GMAIL_NATIVE_DRIVER']
           assert pq.__impl__ == 'binary'
           files=subprocess.check_output(['git','ls-files','-z']).decode().split('\0')
-          selected=[p for p in files if p and (p.startswith(('modules/charlie/','modules/agents/charlie_admin','scripts/charlie_email','deploy/certs/','tests/test_charlie_email','tests/test_charlie_gmail')) or p in ('app.py','scripts/run_render_production_migrations.py','.github/workflows/charlie-phase-two-tests.yml') or '20261206112436_charlie_gmail' in p)]
+          selected=[p for p in files if p and (p.startswith(('modules/charlie/','modules/agents/charlie_admin','scripts/charlie_email','deploy/certs/','tests/test_charlie_email','tests/test_charlie_gmail')) or p in ('app.py','scripts/run_render_production_migrations.py','scripts/rootline_accounting_index.py','supabase/migrations/20261212085206_rootline_reassessment_delivered_index.sql','.github/workflows/charlie-phase-two-tests.yml') or '20261206112436_charlie_gmail' in p)]
           with psycopg.connect(os.environ['CHARLIE_EMAIL_TEST_DATABASE_URL']) as db:
               assert db.info.dbname=='charlie_phase_two_test' and db.info.host=='127.0.0.1'
               server=db.info.server_version

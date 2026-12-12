@@ -63,7 +63,12 @@ ESKOM_CREATE_SQL = "CREATE INDEX CONCURRENTLY idx_rootline_eskom_device_created 
 ESKOM_COMPLETED_INDEX_NAME = 'idx_rootline_eskom_completed_execution'
 ESKOM_COMPLETED_EXPECTED_DEFINITION = "CREATE INDEX idx_rootline_eskom_completed_execution ON public.sam_live_stock_conversation_review_events USING btree ((((review_json -> 'rootline_execution'::text) ->> 'execution_id'::text))) WHERE ((event_source = 'rootline_irrigation_execution'::text) AND (((review_json -> 'rootline_execution'::text) ->> 'action'::text) = 'record_eskom_completed'::text))"
 ESKOM_COMPLETED_CREATE_SQL = "CREATE INDEX CONCURRENTLY idx_rootline_eskom_completed_execution ON public.sam_live_stock_conversation_review_events (((review_json->'rootline_execution'->>'execution_id'))) WHERE event_source='rootline_irrigation_execution' AND review_json->'rootline_execution'->>'action'='record_eskom_completed'"
-MIGRATION_IDS = frozenset((MIGRATION_ID, RESTORATION_MIGRATION_ID, CAMP_MIGRATION_ID, AUXILIARY_MIGRATION_ID, NOTIFICATION_MIGRATION_ID, BOREHOLE_MIGRATION_ID, PARENT_HISTORY_MIGRATION_ID, CONTAINMENT_MIGRATION_ID, REASSESSMENT_MIGRATION_ID, ESKOM_MIGRATION_ID))
+DELIVERED_MIGRATION_ID = '20261212085206_rootline_reassessment_delivered_index'
+DELIVERED_INDEX_NAME = 'idx_rootline_reassessment_delivered'
+DELIVERED_DESCRIPTION = 'Add exact recipient delivered-report lookup index; preserve full delivery history, timestamp ties and provider-proof semantics.'
+DELIVERED_EXPECTED_DEFINITION = "CREATE INDEX idx_rootline_reassessment_delivered ON public.sam_live_stock_conversation_review_events USING btree (created_at DESC, review_event_id DESC) WHERE ((event_source = 'oom_sakkie_rootline_reassessment'::text) AND (((review_json -> 'rootline_reassessment'::text) ->> 'delivery_state'::text) = 'delivered'::text))"
+DELIVERED_CREATE_SQL = "CREATE INDEX CONCURRENTLY idx_rootline_reassessment_delivered\nON public.sam_live_stock_conversation_review_events (created_at DESC, review_event_id DESC)\nWHERE event_source='oom_sakkie_rootline_reassessment'\n  AND review_json->'rootline_reassessment'->>'delivery_state'='delivered'"
+MIGRATION_IDS = frozenset((MIGRATION_ID, RESTORATION_MIGRATION_ID, CAMP_MIGRATION_ID, AUXILIARY_MIGRATION_ID, NOTIFICATION_MIGRATION_ID, BOREHOLE_MIGRATION_ID, PARENT_HISTORY_MIGRATION_ID, CONTAINMENT_MIGRATION_ID, REASSESSMENT_MIGRATION_ID, ESKOM_MIGRATION_ID, DELIVERED_MIGRATION_ID))
 
 
 def _contracts(migration_id):
@@ -92,6 +97,8 @@ def _contracts(migration_id):
         return ((ESKOM_INDEX_NAME, ESKOM_EXPECTED_DEFINITION, ESKOM_CREATE_SQL, "rootline_eskom_device_history_index"),
                 (ESKOM_COMPLETED_INDEX_NAME, ESKOM_COMPLETED_EXPECTED_DEFINITION,
                  ESKOM_COMPLETED_CREATE_SQL, "rootline_eskom_completion_index"))
+    if migration_id == DELIVERED_MIGRATION_ID:
+        return ((DELIVERED_INDEX_NAME, DELIVERED_EXPECTED_DEFINITION, DELIVERED_CREATE_SQL, 'rootline_reassessment_delivered_index'),)
     raise ValueError("unregistered_concurrent_index_migration")
 
 
