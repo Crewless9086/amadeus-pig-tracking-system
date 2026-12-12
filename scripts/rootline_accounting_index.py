@@ -68,7 +68,13 @@ DELIVERED_INDEX_NAME = 'idx_rootline_reassessment_delivered'
 DELIVERED_DESCRIPTION = 'Add exact recipient delivered-report lookup index; preserve full delivery history, timestamp ties and provider-proof semantics.'
 DELIVERED_EXPECTED_DEFINITION = "CREATE INDEX idx_rootline_reassessment_delivered ON public.sam_live_stock_conversation_review_events USING btree (created_at DESC, review_event_id DESC) WHERE ((event_source = 'oom_sakkie_rootline_reassessment'::text) AND (((review_json -> 'rootline_reassessment'::text) ->> 'delivery_state'::text) = 'delivered'::text))"
 DELIVERED_CREATE_SQL = "CREATE INDEX CONCURRENTLY idx_rootline_reassessment_delivered\nON public.sam_live_stock_conversation_review_events (created_at DESC, review_event_id DESC)\nWHERE event_source='oom_sakkie_rootline_reassessment'\n  AND review_json->'rootline_reassessment'->>'delivery_state'='delivered'"
-MIGRATION_IDS = frozenset((MIGRATION_ID, RESTORATION_MIGRATION_ID, CAMP_MIGRATION_ID, AUXILIARY_MIGRATION_ID, NOTIFICATION_MIGRATION_ID, BOREHOLE_MIGRATION_ID, PARENT_HISTORY_MIGRATION_ID, CONTAINMENT_MIGRATION_ID, REASSESSMENT_MIGRATION_ID, ESKOM_MIGRATION_ID, DELIVERED_MIGRATION_ID))
+NOTIFICATION_CANDIDATE_MIGRATION_ID = '20261212211759_rootline_notification_candidate_index'
+NOTIFICATION_CANDIDATE_INDEX_NAME = 'idx_rootline_notification_candidate_created'
+NOTIFICATION_CANDIDATE_DESCRIPTION = 'Add exact outer transition notification candidate index; preserve epoch, full history, notification policy and timestamp tie ordering.'
+NOTIFICATION_CANDIDATE_ACTIONS = ('mark_active', 'record_completed', 'mark_auxiliary_active', 'record_auxiliary_completed', 'record_auxiliary_control_pulse_stopped', 'mark_borehole_active', 'record_borehole_completed', 'record_eskom_completed')
+NOTIFICATION_CANDIDATE_EXPECTED_DEFINITION = "CREATE INDEX idx_rootline_notification_candidate_created ON public.sam_live_stock_conversation_review_events USING btree (event_source, created_at, review_event_id) WHERE (((review_json -> 'rootline_execution'::text) ->> 'action'::text) = ANY (ARRAY['mark_active'::text, 'record_completed'::text, 'mark_auxiliary_active'::text, 'record_auxiliary_completed'::text, 'record_auxiliary_control_pulse_stopped'::text, 'mark_borehole_active'::text, 'record_borehole_completed'::text, 'record_eskom_completed'::text]))"
+NOTIFICATION_CANDIDATE_CREATE_SQL = "CREATE INDEX CONCURRENTLY idx_rootline_notification_candidate_created ON public.sam_live_stock_conversation_review_events (event_source,created_at,review_event_id) WHERE review_json->'rootline_execution'->>'action'=any(ARRAY['mark_active','record_completed','mark_auxiliary_active','record_auxiliary_completed','record_auxiliary_control_pulse_stopped','mark_borehole_active','record_borehole_completed','record_eskom_completed']::text[])"
+MIGRATION_IDS = frozenset((MIGRATION_ID, RESTORATION_MIGRATION_ID, CAMP_MIGRATION_ID, AUXILIARY_MIGRATION_ID, NOTIFICATION_MIGRATION_ID, BOREHOLE_MIGRATION_ID, PARENT_HISTORY_MIGRATION_ID, CONTAINMENT_MIGRATION_ID, REASSESSMENT_MIGRATION_ID, ESKOM_MIGRATION_ID, DELIVERED_MIGRATION_ID, NOTIFICATION_CANDIDATE_MIGRATION_ID))
 
 
 def _contracts(migration_id):
@@ -99,6 +105,8 @@ def _contracts(migration_id):
                  ESKOM_COMPLETED_CREATE_SQL, "rootline_eskom_completion_index"))
     if migration_id == DELIVERED_MIGRATION_ID:
         return ((DELIVERED_INDEX_NAME, DELIVERED_EXPECTED_DEFINITION, DELIVERED_CREATE_SQL, 'rootline_reassessment_delivered_index'),)
+    if migration_id == NOTIFICATION_CANDIDATE_MIGRATION_ID:
+        return ((NOTIFICATION_CANDIDATE_INDEX_NAME, NOTIFICATION_CANDIDATE_EXPECTED_DEFINITION, NOTIFICATION_CANDIDATE_CREATE_SQL, "rootline_notification_candidate_index"),)
     raise ValueError("unregistered_concurrent_index_migration")
 
 
