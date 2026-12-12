@@ -50,12 +50,15 @@ def test_exact_first_apply_keeps_every_parent_row_and_non_delta_catalogue(fresh)
     assert len(email.expected_structure()["internal_triggers"]) == 16
 
 
+@pytest.mark.parametrize("builtin_owner", ["postgres", "supabase_admin"])
 @pytest.mark.parametrize("field,value", [(0,"other_schema"),(1,"other_table"),(2,"not_generated"),(3,"D"),
     (4,999),(5,"changed definition"),(6,"other_schema"),(7,"other_constraint"),(8,"p"),(9,True),(10,True),
     (11,False),(12,"other_schema"),(13,"other_table"),(14,"other_schema"),(15,"other_parent"),
     (16,"public"),(17,"different_function"),(18,"unexpected arguments"),(19,"other_function_owner")])
-def test_all_stable_trigger_fields_and_only_legitimate_identifiers(field,value):
-    expected = email.expected_structure()
+def test_all_stable_trigger_fields_and_only_legitimate_identifiers(field,value,builtin_owner):
+    from scripts.charlie_admin_ledger_contract import FK_FUNCTIONS
+    contract = {name: {"arguments": "", "owner": builtin_owner} for name in FK_FUNCTIONS}
+    expected = email.expected_structure(contract)
     # Reconstruct a physically shaped generated name/definition; the pure reader
     # must normalize only its legitimate OID, preserving every semantic field.
     raw = deepcopy(expected)
@@ -70,6 +73,44 @@ def test_all_stable_trigger_fields_and_only_legitimate_identifiers(field,value):
     except RuntimeError:
         return
     assert normalized != expected
+
+
+def test_builtin_expected_owner_is_bound_without_mutating_the_pinned_fixture():
+    from scripts.charlie_admin_ledger_contract import FK_FUNCTIONS
+    contract = {name: {"arguments": "", "owner": "supabase_admin"} for name in FK_FUNCTIONS}
+    original = email.expected_structure()
+    expected = email.expected_structure(contract)
+    assert {row[19] for row in original["internal_triggers"]} == {"postgres"}
+    assert {row[19] for row in expected["internal_triggers"]} == {"supabase_admin"}
+    for observed, fixture in zip(expected["internal_triggers"], original["internal_triggers"], strict=True):
+        assert observed[:19] == fixture[:19]
+    assert email.expected_structure() == original
+
+
+def _set_builtin_owner(db):
+    from psycopg import sql
+    from scripts.charlie_admin_ledger_contract import FK_FUNCTIONS
+    db.execute("create role gmail23_builtin_owner nologin")
+    for name in FK_FUNCTIONS:
+        db.execute(sql.SQL("alter function pg_catalog.{}() owner to gmail23_builtin_owner").format(sql.Identifier(name)))
+
+
+def test_actual_nonfixture_builtin_owner_first_apply_and_readback(fresh):
+    _set_builtin_owner(fresh)
+    before = email.prepare(fresh, rail._catalog_snapshot)
+    assert {item["owner"] for item in before["builtins"].values()} == {"gmail23_builtin_owner"}
+    fresh.execute(rail._load_sql(rail.ALLOWLIST[-1]))
+    assert email.verify(fresh, rail._catalog_snapshot, before=before)["parent_history_preserved_this_attempt"] is True
+    assert email.verify(fresh, rail._catalog_snapshot)["migration_log_present"] is True
+    # fresh rolls back the function/role changes together with the fixture.
+
+
+def test_builtin_owner_change_during_apply_is_not_accepted(fresh):
+    before = email.prepare(fresh, rail._catalog_snapshot)
+    fresh.execute(rail._load_sql(rail.ALLOWLIST[-1]))
+    _set_builtin_owner(fresh)
+    with pytest.raises(RuntimeError, match="parent_history_or_builtins_changed"):
+        email.verify(fresh, rail._catalog_snapshot, before=before)
 
 
 @pytest.mark.parametrize("sql", [

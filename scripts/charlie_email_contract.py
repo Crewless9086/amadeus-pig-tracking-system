@@ -49,11 +49,19 @@ def normalized_structure(manifest):
     return result
 
 
-def expected_structure():
+def expected_structure(function_contract=None):
     data = EXPECTED_PATH.read_bytes()
     if sha256(data).hexdigest() != EXPECTED_SHA256:
         raise RuntimeError("gmail23_expected_catalogue_source_changed")
-    return json.loads(data)
+    expected = json.loads(data)
+    if function_contract is not None:
+        # Builtin function custody belongs to this database, not the fixture's
+        # creator. Callers supply the validated, captured pg_catalog contract;
+        # every other trigger field remains the exact pinned fixture value.
+        for row in expected["internal_triggers"]:
+            function = function_contract[row[17]]
+            row[18], row[19] = function["arguments"], function["owner"]
+    return expected
 
 
 def security_custody(connection):
@@ -147,8 +155,13 @@ def prepare(connection, catalog_reader):
 
 
 def verify(connection, catalog_reader, *, before=None):
+    from scripts.charlie_admin_ledger_contract import _fk_function_contract
+    builtins = _fk_function_contract(connection)
+    if before is not None and before["builtins"] != builtins:
+        raise RuntimeError("gmail23_parent_history_or_builtins_changed")
+    expected = expected_structure(builtins)
     manifest = catalog_reader(connection, relations=list(NEW_RELATIONS), functions=[])[0]
-    if normalized_structure(manifest) != expected_structure():
+    if normalized_structure(manifest) != expected:
         raise RuntimeError("gmail23_exact_catalogue_required")
     _effective_access(connection)
     custody = security_custody(connection)
@@ -161,15 +174,14 @@ def verify(connection, catalog_reader, *, before=None):
     if connection.execute("select description from app_private.migration_log where migration_id=%s", (MIGRATION_ID,)).fetchall() != [(DESCRIPTION,)]:
         raise RuntimeError("gmail23_exact_log_required")
     if before is not None:
-        from scripts.charlie_admin_ledger_contract import _fk_function_contract
-        if before["builtins"] != _fk_function_contract(connection) or before["history"] != _parent_history(connection):
+        if before["history"] != _parent_history(connection):
             raise RuntimeError("gmail23_parent_history_or_builtins_changed")
         if any(before["role_custody"][key] != custody[key] for key in ("roles", "membership", "default_acls")):
             raise RuntimeError("gmail23_role_or_default_acl_changed")
         parent = deepcopy(catalog_reader(connection, relations=list(PARENTS), functions=[])[0])
         new_names = {tuple(name.split(".")) for name in NEW_RELATIONS}
         created_triggers = [row for row in parent["internal_triggers"] if tuple(row[12:14]) in new_names]
-        if normalized_structure({**manifest, "internal_triggers": created_triggers})["internal_triggers"] != expected_structure()["internal_triggers"]:
+        if normalized_structure({**manifest, "internal_triggers": created_triggers})["internal_triggers"] != expected["internal_triggers"]:
             raise RuntimeError("gmail23_parent_trigger_delta_changed")
         created_fks = [row for row in parent["foreign_keys"] if tuple(row[2:4]) in new_names]
         if created_fks != manifest["foreign_keys"]:

@@ -133,3 +133,20 @@ def test_rootline22_index_drift_cannot_be_repaired_or_hidden_by_gmail(applied22)
         for relation in email.NEW_RELATIONS:
             assert db.execute("select to_regclass(%s)", (relation,)).fetchone()[0] is None
         assert not accounting.verify_index(db, required=False, migration_id=accounting.ESKOM_MIGRATION_ID)
+
+
+def test_replay_full_checkpoint_rejects_builtin_owner_drift(applied22):
+    from tests.test_charlie_email_migration_contract import _set_builtin_owner
+    rail.run(security.legacy.DATABASE_URL, security.legacy.ENV)
+    unchanged = snapshot()
+    with security.db() as db:
+        try:
+            _set_builtin_owner(db)
+            # A current builtin remains structurally valid, but the full stored
+            # catalogue must still reject a change since the accepted apply.
+            assert email.verify(db, rail._catalog_snapshot)["migration_log_present"] is True
+            with pytest.raises(RuntimeError, match="migration_catalog_drift"):
+                rail._verify_catalog_checkpoint(db, service_id=security.legacy.ENV["RENDER_SERVICE_ID"])
+        finally:
+            db.rollback()
+    assert snapshot() == unchanged
