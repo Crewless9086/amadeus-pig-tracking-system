@@ -755,8 +755,10 @@ def _build_power_alert_candidates(row, now_utc):
         ))
 
     grid_power = _float_or_none(grid_power)
-    grid_is_active = bool(grid_active) or abs(grid_power or 0) > POWER_ALERT_RULES["grid_power_w"]
-    if grid_is_active:
+    # A live grid connection also carries export. Negative measured power is
+    # export in _grid_state and must never be presented as Eskom consumption.
+    grid_is_importing = grid_power is not None and grid_power > POWER_ALERT_RULES["grid_power_w"]
+    if grid_is_importing:
         candidates.append(_power_alert_candidate(
             "grid_active",
             "POWER_GRID_ACTIVE",
@@ -764,6 +766,16 @@ def _build_power_alert_candidates(row, now_utc):
             f"Eskom/grid power is being used. Grid power: {_fmt_watts(grid_power)}.",
             event_at,
             {**details_base, "grid_power_w": grid_power, "threshold_w": POWER_ALERT_RULES["grid_power_w"]},
+        ))
+
+    elif grid_active and grid_power is None:
+        candidates.append(_power_alert_candidate(
+            "grid_active",
+            "POWER_GRID_ACTIVE",
+            "warning",
+            "The grid connection is active; current grid import or export is unconfirmed.",
+            event_at,
+            {**details_base, "grid_power_w": None, "threshold_w": POWER_ALERT_RULES["grid_power_w"]},
         ))
 
     generator_power = _float_or_none(generator_power)

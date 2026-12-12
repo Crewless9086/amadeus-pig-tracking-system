@@ -1,4 +1,4 @@
-"""Exact Gmail22 schema, effective ACL, parent preservation and full trigger custody."""
+"""Exact Gmail23 schema, effective ACL, parent preservation and full trigger custody."""
 
 from copy import deepcopy
 from hashlib import sha256
@@ -29,9 +29,11 @@ def fresh(setup):
             db.rollback()
 
 
-def test_frozen_prior21_prefix_sql_and_three_new_relations_plus_private_custody():
-    assert len(rail.ALLOWLIST) == 22
+def test_frozen_prior22_prefix_sql_and_three_new_relations_plus_private_custody():
+    assert len(rail.ALLOWLIST) == 23
     assert rail.ALLOWLIST[-1].migration_id == email.MIGRATION_ID
+    assert rail.ALLOWLIST[-2].migration_id == rail.accounting_index.ESKOM_MIGRATION_ID
+    assert email.PRIOR_PREFIX_SHA256 == "16519128613097a8c696c5f4c0d82a49254bfd7ff1085ad9370dddc887738be9"
     assert rail._json_sha256(rail._allowlist_payload(rail.ALLOWLIST[:-1])) == email.PRIOR_PREFIX_SHA256
     assert sha256((rail.REPO_ROOT / "supabase/migrations" / email.FILENAME).read_bytes()).hexdigest() == email.SQL_SHA256
     assert rail._rootline_catalog_scope(rail.ALLOWLIST)[0] == rail._rootline_catalog_scope(rail.ALLOWLIST[:-1])[0] + list(email.RELATIONS)
@@ -135,9 +137,9 @@ def test_nonpublic_acl_and_all_existing_private_history_retained(fresh):
 
 
 def test_residual_inherited_column_access_rejects_whole_transaction(fresh):
-    fresh.execute("create role gmail22_inherited_reader nologin")
-    fresh.execute("grant gmail22_inherited_reader to anon")
-    fresh.execute("grant select(content) on public.charlie_conversation_messages to gmail22_inherited_reader")
+    fresh.execute("create role gmail23_inherited_reader nologin")
+    fresh.execute("grant gmail23_inherited_reader to anon")
+    fresh.execute("grant select(content) on public.charlie_conversation_messages to gmail23_inherited_reader")
     before = email.prepare(fresh, rail._catalog_snapshot)
     fresh.execute(rail._load_sql(rail.ALLOWLIST[-1]))
     with pytest.raises(RuntimeError, match="effective_access"):

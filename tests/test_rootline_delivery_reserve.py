@@ -143,13 +143,12 @@ def test_expired_reporting_budget_does_not_skip_mandatory_safety(timed_gateway):
     assert not sends
 
 
-@pytest.mark.parametrize("state_cost",[0.5,3])
+@pytest.mark.parametrize("state_cost",[0.5,7])
 def test_live_cost_plan_preparation_precedes_transition_but_delivery_does_not(timed_gateway,state_cost):
     run,trace,events,sends,states,schedules,pending,costs=timed_gateway
-    # Measured61s control plus6s entry overhead and13s transition recovery.
-    # Delivery-store costs are explicit scenarios, not measured live timings;
-    # early preparation succeeds in both, while slow delivery still defers.
-    costs.update(safety=37,control=30,programme=2,transition=13,evidence=6.3,receipt=1.8,state=state_cost)
+    # Synthetic admitted preparation leaves the entire existing25s minimum.
+    # The slower delivery store must still hit the unchanged40s claim reserve.
+    costs.update(safety=25,control=30,programme=2,transition=13,evidence=6.3,receipt=1.8,state=state_cost)
     result,_=run();names=[name for name,_ in trace]
     assert names.index('mandatory_off')<names.index('due_program')<names.index('current_evidence')<names.index('receipt')<names.index('transition')
     assert names.count('current_evidence')==names.count('receipt')==names.count('transition')==1
@@ -168,10 +167,10 @@ def test_live_cost_plan_preparation_precedes_transition_but_delivery_does_not(ti
 @pytest.mark.parametrize('failure',['evidence','receipt','deadline'])
 def test_failed_early_preparation_is_cached_and_does_not_skip_transition(timed_gateway,failure):
     run,trace,events,sends,states,schedules,pending,costs=timed_gateway
-    costs.update(safety=37,control=30,programme=2,transition=13,evidence=6.3,receipt=1.8,transition_notice=True)
+    costs.update(safety=25,control=30,programme=2,transition=13,evidence=6.3,receipt=1.8,transition_notice=True)
     if failure=='evidence':costs['evidence_failure']=True
     elif failure=='receipt':costs['receipt_failure']=True
-    else:costs['evidence']=20
+    else:costs['evidence']=29
     result,_=run();names=[name for name,_ in trace]
     assert names.count('current_evidence')==names.count('transition')==1
     assert names.count('receipt')==(1 if failure=='receipt' else 0)
@@ -181,3 +180,17 @@ def test_failed_early_preparation_is_cached_and_does_not_skip_transition(timed_g
     assert result['telegram_sends']==len(sends)
     if failure!='deadline':assert len(sends)>=1
     else:assert not sends and not any(r.get('state')=='delivery_attempted' for r in events.values())
+
+
+@pytest.mark.parametrize('state_cost',[0.5,3])
+def test_constrained_preparation_is_explicit_no_work_and_does_not_skip_transition(timed_gateway,state_cost):
+    run,trace,events,sends,states,schedules,pending,costs=timed_gateway
+    # Keep the former constrained latency profile as a truthful no-work case.
+    costs.update(safety=37,control=30,programme=2,transition=13,evidence=6.3,receipt=1.8,state=state_cost)
+    result,_=run();names=[name for name,_ in trace]
+    assert 'current_evidence' not in names and 'receipt' not in names
+    assert names.count('mandatory_off')==names.count('control')==names.count('transition')==1
+    assert result['daily_plan_stage']=='not_started'
+    assert result['daily_plan_status']=='reporting_preparation_not_admitted'
+    assert result['report_effects_unknown'] is False and result['plan_delivery_status']=='current_irrigation_plan_delivery_unconfirmed'
+    assert result['equipment_notification_status']=='none' and not sends

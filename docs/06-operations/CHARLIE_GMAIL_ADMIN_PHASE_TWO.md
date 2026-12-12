@@ -111,8 +111,11 @@ the actual Gmail thread. On-demand status uses the same canonical ledger.
 ## Database and release boundary
 
 The CLI-generated migration `20261206112436_charlie_gmail_readonly_admin` appends
-only Gmail22 after the exact receipted21-entry prefix
-`e5bd8b9629608a761752002a2c6ad5e32b67f3868cfe8f096375e4eb007b3d30`.
+only Gmail23 after the exact receipted22-entry ROOTLINE prefix
+`16519128613097a8c696c5f4c0d82a49254bfd7ff1085ad9370dddc887738be9`.
+That prefix includes the already-applied Eskom history index. The SQL identifier
+is unchanged because this Gmail migration has never been applied; its governed
+ordinal is23. The old Gmail22 candidate and its evidence remain historical.
 It creates two private connector/OAuth-state tables and one public-schema source
 link table with RLS and no anon/authenticated/PUBLIC access. The fixed catalogue
 contract verifies all new structure/internal FK fields, effective table/column
@@ -130,7 +133,7 @@ No unrelated table, shared role/default privilege or farm rail is changed.
 Prior receipts/checkpoints are not rewritten or rebased.
 
 ROOTLINE owns shared release serialization. Reconcile actual current main,
-exact candidate/CI/admission, existing21prefix, defaults/roles, settings/scheduler
+exact candidate/CI/admission, existing22prefix, defaults/roles, settings/scheduler
 and live-worker continuity before any migration/configuration/deploy. Keep the
 email flag off until schema/configuration and the bounded acceptance slot are
 ready. No new migration entrypoint or arbitrary SQL job is introduced.

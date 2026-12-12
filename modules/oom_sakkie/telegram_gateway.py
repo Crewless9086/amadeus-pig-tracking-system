@@ -1306,8 +1306,12 @@ def handle_rootline_reassessment_trigger(payload, headers=None, environ=None, *,
             if plan_context["error"] is not None:
                 raise plan_context["error"]
             try:
-                remaining_seconds()
-                plan_context.update(stage="evidence_load", work_started=True)
+                # Admission uses the existing preparation allowance. A short
+                # window defers before recovery, evidence or canonical writes;
+                # later consumers retain this exact cached no-work decision.
+                plan_context["evidence_status"] = "reporting_preparation_not_admitted"
+                remaining_seconds(minimum=REPORT_MINIMUM_SECONDS)
+                plan_context.update(stage="evidence_load", evidence_status="", work_started=True)
                 current = scheduled_loader()
                 if current.get("success") is not True:
                     plan_context["evidence_status"] = current.get("status") or current.get("reason")

@@ -1207,3 +1207,44 @@ Use the already loaded parent and pinned programme; no additional polling is
 required. Completed pulses, closed/expired parents, disabled or owner-paused
 injection and excluded camps release this deferral. Never interrupt an already
 owned mixer duty to manufacture an injection slot or extend the camp deadline.
+
+
+## Owner-approved hybrid borehole source selection — 10 December 2026
+
+The owner confirmed that the hybrid pump automatically selects its separate
+solar supply or AC when needed, and approved keeping AC backup available
+whenever the existing operating rules permit. This supersedes the20November
+instruction and contrary earlier text that use instantaneous household Sunsynk
+PV at or above1.5kW to stop AC backup or veto a new eligible AC start. The
+historical instructions remain preserved above; AC OFF still does not prove
+that separate-solar pumping stopped, and AC ON does not prove water delivery.
+
+Let the pump controller select solar or AC. Retain the saved1500W value and its
+history as an advisory household-solar reference, explicitly labelled advisory;
+changing or crossing that reference must not operate the AC switch. It is not
+a new pump-availability measurement. No new meter, platform, threshold,
+cooldown, artificial runtime cap or schedule is authorized by this correction.
+
+Keep the current30% battery floor and existing owner settings unchanged. Valid,
+fresh, nonconflicting battery/grid evidence still governs backup availability:
+SOC above the selected floor or measured positive grid supply supports it;
+at or below the floor without that grid supply it remains ineligible. Negative
+grid power is not positive supply. The independent Eskom30/35 and mixer rules
+are unchanged. Boolean, nonfinite or otherwise invalid SOC/grid/solar evidence
+is unavailable, never a numeric0/1 permission. Missing power cannot authorize
+a new ON and does not abandon existing owned supervision or due OFF duties.
+
+Preserve weather/rain handling, forecast and rain reassessment, explicit owner
+OFF and manual isolation, installed protections, exact commissioned identity,
+standing authority, current flags, single ownership, command ambiguity and
+no-ON-retry safeguards. Preserve every original execution, stop obligation,
+receipt and setting history. Existing commissioned/policy tags and the saved
+solar reference retain identity/history; they do not restore the superseded
+household-PV switching rule. No controller reconfiguration or historical
+database rewrite is implied.
+
+Record controller acceptance separately from independently observed state,
+pumping, flow, delivered water and energy. The approved rule is not proof that
+its source is deployed or that the complete unattended outcome is achieved;
+exact-source release and later natural canonical/provider/owner-visible
+acceptance remain required.

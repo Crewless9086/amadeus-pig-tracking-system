@@ -1,4 +1,4 @@
-"""Closed Gmail22 catalogue/preservation contract; no apply CLI or selectable SQL."""
+"""Closed Gmail23 catalogue/preservation contract; no apply CLI or selectable SQL."""
 
 from copy import deepcopy
 from hashlib import sha256
@@ -11,12 +11,12 @@ FILENAME = MIGRATION_ID + ".sql"
 DESCRIPTION = "Add private Gmail readonly connector custody and source-linked Admin intake metadata."
 SQL_SHA256 = "0f5f24ac9d790911c724ed7f988cfee364ac768836e4d9e2ed562d0f44a2c3ac"
 EXPECTED_SHA256 = "ad697d4484823068fd92d46e6e4ef96d316ebdbdc5e9893f8a972ba27e60fffd"
-PRIOR_PREFIX_SHA256 = "e5bd8b9629608a761752002a2c6ad5e32b67f3868cfe8f096375e4eb007b3d30"
+PRIOR_PREFIX_SHA256 = "16519128613097a8c696c5f4c0d82a49254bfd7ff1085ad9370dddc887738be9"
 NEW_RELATIONS = ("app_private.charlie_gmail_connections", "app_private.charlie_gmail_oauth_states", "public.charlie_email_sources")
 PRIVATE_RAILS = tuple("public." + name for name in (
     "charlie_owner_bindings", "charlie_conversation_threads", "charlie_conversation_messages",
     "charlie_owner_intents", "charlie_tool_executions", "charlie_notification_outbox"))
-# Bindings/messages already belong to the historical prefix21 catalogue.
+# Bindings/messages already belong to the historical prefix22 catalogue.
 RELATIONS = NEW_RELATIONS + tuple(name for name in PRIVATE_RAILS if name not in (
     "public.charlie_owner_bindings", "public.charlie_conversation_messages"))
 ACCESS_RELATIONS = NEW_RELATIONS + PRIVATE_RAILS
@@ -37,12 +37,12 @@ def normalized_structure(manifest):
     seen = set()
     for row in result["internal_triggers"]:
         if len(row) != 20 or not re.fullmatch(r"RI_ConstraintTrigger_[ac]_[1-9][0-9]{0,9}", row[2]):
-            raise RuntimeError("gmail22_generated_trigger_identity_invalid")
+            raise RuntimeError("gmail23_generated_trigger_identity_invalid")
         oid = int(row[2].rsplit("_", 1)[1])
         kind = "c" if row[:2] == row[12:14] else "a"
         prefix = 'CREATE CONSTRAINT TRIGGER "' + row[2] + '" '
         if oid > 4294967295 or oid in seen or not row[5].startswith(prefix) or not row[2].startswith("RI_ConstraintTrigger_" + kind + "_"):
-            raise RuntimeError("gmail22_generated_trigger_definition_invalid")
+            raise RuntimeError("gmail23_generated_trigger_definition_invalid")
         seen.add(oid)
         row[2], row[5] = "<generated>", 'CREATE CONSTRAINT TRIGGER "<generated>" ' + row[5][len(prefix):]
     result["internal_triggers"].sort(key=canonical)
@@ -52,7 +52,7 @@ def normalized_structure(manifest):
 def expected_structure():
     data = EXPECTED_PATH.read_bytes()
     if sha256(data).hexdigest() != EXPECTED_SHA256:
-        raise RuntimeError("gmail22_expected_catalogue_source_changed")
+        raise RuntimeError("gmail23_expected_catalogue_source_changed")
     return json.loads(data)
 
 
@@ -104,7 +104,7 @@ def _effective_access(connection):
         exists(select 1 from relations t cross join unnest(array['SELECT','INSERT','UPDATE','DELETE']) p(name)
             where not has_table_privilege(current_user,t.name,p.name))""", (list(ACCESS_RELATIONS),)).fetchone()
     if table_access or column_access or backend_missing:
-        raise RuntimeError("gmail22_effective_access_contract_failed")
+        raise RuntimeError("gmail23_effective_access_contract_failed")
 
 
 def _parent_history(connection):
@@ -116,7 +116,7 @@ def _parent_history(connection):
         query = sql.SQL('''select {key},octet_length(convert_to(to_jsonb(t)::text,'UTF8')),
             sha256(convert_to(to_jsonb(t)::text,'UTF8')) from only {table} t order by {key} collate "C"''').format(
                 key=sql.Identifier(key), table=sql.Identifier(schema, name))
-        with connection.cursor(name="gmail22_" + key) as cursor:
+        with connection.cursor(name="gmail23_" + key) as cursor:
             cursor.execute(query)
             while rows := cursor.fetchmany(500):
                 for identity, length, row_hash in rows:
@@ -133,9 +133,9 @@ def _parent_history(connection):
 def prepare(connection, catalog_reader):
     for relation in NEW_RELATIONS:
         if connection.execute("select to_regclass(%s)", (relation,)).fetchone()[0] is not None:
-            raise RuntimeError("gmail22_unreceipted_relation")
+            raise RuntimeError("gmail23_unreceipted_relation")
     if connection.execute("select exists(select 1 from app_private.migration_log where migration_id=%s)", (MIGRATION_ID,)).fetchone()[0]:
-        raise RuntimeError("gmail22_unreceipted_log")
+        raise RuntimeError("gmail23_unreceipted_log")
     connection.execute("set local lock_timeout='1s'")
     from psycopg import sql
     connection.execute(sql.SQL("lock table {} in share mode").format(sql.SQL(",").join(
@@ -149,31 +149,31 @@ def prepare(connection, catalog_reader):
 def verify(connection, catalog_reader, *, before=None):
     manifest = catalog_reader(connection, relations=list(NEW_RELATIONS), functions=[])[0]
     if normalized_structure(manifest) != expected_structure():
-        raise RuntimeError("gmail22_exact_catalogue_required")
+        raise RuntimeError("gmail23_exact_catalogue_required")
     _effective_access(connection)
     custody = security_custody(connection)
     for row in custody["direct_acl"]:
         if ".".join(row[:2]) in NEW_RELATIONS and (row[2] != "table" or row[4] not in ("postgres", "service_role") or row[5] != "postgres" or row[7] is not False):
-            raise RuntimeError("gmail22_unreviewed_acl")
+            raise RuntimeError("gmail23_unreviewed_acl")
     private = catalog_reader(connection, relations=list(PRIVATE_RAILS), functions=[])[0]
     if len(private["relations"]) != len(PRIVATE_RAILS) or any(row[5] is not True for row in private["relations"]):
-        raise RuntimeError("gmail22_private_rails_rls_required")
+        raise RuntimeError("gmail23_private_rails_rls_required")
     if connection.execute("select description from app_private.migration_log where migration_id=%s", (MIGRATION_ID,)).fetchall() != [(DESCRIPTION,)]:
-        raise RuntimeError("gmail22_exact_log_required")
+        raise RuntimeError("gmail23_exact_log_required")
     if before is not None:
         from scripts.charlie_admin_ledger_contract import _fk_function_contract
         if before["builtins"] != _fk_function_contract(connection) or before["history"] != _parent_history(connection):
-            raise RuntimeError("gmail22_parent_history_or_builtins_changed")
+            raise RuntimeError("gmail23_parent_history_or_builtins_changed")
         if any(before["role_custody"][key] != custody[key] for key in ("roles", "membership", "default_acls")):
-            raise RuntimeError("gmail22_role_or_default_acl_changed")
+            raise RuntimeError("gmail23_role_or_default_acl_changed")
         parent = deepcopy(catalog_reader(connection, relations=list(PARENTS), functions=[])[0])
         new_names = {tuple(name.split(".")) for name in NEW_RELATIONS}
         created_triggers = [row for row in parent["internal_triggers"] if tuple(row[12:14]) in new_names]
         if normalized_structure({**manifest, "internal_triggers": created_triggers})["internal_triggers"] != expected_structure()["internal_triggers"]:
-            raise RuntimeError("gmail22_parent_trigger_delta_changed")
+            raise RuntimeError("gmail23_parent_trigger_delta_changed")
         created_fks = [row for row in parent["foreign_keys"] if tuple(row[2:4]) in new_names]
         if created_fks != manifest["foreign_keys"]:
-            raise RuntimeError("gmail22_parent_fk_delta_changed")
+            raise RuntimeError("gmail23_parent_fk_delta_changed")
         parent["internal_triggers"] = [row for row in parent["internal_triggers"] if row not in created_triggers]
         parent["foreign_keys"] = [row for row in parent["foreign_keys"] if row not in created_fks]
         expected_parent = deepcopy(before["parents"])
@@ -188,9 +188,9 @@ def verify(connection, catalog_reader, *, before=None):
             if not (".".join(row[:2]) in PRIVATE_RAILS and row[4] in PUBLIC_ROLES)]
         actual_old_acl = [row for row in custody["direct_acl"] if ".".join(row[:2]) in PRIVATE_RAILS]
         if actual_old_acl != expected_acl:
-            raise RuntimeError("gmail22_nonpublic_or_column_acl_changed")
+            raise RuntimeError("gmail23_nonpublic_or_column_acl_changed")
         if parent != expected_parent:
-            raise RuntimeError("gmail22_unrelated_parent_catalogue_changed")
+            raise RuntimeError("gmail23_unrelated_parent_catalogue_changed")
     return {"migration_log_present": True, "email_catalogue_sha256": sha256(canonical(manifest)).hexdigest(),
         "security_custody_sha256": sha256(canonical(custody)).hexdigest(), "public_client_access": False,
         "parent_history_preserved_this_attempt": before is not None}

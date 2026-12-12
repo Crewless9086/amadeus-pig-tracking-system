@@ -105,3 +105,16 @@ If confidence is below 96%, CHARLIE CORE must either reduce scope, add checkpoin
 Beacon is officially a shared Marketing department under CHARLIE.
 
 Beacon should support multiple businesses and environments, not only Amadeus Farm.
+
+
+## 2026-12-10 — Hybrid borehole AC-backup source selection
+
+The owner confirmed that the pump automatically selects separate solar or AC
+and approved keeping AC backup available under the existing battery/grid,
+weather/rain and safety rules. Household Sunsynk PV crossing1500W no longer
+switches AC or vetoes an otherwise eligible start. Preserve the saved value as
+advisory, the30% floor and all owner/manual, protection, ownership, shutdown,
+ambiguity and history safeguards. This supersedes the20November sunshine-OFF
+condition only; it adds no threshold, timer, platform or proof of pumping.
+The focused ROOTLINE Water And Energy Rules carry the reconciled operating
+contract. Implementation, source release and live acceptance remain separate.

@@ -110,6 +110,7 @@ def run_eskom_cycle(*, power, configuration, canonical, store, now=None,
             and value.get("online") is True and value.get("state") in {"ON","OFF"}
             and value.get("evidence_id") and at.tzinfo and timedelta(0)<=read_at-at<=timedelta(minutes=2)) else None
     commands=0; writes=False
+    failure_stage="history_load"
     try:
         events=store("load_eskom_events",key)
         completed={row["execution_id"] for row in events if row.get("action")=="record_eskom_completed"}
@@ -137,6 +138,7 @@ def run_eskom_cycle(*, power, configuration, canonical, store, now=None,
                 last_verified_state=cached.get("last_verified_state"),
                 last_verified_at=cached.get("last_verified_at"),
                 current_controller_state="Unknown")
+        failure_stage="initial_readback"
         try:
             observed=current()
         except Exception:
@@ -151,12 +153,14 @@ def run_eskom_cycle(*, power, configuration, canonical, store, now=None,
             if (len(pending)!=1 or pending[0]["execution_id"] not in outcomes
                     or observed["state"]!=pending[0].get("desired_state")):
                 return result("eskom_command_reconciliation_required",success=False)
+            failure_stage="complete"
             saved=store("record_eskom_completed",{**pending[0],"readback":observed})
             return result("eskom_command_reconciled" if saved.get("success") else "eskom_completion_persistence_unproven",
                 success=saved.get("success") is True,writes_farm_data=saved.get("created") is True)
         decision=managed_energy_decision(power,now=clock(),owner_controls=owner_controls,owner_request=owner_request)
         desired=decision["eskom_requested_state"]
         if owner_request and desired == observed["state"] and allow_new_commands:
+            failure_stage="complete"
             satisfied = store("satisfy_owner_eskom_request", {
                 "owner_request_id": owner_request["request_id"], "device_key": key,
                 "desired_state": desired, "previous_readback": observed})
@@ -172,6 +176,7 @@ def run_eskom_cycle(*, power, configuration, canonical, store, now=None,
             "expected_transition_id":prior_transition,"baseline_sha256":canonical.get("evidence_digest")}
         identity="ROOTLINE-ESKOM-"+hashlib.sha256(json.dumps(material,sort_keys=True).encode()).hexdigest()[:24].upper()
         claim={**material,"execution_id":identity,"claimed_at":now.isoformat()}
+        failure_stage="claim"
         saved=store("claim_eskom_before_command",claim)
         if saved.get("created") is not True: return result("eskom_claim_already_owned")
         writes=True
@@ -186,22 +191,27 @@ def run_eskom_cycle(*, power, configuration, canonical, store, now=None,
             commands=1
             try: return sender(desired,identity)
             except Exception: return {"accepted_unambiguous":False}
+        failure_stage="dispatch"
         stored=store("dispatch_eskom_command_edge",{**claim,"dispatch":send_at_edge})
         if stored.get("dispatched") is not True:
             return result("eskom_command_reconciliation_required",success=False,
                 hardware_commands=commands,writes_farm_data=True)
+        failure_stage="final_readback"
         final=current()
         cache.finish(cache_key,intent,attempted_at,final,
             "eskom_switch_readback_verified" if final else readback_status)
         if not final or final["state"]!=desired or stored.get("success") is not True:
             return result("eskom_command_reconciliation_required",success=False,
                 hardware_commands=commands,writes_farm_data=True,readback_status=readback_status)
+        failure_stage="complete"
         saved=store("record_eskom_completed",{**claim,"readback":final})
         return result("eskom_state_verified" if saved.get("success") else "eskom_completion_persistence_unproven",
             success=saved.get("success") is True,hardware_commands=1,writes_farm_data=True)
-    except Exception:
+    except Exception as exc:
+        from modules.telemetry.rootline_failure_diagnostics import exception_failure
         return result("eskom_evidence_or_persistence_unavailable",success=False,
-            hardware_commands=commands,writes_farm_data=writes,effects_unknown=commands>0)
+            hardware_commands=commands,writes_farm_data=writes,effects_unknown=commands>0,
+            failure_stage=failure_stage,current_failure=exception_failure(exc))
 
 
 def _send(config,state,identity):

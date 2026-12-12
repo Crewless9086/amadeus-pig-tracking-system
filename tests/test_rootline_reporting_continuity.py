@@ -83,9 +83,11 @@ def test_controller_episode_precedes_optional_scans_and_retains_real_delivery_gu
             store=store,now=NOW+timedelta(seconds=elapsed[0]),connect=db.connect)
 
 
-@pytest.mark.parametrize("defer_poll,plan_failure,extra_cost", [
-    (True,None,0),(False,None,0),(True,"error",0),(True,"deadline",0),(True,None,65)])
-def test_native_gateway_defers_only_idle_poll_after_nontrivial_plan(monkeypatch,reports,defer_poll,plan_failure,extra_cost):
+@pytest.mark.parametrize("defer_poll,plan_failure,extra_cost,control_cost", [
+    (True,None,0,70.740),(False,None,0,70.740),(True,"error",0,70.740),
+    (True,"deadline",0,70.740),(True,None,65,70.740),
+    (True,None,0,40),(False,None,0,40),(True,"error",0,40),(True,"deadline",0,40)])
+def test_native_gateway_defers_only_idle_poll_after_nontrivial_plan(monkeypatch,reports,defer_poll,plan_failure,extra_cost,control_cost):
     from modules.telemetry import rootline_execution_runtime as runtime
     from modules.telemetry import rootline_cycle_budget as budget
     from modules.oom_sakkie.telegram_gateway import handle_rootline_reassessment_trigger
@@ -114,7 +116,7 @@ def test_native_gateway_defers_only_idle_poll_after_nontrivial_plan(monkeypatch,
         # Measured live58 pre-plan93.189s, less separately qualified13s
         # connection/unused-read model and the moved9.449s idle poll.
         # This is a latency model, not a claim of measured live59 speed.
-        path.clock.spend("unchanged control plus qualified read-cost model",70.740+extra_cost)
+        path.clock.spend("unchanged control plus qualified read-cost model",control_cost+extra_cost)
         if not defer_poll:kwargs.pop("defer_controller_connectivity",None)
         kwargs.update(environ={},allow_new_starts=False,allow_borehole_starts=False,
             store=store,transport=path.transport,token_store=object(),clock=path.clock.now)
@@ -145,13 +147,18 @@ def test_native_gateway_defers_only_idle_poll_after_nontrivial_plan(monkeypatch,
     assert order[0]=="control"
     if extra_cost:
         assert "plan" not in order
+    elif control_cost==70.740:
+        assert "plan" not in order
+        assert value["daily_plan_stage"]=="not_started"
+        assert value["daily_plan_status"]=="reporting_preparation_not_admitted"
+        assert value["report_effects_unknown"] is False
     elif defer_poll:
         assert order.index("plan")<order.index("poll")
         if plan_failure is None:assert status==200,value
         else:assert value["success"] is False
     else:
         assert order.index("poll")<order.index("plan")
-        assert value["status"]=="scheduled_rootline_reporting_deadline_deferred",value
+        assert status==200,value
     before=list(polls)
     invoke()  # durable replay has no retained callback and issues no extra poll
     assert polls==before

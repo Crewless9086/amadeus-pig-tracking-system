@@ -34,7 +34,8 @@ def safe_daily_plan_diagnostics(result):
             "saved_daily_program_missing_new_starts_held",
             "scheduled_reassessment_evidence_unavailable",
             "scheduled_reassessment_evidence_cutoff_unproven",
-            "scheduled_reassessment_evidence_after_cutoff"},
+            "scheduled_reassessment_evidence_after_cutoff",
+            "reporting_preparation_not_admitted"},
         "daily_plan_error_type": {"RootlineCycleDeadlineExceeded", "RootlineReadGroupDeadlineExceeded", "TimeoutError",
             "RuntimeError", "ValueError", "TypeError", "ConnectionError", "OperationalError"},
     }
@@ -118,7 +119,12 @@ def report_recovery_source(value, *, now=None, target_due=None):
     if (not isinstance(value, Mapping) or value.get("specialist") != "ROOTLINE"
             or value.get("scheduler_identity") != SCHEDULER_IDENTITY
             or value.get("status") != "contained" or value.get("report_work_due") is not True
-            or value.get("report_recovery") or value.get("daily_plan_stage") != "evidence_load"
+            or value.get("report_recovery")
+            or not (value.get("daily_plan_stage") == "evidence_load" or (
+                value.get("daily_plan_stage") == "not_started"
+                and value.get("daily_plan_status") == "reporting_preparation_not_admitted"
+                and value.get("daily_plan_error_type") == "RootlineCycleDeadlineExceeded"
+                and value.get("report_effects_unknown") is False))
             or value.get("daily_plan_error_type") not in {
                 "RootlineCycleDeadlineExceeded", "RootlineReadGroupDeadlineExceeded"}
             or value.get("terminal_outcome") not in {
@@ -329,14 +335,44 @@ def _managed_outcomes(value):
         failure = sanitize_failure(item.get("current_failure"))
         if failure:
             rows[-1]["current_failure"] = failure
+        if item.get("managed_device") == "eskom":
+            rows[-1].update(_eskom_diagnostics(item))
         eskom = item.get("eskom")
         if isinstance(eskom, Mapping):
             pending.insert(0, {"managed_device": "eskom",
-                "status": eskom.get("status"), "error_type": eskom.get("error_type")})
+                **{key: eskom.get(key) for key in ("status", "error_type", "current_failure",
+                    "failure_stage", "readback_status", "decision")}})
         children = item.get("outcomes")
         if isinstance(children, (list, tuple)):
             pending.extend(children[:8])
     return rows
+
+
+def _eskom_diagnostics(item):
+    """Finite decision/failure facts, never provider prose, tokens or payloads."""
+    result = {}
+    stage = item.get("failure_stage")
+    if isinstance(stage, str) and stage in {"history_load", "initial_readback", "claim", "dispatch", "final_readback", "complete"}:
+        result["failure_stage"] = stage
+    readback = item.get("readback_status")
+    if isinstance(readback, str) and readback in {"eskom_switch_readback_unproven", "eskom_switch_readback_verified", "eskom_readback_in_progress",
+            "eskom_tuya_plan_renewal_required", "eskom_tuya_access_refused",
+            "eskom_readback_configuration_required", "eskom_readback_unavailable"}:
+        result["readback_status"] = readback
+    decision = item.get("decision")
+    if isinstance(decision, Mapping):
+        selected = {}
+        if isinstance(decision.get("eskom_requested_state"), str) and decision["eskom_requested_state"] in {"ON", "OFF", "UNCHANGED"}:
+            selected["eskom_requested_state"] = decision["eskom_requested_state"]
+        if type(decision.get("eskom_fresh")) is bool:
+            selected["eskom_fresh"] = decision["eskom_fresh"]
+        for key in ("eskom_on_soc_pct", "eskom_off_soc_pct"):
+            value = decision.get(key)
+            if type(value) in {int, float} and 0 <= value <= 100:
+                selected[key] = value
+        if selected:
+            result["decision"] = selected
+    return result
 
 
 def _bucket(value: datetime) -> datetime:

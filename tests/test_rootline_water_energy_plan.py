@@ -68,6 +68,36 @@ class WaterEnergyPlanTests(unittest.TestCase):
     def task(self, plan, task_id):
         return next(item for item in plan["candidate_tasks"] if item["task_id"] == task_id)
 
+    def assert_advisory_ac(self, plan):
+        task = self.task(plan, "borehole")
+        self.assertEqual(task["recommendation"], "Recommend")
+        self.assertIn("rain and safety stops take priority", task["reason"])
+        self.assertIn("advisory assessment", task["reason"])
+        self.assertIn("current operating eligibility and actual pumping remain unverified", task["reason"])
+        for field in ("command_created", "dispatchable", "physical_water_flow_confirmed"):
+            self.assertIs(task[field], False)
+        return task
+
+    def test_household_pv_reference_cannot_change_advisory_into_runtime_authority(self):
+        base = evidence()
+        cases = {
+            "current_rain": {"weather": base["weather"] | {"rain_rate_mm_h": 0.21}, "water_demand": {"status": "normal"}},
+            "forecast_rain": {"forecast": base["forecast"] | {"days": [{"rain_sum_mm": 8, "rain_probability_max_pct": 80}]}, "water_demand": {"status": "normal"}},
+            "missing_tanks": {"tanks": {}},
+            "incomplete_rain_release": {"weather": base["weather"] | {"rain_rate_mm_h": 0}, "water_demand": {"status": "normal"}},
+            "stale_tanks": {"tanks": base["tanks"] | {"observed_at": "2026-07-26T10:00:00+02:00"}},
+            "full_storage_report": {"tanks": base["tanks"] | {"storage_reported_count": 5, "storage_state": "FULL"}, "water_demand": {"status": "normal"}},
+        }
+        for case, changes in cases.items():
+            reference = self.build(**changes, power=base["power"] | {"solar_power_w": 1499})
+            for solar in (1499, 1500, 3500):
+                with self.subTest(case=case, solar=solar):
+                    plan = self.build(**changes, power=base["power"] | {"solar_power_w": solar})
+                    task = self.assert_advisory_ac(plan)
+                    self.assertEqual(task, self.task(reference, "borehole"))
+                    self.assertEqual(plan["tank_evidence"], reference["tank_evidence"])
+                    self.assertEqual(plan["rain_capture"], reference["rain_capture"])
+
     def test_sunny_mixed_poor_and_dynamic_reserve(self):
         sunny = self.build()
         self.assertEqual(sunny["forecast"]["solar_profile"], "sunny")
@@ -109,24 +139,24 @@ class WaterEnergyPlanTests(unittest.TestCase):
         self.assertEqual(plan["current_power"]["status"], "fresh")
         self.assertTrue(plan["candidate_tasks"])
 
-    def test_current_rain_does_not_enable_ac_backup_during_sunshine(self):
+    def test_current_rain_keeps_advisory_separate_from_runtime_ac_permission(self):
         wet = evidence()["weather"] | {"rain_rate_mm_h": 0.21}
         plan = self.build(weather=wet, water_demand={"status": "normal"})
-        self.assertEqual(self.task(plan, "borehole")["recommendation"], "Do Not Run")
+        self.assert_advisory_ac(plan)
 
-    def test_forecast_rain_does_not_enable_ac_backup_during_sunshine(self):
+    def test_forecast_rain_keeps_advisory_separate_from_runtime_ac_permission(self):
         wet_forecast = evidence()["forecast"] | {
             "days": [{"rain_sum_mm": 8, "rain_probability_max_pct": 80}]
         }
         plan = self.build(forecast=wet_forecast, water_demand={"status": "normal"})
         self.assertTrue(plan["rain_capture"]["borehole_avoidance_signal"])
-        self.assertEqual(self.task(plan, "borehole")["recommendation"], "Do Not Run")
+        self.assert_advisory_ac(plan)
 
     def test_rain_hold_release_requires_complete_active_policy_evidence(self):
         incomplete = evidence()["weather"] | {"rain_rate_mm_h": 0}
         held = self.build(weather=incomplete, water_demand={"status": "normal"})
         self.assertEqual(held["rain_capture"]["rain_hold_state"], "Unknown")
-        self.assertEqual(self.task(held, "borehole")["recommendation"], "Do Not Run")
+        self.assert_advisory_ac(held)
         recommend_zone = evidence()["irrigation"] | {
             "zones": [{"zone_id": "B12345", "recommendation": "Recommend"}]
         }
@@ -161,13 +191,15 @@ class WaterEnergyPlanTests(unittest.TestCase):
     def test_missing_tanks_does_not_erase_power_and_blocks_water_conclusions(self):
         plan = self.build(tanks={})
         self.assertEqual(plan["tank_evidence"]["status"], "Unavailable")
-        self.assertEqual(self.task(plan, "borehole")["recommendation"], "Do Not Run")
+        self.assert_advisory_ac(plan)
         self.assertEqual(plan["current_power"]["battery_soc_pct"], 75)
+
+        self.assertEqual(plan["outcome_separation"]["delivered_volume"], "Unavailable")
 
     def test_storage_full_and_urgent_grid_continuity(self):
         full = evidence()["tanks"] | {"storage_reported_count": 5, "storage_state": "FULL"}
         plan = self.build(tanks=full, water_demand={"status": "normal"})
-        self.assertEqual(self.task(plan, "borehole")["recommendation"], "Do Not Run")
+        self.assert_advisory_ac(plan)
 
         low_power = evidence()["power"] | {"battery_soc_pct": 45, "solar_power_w": 1499}
         urgent = self.build(power=low_power, water_demand={"status": "urgent"})
@@ -200,7 +232,7 @@ class WaterEnergyPlanTests(unittest.TestCase):
         stale = evidence()["tanks"] | {"observed_at": "2026-07-26T10:00:00+02:00"}
         plan = self.build(tanks=stale)
         self.assertEqual(plan["tank_evidence"]["status"], "stale")
-        self.assertEqual(self.task(plan, "borehole")["recommendation"], "Do Not Run")
+        self.assert_advisory_ac(plan)
 
     def test_conflicting_or_malformed_time_evidence_fails_closed(self):
         plan = self.build(power={"observed_at": "malformed", "battery_soc_pct": 80})

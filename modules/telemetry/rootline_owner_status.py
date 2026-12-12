@@ -52,7 +52,9 @@ def get_rootline_owner_status(operating_date=None, database_url=None, now=None):
             "operational_state": _operational_state(decision, blocker, active),
             "lifecycle": project_zone_lifecycle(zone_id=zone_id,
                 recommendation=recommendation, history=zone_history,
-                execution=execution, evidence_cutoff=history.get("snapshot_cutoff")),
+                execution=execution, evidence_cutoff=history.get("snapshot_cutoff"),
+                operating_date=str(specialist.get("operating_date") or operating_date
+                    or now.astimezone(ZoneInfo("Africa/Johannesburg")).date().isoformat())),
             "reason": _zone_reason(recommendation, balance),
             "planned_minutes": recommendation.get("planned_duration_minutes"),
             "feasible_window": recommendation.get("preferred_window"),

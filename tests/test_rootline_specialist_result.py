@@ -283,7 +283,7 @@ class RootlineSpecialistResultTests(unittest.TestCase):
         result = self.build(tanks={})
         self.assertEqual(result["water_observations"]["status"], "Unavailable")
         self.assertEqual(
-            self.recommendation(result, "borehole")["status"], "Do Not Run"
+            self.recommendation(result, "borehole")["status"], "Recommend"
         )
         self.assertTrue(result["current_power"]["battery_soc_pct"])
         self.assertEqual(result["owner_questions"], [])
@@ -382,23 +382,29 @@ class RootlineSpecialistResultTests(unittest.TestCase):
                              for question in result["owner_questions"]))
 
 
-    def test_sunshine_keeps_ac_backup_off_across_rain_forecast_and_storage_evidence(self):
-        # The 2026-11-20 AC-backup correction holds even when weather and
-        # storage facts differ. Switch policy cannot establish solar pumping.
+    def test_hybrid_solar_reference_preserves_existing_forecast_weather_and_storage_handling(self):
+        # The10December successor removes only the household-PV veto. Existing
+        # forecast/water evidence and command/outcome separation remain independent.
         for weather in ({}, evidence()["weather"], evidence()["weather"] | {
-                "rain_rate_mm_h":3, "rain_today_mm":20}, evidence()["weather"] | {
-                "conflicting":True}):
-            for tanks in ({}, evidence()["tanks"], evidence()["tanks"] | {
-                    "storage_state":"FULL", "storage_reported_count":5}):
+                "rain_rate_mm_h":3,"rain_today_mm":20},evidence()["weather"] | {"conflicting":True}):
+            for tanks in ({},evidence()["tanks"],evidence()["tanks"] | {"storage_state":"FULL","storage_reported_count":5}):
                 with self.subTest(weather=weather,tanks=tanks):
-                    result=self.build(weather=weather,tanks=tanks,forecast=evidence()["forecast"] | {
-                        "days":[{"rain_sum_mm":20,"rain_probability_max_pct":100}]})
+                    result=self.build(weather=weather,tanks=tanks,forecast=evidence()["forecast"] | {"days":[{"rain_sum_mm":20,"rain_probability_max_pct":100}]})
                     borehole=self.recommendation(result,"borehole")
-                    self.assertEqual(borehole["status"],"Do Not Run")
-                    self.assertIn("AC backup OFF",borehole["reason"])
+                    reference=self.build(weather=weather,tanks=tanks,power=evidence()["power"] | {"solar_power_w":1499},forecast=evidence()["forecast"] | {"days":[{"rain_sum_mm":20,"rain_probability_max_pct":100}]})
+                    baseline=self.recommendation(reference,"borehole")
+                    self.assertEqual(borehole["status"],baseline["status"])
+                    self.assertEqual(borehole["reason"],baseline["reason"])
+                    self.assertNotIn("AC backup OFF",borehole["reason"])
                     self.assertFalse(borehole["command_authority"])
+                    self.assertFalse(borehole["hardware_control"])
+                    self.assertFalse(borehole["schedule_mutation"])
                     self.assertEqual(result["outcome_separation"]["water_flow"],"Unavailable")
-                    self.assertNotEqual(result["next_reassessment"]["trigger"],"bounded_forecast_rain_check")
+                    self.assertEqual(result["next_reassessment"]["trigger"],reference["next_reassessment"]["trigger"])
+                    if weather.get("rain_rate_mm_h",0)>0:
+                        self.assertIn("rain and safety stops take priority",borehole["reason"])
+                        self.assertIn("advisory assessment",borehole["reason"])
+                        self.assertIn("operating eligibility and actual pumping remain unverified",borehole["reason"])
 
     def test_retained_forecast_hold_is_reassessed_under_current_supply_policy(self):
         previous=self.build()

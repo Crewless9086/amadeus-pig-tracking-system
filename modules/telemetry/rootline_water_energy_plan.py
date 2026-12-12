@@ -768,14 +768,28 @@ def ensure_saved_daily_program(operating_date, *, database_url=None, now=None,
 
 
 
+def _program_persistence_error(code, action, observed):
+    """Keep only finite diagnostic fields; preserve the existing RuntimeError fence."""
+    from modules.telemetry.rootline_failure_diagnostics import sanitize_failure
+    value = observed if isinstance(observed, dict) else {}
+    details = sanitize_failure(value.get("failure_diagnostics"))
+    details.update(sanitize_failure({"store_action": action, "plan_status": value.get("status"),
+        **({"cause_type": value["error_type"]} if "error_type" in value else {})}))
+    if "plan_status" not in details:
+        details.update(sanitize_failure({"plan_status": code}))
+    failure = RuntimeError(code)
+    failure.failure_diagnostics = details
+    return failure
+
+
 def _append_program_readback(plan, actor_identity, database_url, connection):
     written, status = append_water_energy_plan(plan, actor_identity, database_url, connection=connection)
     if status >= 400 or written.get("success") is not True:
-        raise RuntimeError("daily_program_append_failed")
+        raise _program_persistence_error("daily_program_append_failed", "append_water_energy_plan", written)
     current, read_status = get_current_water_energy_plan(plan["operating_date"], database_url, connection=connection)
     if (read_status >= 400 or current.get("success") is not True or
             any(current.get(k) != written.get(k) for k in ("plan_id", "generation", "evidence_sha256"))):
-        raise RuntimeError("daily_program_readback_mismatch")
+        raise _program_persistence_error("daily_program_readback_mismatch", "get_current_water_energy_plan", current)
     current.update(created=written.get("created"), superseded_generation=written.get("superseded_generation"))
     return current, status
 
@@ -1341,10 +1355,14 @@ def append_water_energy_plan(plan, actor_identity, database_url=None, *, connect
         result["authority"] = deepcopy(AUTHORITY)
         return result, 201 if created else 200
     except Exception as exc:
+        from modules.telemetry.rootline_failure_diagnostics import exception_failure, sanitize_failure
+        failure = exception_failure(exc)
+        failure.update(sanitize_failure({"sqlstate": getattr(exc, "sqlstate", None)}))
         return {
             "success": False,
             "status": "water_energy_plan_append_failed",
             "error_type": exc.__class__.__name__,
+            "failure_diagnostics": failure,
             "authority": deepcopy(AUTHORITY),
         }, 503
 
@@ -2221,12 +2239,10 @@ def _rain_effect(weather, weather_state, forecast, forecast_state):
 
 
 def _borehole_task(tanks, tank_state, demand, rain, reserve, *, power, now, owner_controls=None):
-    from modules.telemetry.rootline_energy_policy import managed_energy_decision
-    energy = managed_energy_decision(power, now=now, owner_controls=owner_controls)
-    sunshine = energy["borehole_sunshine_proxy"]
-    return _task("borehole", "Do Not Run" if sunshine else "Recommend",
-        "Keep borehole AC backup OFF while the sunshine proxy is sufficient; actual pumping on the separate solar supply is unverified." if sunshine else
-        "Protect water continuity by assessing borehole AC backup using battery and grid support; preserve local rain, explicit OFF and installed protections. Actual pumping is unverified.",
+    # Owner10 December: household PV no longer switches hybrid AC backup.
+    # This remains intended work, never authority to bypass runtime gates.
+    return _task("borehole", "Recommend",
+        "Protect water continuity. The hybrid pump selects solar or AC automatically. Assess AC backup subject to current battery/grid, rain, manual-isolation and protection checks; rain and safety stops take priority. This is advisory assessment; current operating eligibility and actual pumping remain unverified.",
         "standing_supply_with_owned_stop_supervision", ["fresh_energy_and_canonical_device_authority"], reserve)
 
 

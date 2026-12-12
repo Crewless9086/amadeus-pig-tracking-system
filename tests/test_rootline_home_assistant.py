@@ -301,7 +301,8 @@ class BackendEdgeTests(unittest.TestCase):
         contract = find_device_contract("1002851416", 1)
         transport = RootlineIFTTTTransport(token_store=None, environ={**ENV, contract["authority_flag"]:"true"})
         for fault in (None,"old_claim","future_claim","deadline","adoption","wrong_permit","rain","protection",
-                "low_power","sunshine","stale_power","unknown_timer","unqualified","stale_output","on_output"):
+                "low_power","sunshine","sunshine_above_reference","high_pv_low_power",
+                "stale_power","unknown_timer","unqualified","stale_output","on_output"):
             item, snap = deepcopy(duty), deepcopy(snapshot)
             if fault == "old_claim": item["claimed_at"]=(NOW-timedelta(seconds=31)).isoformat()
             if fault == "future_claim": item["claimed_at"]=(NOW+timedelta(seconds=1)).isoformat()
@@ -312,6 +313,9 @@ class BackendEdgeTests(unittest.TestCase):
             if fault == "protection": item["condition_evidence"]["protection_safe"]=False
             if fault == "low_power": item["energy_context"]["battery_soc_pct"]=30
             if fault == "sunshine": item["energy_context"]["solar_power_w"]=1500
+            if fault == "sunshine_above_reference": item["energy_context"]["solar_power_w"]=6000
+            if fault == "high_pv_low_power":
+                item["energy_context"].update(battery_soc_pct=30, solar_power_w=6000)
             if fault == "stale_power": item["energy_context"]["observed_at"]=(NOW-timedelta(minutes=16)).isoformat()
             if fault == "unknown_timer": snap["channels"][0]["native_auto_off_enabled"]="Unknown"
             if fault == "unqualified": snap["observer_qualified"]=False
@@ -323,7 +327,8 @@ class BackendEdgeTests(unittest.TestCase):
                     patch.object(transport_module.time,"monotonic",return_value=1000), \
                     patch.object(transport,"_snapshot",return_value=snap):
                 Clock.value=NOW
-                if fault is not None:
+                # Approved hybrid rule: household PV alone cannot veto owned fresh AC.
+                if fault not in (None,"sunshine","sunshine_above_reference"):
                     with self.assertRaises(ValueError):
                         transport._home_assistant_borehole_on_guard(contract,"1002851416",1,item["execution_id"]+":ON")
                 else:
@@ -509,3 +514,124 @@ def test_precommand_diagnostic_is_bounded_and_does_not_expose_exception():
     assert "secret" not in repr(value) and "credential" not in repr(value)
     assert 0<=value["diagnostic"]["elapsed_ms"]<=120000
     assert "command_attempted_at" not in value
+
+
+class CloudMiniR4RegistryTests(unittest.TestCase):
+    """Provider-shaped public metadata, with no private account or MAC fields."""
+    ENTRY = "synthetic-sonoff-entry"
+
+    def cloud_fixture(self, device_id="1002851416"):
+        devices, entities, _ = fixture(device_id)
+        devices[0].update(identifiers=[["sonoff", device_id]], config_entries=[self.ENTRY])
+        for channel, entity in enumerate(entities, 1):
+            entity.update(platform="sonoff", unique_id=f"{device_id}_{channel}",
+                config_entry_id=self.ENTRY)
+        envelope = HomeAssistantTests().observer_envelope()
+        envelope.update(device_id=device_id, model=ha.MODELS[device_id],
+            uiid=138 if device_id == "1002851416" else 4,
+            source_authentication="authenticated_ewelink_cloud", transport="sonoff_cloud",
+            sonoff_entry_id=self.ENTRY)
+        if device_id == "1002851416":
+            envelope["channels"] = envelope["channels"][:1]
+            # SonoffLAN uses domain as part of identity; its selector legitimately
+            # shares the MINI switch's unique ID and device pointer.
+            entities.append({**entities[0], "entity_id": "select.synthetic_startup_1"})
+        for row in envelope["channels"]:
+            row.update(source="sonoff_cloud_query", sequence_kind="correlated_provider_query")
+        source = {**ENV, "ROOTLINE_HOME_ASSISTANT_COMMAND_TRANSPORT": "sonoff_cloud",
+            "ROOTLINE_HOME_ASSISTANT_COMMAND_PATH": "native",
+            "ROOTLINE_HOME_ASSISTANT_SONOFF_ENTRY_ID": self.ENTRY}
+        return devices, entities, envelope, source
+
+    def read(self, devices, entities, envelope, source):
+        calls = []
+        class Client:
+            def __init__(self, _): pass
+            def __enter__(self): return self
+            def __exit__(self, *_): pass
+            def request(self, kind, **fields):
+                calls.append(kind)
+                return {"config/device_registry/list": devices,
+                    "config/entity_registry/list": entities,
+                    "rootline_observer/snapshot": envelope}[kind]
+        value = ha.read_registered_device(envelope["device_id"], environ=source,
+            now=NOW, client_factory=Client)
+        self.assertEqual(calls, ["config/device_registry/list",
+            "config/entity_registry/list", "rootline_observer/snapshot"])
+        return value
+
+    def test_cloud_minir4_switch_and_select_share_uid_without_adding_control_channels(self):
+        devices, entities, envelope, source = self.cloud_fixture()
+        self.assertEqual(entities[0]["unique_id"], entities[1]["unique_id"])
+        self.assertEqual(entities[0]["device_id"], entities[1]["device_id"])
+        entities[0]["entity_id"] = "switch.synthetic_renamed_borehole_1"
+        value = self.read(devices, entities, envelope, source)
+        self.assertTrue(value["current_outputs_authoritative"])
+        self.assertEqual([(r["channel"], r["entity_id"]) for r in value["channels"]],
+            [(1, "switch.synthetic_renamed_borehole_1")])
+        self.assertEqual(value["retrieved_at"], NOW.isoformat())
+        self.assertEqual(value["provider_control_calls"], 0)
+        self.assertFalse(value["actuation_configuration_safe"])
+
+    def test_cloud_minir4_wrong_switch_identity_stays_refused_through_consumer(self):
+        from copy import deepcopy
+        faults = ("unsuffixed_uid", "wrong_channel_uid", "duplicate_switch",
+            "duplicate_wrong_pointer", "wrong_pointer", "missing_pointer", "wrong_entry",
+            "wrong_selected_entry", "missing_selected_entry", "disabled_entity",
+            "disabled_device", "wrong_model", "wrong_manufacturer", "wrong_platform",
+            "wrong_device_platform", "duplicate_device", "malformed_entity_id",
+            "non_switch_domain", "missing_uid", "boolean_uid", "selector_only",
+            "malformed_companion_id", "companion_wrong_pointer", "companion_disabled",
+            "duplicate_selector", "unknown_companion_domain", "missing_companion_id",
+            "malformed_switch_shadow", "unknown_uid_shadow")
+        for fault in faults:
+            devices, entities, envelope, source = self.cloud_fixture()
+            switch = entities[0]
+            if fault == "unsuffixed_uid": switch["unique_id"] = "1002851416"
+            if fault == "wrong_channel_uid": switch["unique_id"] = "1002851416_2"
+            if fault in {"duplicate_switch", "duplicate_wrong_pointer"}:
+                duplicate = {**switch, "entity_id": "switch.synthetic_duplicate_1"}
+                if fault == "duplicate_wrong_pointer": duplicate["device_id"] = "wrong-device"
+                entities.append(duplicate)
+            if fault == "wrong_pointer": switch["device_id"] = "wrong-device"
+            if fault == "missing_pointer": del switch["device_id"]
+            if fault == "wrong_entry": switch["config_entry_id"] = "other-sonoff-entry"
+            if fault == "wrong_selected_entry": source["ROOTLINE_HOME_ASSISTANT_SONOFF_ENTRY_ID"] = "other-sonoff-entry"
+            if fault == "missing_selected_entry": del source["ROOTLINE_HOME_ASSISTANT_SONOFF_ENTRY_ID"]
+            if fault == "disabled_entity": switch["disabled_by"] = "user"
+            if fault == "disabled_device": devices[0]["disabled_by"] = "user"
+            if fault == "wrong_model": devices[0]["model"] = "4CHPROR3"
+            if fault == "wrong_manufacturer": devices[0]["manufacturer"] = "other"
+            if fault == "wrong_platform": switch["platform"] = "mqtt"
+            if fault == "wrong_device_platform": devices[0]["identifiers"] = [["mqtt", "1002851416"]]
+            if fault == "duplicate_device": devices.append({**deepcopy(devices[0]), "id": "duplicate-device"})
+            if fault == "malformed_entity_id": switch["entity_id"] = "switch.invalid-name"
+            if fault == "non_switch_domain": switch["entity_id"] = "sensor.synthetic_power"
+            if fault == "missing_uid": del switch["unique_id"]
+            if fault == "boolean_uid": switch["unique_id"] = True
+            if fault == "selector_only": entities.pop(0)
+            if fault == "malformed_companion_id": entities[1]["entity_id"] = "select.invalid-name"
+            if fault == "companion_wrong_pointer": entities[1]["device_id"] = "wrong-device"
+            if fault == "companion_disabled": entities[1]["disabled_by"] = "user"
+            if fault == "duplicate_selector": entities.append(deepcopy(entities[1]))
+            if fault == "unknown_companion_domain": entities[1]["entity_id"] = "sensor.synthetic_unknown"
+            if fault == "missing_companion_id": del entities[1]["entity_id"]
+            if fault == "malformed_switch_shadow":
+                entities.append({**switch, "entity_id": "switch.invalid-name"})
+            if fault == "unknown_uid_shadow": entities.append({**switch, "entity_id": None})
+            with self.subTest(fault=fault), self.assertRaises(ha.HomeAssistantUnavailable):
+                self.read(devices, entities, envelope, source)
+
+    def test_legacy_mqtt_and_cloud_four_channel_binding_behavior_is_preserved(self):
+        for device_id in ha.MODELS:
+            devices, entities, _ = fixture(device_id)
+            with self.subTest(route="mqtt", device_id=device_id):
+                self.assertEqual(len(ha.bind_entities(device_id, devices, entities)[1]),
+                    1 if device_id == "1002851416" else 4)
+        for device_id in ("100204e9bc", "100204d497"):
+            devices, entities, envelope, source = self.cloud_fixture(device_id)
+            with self.subTest(route="cloud", device_id=device_id):
+                self.assertEqual(len(self.read(devices, entities, envelope, source)["channels"]), 4)
+                entities.append({**entities[0], "entity_id": "select.synthetic_same_uid"})
+                with self.assertRaises(ha.HomeAssistantUnavailable):
+                    self.read(devices, entities, envelope, source)

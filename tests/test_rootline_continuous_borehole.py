@@ -128,9 +128,9 @@ def test_sunshine_proxy_and_backup_floor(solar,soc,grid,eligible):
     assert result['borehole_energy_metered'] is False
 
 
-def test_sunshine_does_not_require_household_load_or_battery_sensor():
+def test_solar_alone_does_not_supply_borehole_battery_or_grid_evidence():
     result=managed_energy_decision({'observed_at':NOW.isoformat(),'solar_power_w':1500},now=NOW)
-    assert result['continuous_borehole_fresh'] and not result['continuous_borehole_eligible']
+    assert not result['continuous_borehole_fresh'] and not result['continuous_borehole_eligible']
     assert not result['mixing_eligible'] and result['eskom_requested_state']=='UNCHANGED'
 
 

@@ -29,6 +29,26 @@ def selected(environ=None):
     return value == TRANSPORT
 
 
+def sonoff_entry(environ):
+    route = environ.get("ROOTLINE_HOME_ASSISTANT_COMMAND_TRANSPORT", "sonoff_lan")
+    if route == "sonoff_lan":
+        return None
+    entry = environ.get("ROOTLINE_HOME_ASSISTANT_SONOFF_ENTRY_ID")
+    if route != "sonoff_cloud" or not isinstance(entry, str) or not re.fullmatch(r"[A-Za-z0-9_-]{8,128}", entry):
+        raise HomeAssistantUnavailable("home_assistant_sonoff_selection_invalid")
+    if command_path(environ) != "native":
+        raise HomeAssistantUnavailable("home_assistant_sonoff_selection_invalid")
+    return entry
+
+
+def _observer_source(envelope, environ):
+    entry = sonoff_entry(environ)
+    if entry is None:
+        return envelope.get("source_authentication") == "unauthenticated_sonoff_lan_protocol"
+    return (envelope.get("source_authentication") == "authenticated_ewelink_cloud"
+        and envelope.get("transport") == "sonoff_cloud" and envelope.get("sonoff_entry_id") == entry)
+
+
 def command_path(environ):
     value = str(environ.get("ROOTLINE_HOME_ASSISTANT_COMMAND_PATH") or "native").strip()
     if value not in {"native", "mqtt_reported"}:
@@ -68,12 +88,16 @@ def _unique_id(device_id, channel):
             else f"switch.{device_id}_toggle_{channel}")
 
 
-def bind_entities(device_id, devices, entities):
-    """Resolve actual entity IDs from exact immutable MQTT unique IDs."""
+def bind_entities(device_id, devices, entities, *, environ=None):
+    """Resolve switch entities from the exact selected provider identity."""
     if device_id not in MODELS or not isinstance(devices, list) or not isinstance(entities, list):
         raise HomeAssistantUnavailable("home_assistant_registry_invalid")
+    entry = sonoff_entry(environ or {})
+    platform = "sonoff" if entry else "mqtt"
+    cloud_minir4 = entry is not None and device_id == "1002851416"
     matches = [d for d in devices if isinstance(d, dict)
-        and ["mqtt", device_id] in (d.get("identifiers") or [])]
+        and [platform, device_id] in (d.get("identifiers") or [])
+        and (entry is None or entry in (d.get("config_entries") or []))]
     if (len(matches) != 1 or matches[0].get("manufacturer") != "SONOFF"
             or matches[0].get("model") != MODELS[device_id]
             or not matches[0].get("id") or matches[0].get("disabled_by") is not None):
@@ -83,7 +107,19 @@ def bind_entities(device_id, devices, entities):
     result = {}
     for channel in range(1, count + 1):
         rows = [e for e in entities if isinstance(e, dict)
-            and e.get("platform") == "mqtt" and e.get("unique_id") == _unique_id(device_id, channel)]
+            and e.get("platform") == platform
+            and e.get("unique_id") == (f"{device_id}_{channel}"
+                if entry else _unique_id(device_id, channel))
+            and (entry is None or e.get("config_entry_id") == entry)]
+        if cloud_minir4:
+            # SonoffLAN's optional selector shares this UID in another domain.
+            # Ignore only that exact companion; malformed/unknown rows still fail.
+            selectors = [e for e in rows if e.get("device_id") == device["id"]
+                and e.get("disabled_by") is None
+                and re.fullmatch(r"select\.[a-z0-9_]+", str(e.get("entity_id") or ""))]
+            if len(selectors) > 1:
+                raise HomeAssistantUnavailable("home_assistant_entity_binding_invalid")
+            rows = [e for e in rows if e not in selectors]
         if (len(rows) != 1 or rows[0].get("device_id") != device["id"]
                 or rows[0].get("disabled_by") is not None
                 or not re.fullmatch(r"switch\.[a-z0-9_]+", str(rows[0].get("entity_id") or ""))):
@@ -232,14 +268,14 @@ def mqtt_snapshot(device_id, devices, entities, states, debug, *, now):
 
 
 def observer_snapshot(device_id, devices, entities, envelope, *, now, environ):
-    device, bound = bind_entities(device_id, devices, entities)
+    device, bound = bind_entities(device_id, devices, entities, environ=environ)
     uiid = 138 if device_id == "1002851416" else 4
     if (not isinstance(envelope, dict) or envelope.get("contract_version") != "rootline_sonoff_observation.v1"
             or envelope.get("device_id") != device_id or envelope.get("model") != MODELS[device_id]
             or type(envelope.get("uiid")) is not int or envelope["uiid"] != uiid
             or type(envelope.get("control_commands")) is not int or envelope["control_commands"] != 0
             or envelope.get("maximum_age_seconds") != 60
-            or envelope.get("source_authentication") != "unauthenticated_sonoff_lan_protocol"
+            or not _observer_source(envelope, environ)
             or not re.fullmatch(r"[0-9a-f]{32}", str(envelope.get("observer_epoch") or ""))):
         raise HomeAssistantUnavailable("home_assistant_observer_binding_invalid")
     generated = _time(envelope.get("generated_at"))
@@ -258,6 +294,8 @@ def observer_snapshot(device_id, devices, entities, envelope, *, now, environ):
             and bool(expected.get("generation")) and expected["generation"] == envelope.get("generation"))
     except (ValueError, TypeError, AttributeError):
         qualified = False
+    if sonoff_entry(environ):
+        qualified = True
     channels, clocks = [], []
     for row in rows:
         observed = _time(row.get("received_at"))
@@ -267,8 +305,9 @@ def observer_snapshot(device_id, devices, entities, envelope, *, now, environ):
             and observed is not None and timedelta(0) <= now-observed <= timedelta(seconds=60)
             and type(age) in (int, float) and 0 <= age <= 60
             and abs((generated-observed).total_seconds()-age) <= 2
-            and source in {"mdns", "query"}
-            and row.get("sequence_kind") == ("device_revision" if source == "mdns" else "request_echo")
+            and source in ({"sonoff_cloud_query"} if sonoff_entry(environ) else {"mdns", "query"})
+            and row.get("sequence_kind") == ("correlated_provider_query" if sonoff_entry(environ)
+                else "device_revision" if source == "mdns" else "request_echo")
             and re.fullmatch(r"[0-9]{1,20}", str(row.get("sequence") or "")) is not None
             and re.fullmatch(r"[0-9a-f]{64}", str(row.get("report_digest") or "")) is not None)
         channels.append({"channel": row["channel"], "entity_id": bound[row["channel"]],
@@ -493,7 +532,7 @@ def read_controller_connection(device_id, *, environ, now=None, client_factory=H
                 or envelope.get("device_id") != device_id or envelope.get("model") != MODELS[device_id]
                 or type(envelope.get("uiid")) is not int or envelope["uiid"] != uiid
                 or type(envelope.get("control_commands")) is not int or envelope["control_commands"] != 0
-                or envelope.get("source_authentication") != "unauthenticated_sonoff_lan_protocol"
+                or not _observer_source(envelope, environ)
                 or not re.fullmatch(r"[0-9a-f]{32}", str(envelope.get("observer_epoch") or ""))
                 or generated is None or not timedelta(0) <= at-generated <= timedelta(seconds=15)):
             raise HomeAssistantUnavailable("home_assistant_observer_binding_invalid")
@@ -522,15 +561,18 @@ def read_command_route(device_id, *, environ, now=None, client_factory=HomeAssis
     with client_factory(environ) as client:
         devices = client.request("config/device_registry/list")
         entities = client.request("config/entity_registry/list")
-        device, bound = bind_entities(device_id, devices, entities)
-        debug = client.request("mqtt/device/debug_info", device_id=device["id"])
-        for channel, entity_id in bound.items():
-            matches = [row for row in debug.get("entities") or []
-                if isinstance(row, dict) and row.get("entity_id") == entity_id]
-            if len(matches) != 1:
-                raise HomeAssistantUnavailable("home_assistant_mqtt_binding_invalid")
-            validate_discovery(device_id, channel, matches[0])
-        reports = client.states() if device_id == "1002851416" else []
+        device, bound = bind_entities(device_id, devices, entities, environ=environ)
+        cloud = sonoff_entry(environ) is not None
+        debug, reports = {"entities": []}, []
+        if not cloud:
+            debug = client.request("mqtt/device/debug_info", device_id=device["id"])
+            for channel, entity_id in bound.items():
+                matches = [row for row in debug.get("entities") or []
+                    if isinstance(row, dict) and row.get("entity_id") == entity_id]
+                if len(matches) != 1:
+                    raise HomeAssistantUnavailable("home_assistant_mqtt_binding_invalid")
+                validate_discovery(device_id, channel, matches[0])
+            reports = client.states() if device_id == "1002851416" else []
         observation = {}
         try:
             observation = client.request("rootline_observer/snapshot", device_id=device_id)
@@ -575,19 +617,34 @@ def read_command_route(device_id, *, environ, now=None, client_factory=HomeAssis
             now=_time(checked), environ=environ)
     except Exception:
         result["controller_observation"] = {}
-    for row in result["channels"]:
-        entity = next(item for item in debug["entities"] if item.get("entity_id") == row["entity_id"])
-        row["controller_report"] = _command_controller_report(device_id, row["channel"], entity, now=_time(checked))
-    if device_id == "1002851416":
-        matches = [row for row in reports if isinstance(row, dict) and row.get("entity_id") == bound[1]]
-        result["reported_output_state"] = str(matches[0].get("state", "unknown")).upper() if len(matches) == 1 else "Unknown"
-        # These are HA entity-report clocks, not a fresh hardware observation.
-        # Keep their original values so an external OFF can be distinguished
-        # from the cached OFF that preceded our accepted ON command.
-        result["reported_state_changed_at"] = matches[0].get("last_changed") if len(matches) == 1 else None
-        result["reported_state_updated_at"] = matches[0].get("last_updated") if len(matches) == 1 else None
-        result["reported_state_source"] = "home_assistant_entity_report_not_independently_verified"
-        result["provider_calls"] = 4
+    if cloud:
+        capability = observation.get("command_capability") or {}
+        generated = _time(observation.get("generated_at"))
+        result["command_route_ready"] = (_observer_source(observation, environ)
+            and generated is not None and timedelta(0) <= _time(checked)-generated <= timedelta(seconds=15)
+            and capability.get("contract_version") == "rootline_controller_command.v1"
+            and capability.get("available") is True and capability.get("transport") == "sonoff_cloud"
+            and capability.get("physical_state_proof") is False)
+        if device_id == "1002851416":
+            rows = result["controller_observation"].get("channels") or []
+            row = rows[0] if len(rows) == 1 and rows[0].get("observation_fresh") is True else {}
+            result.update(reported_output_state=row.get("output_state", "Unknown"),
+                reported_state_changed_at=row.get("observed_at"), reported_state_updated_at=row.get("observed_at"),
+                reported_state_source="authenticated_provider_query")
+    else:
+        for row in result["channels"]:
+            entity = next(item for item in debug["entities"] if item.get("entity_id") == row["entity_id"])
+            row["controller_report"] = _command_controller_report(device_id, row["channel"], entity, now=_time(checked))
+        if device_id == "1002851416":
+            matches = [row for row in reports if isinstance(row, dict) and row.get("entity_id") == bound[1]]
+            result["reported_output_state"] = str(matches[0].get("state", "unknown")).upper() if len(matches) == 1 else "Unknown"
+            # These are HA entity-report clocks, not a fresh hardware observation.
+            # Keep their original values so an external OFF can be distinguished
+            # from the cached OFF that preceded our accepted ON command.
+            result["reported_state_changed_at"] = matches[0].get("last_changed") if len(matches) == 1 else None
+            result["reported_state_updated_at"] = matches[0].get("last_updated") if len(matches) == 1 else None
+            result["reported_state_source"] = "home_assistant_entity_report_not_independently_verified"
+            result["provider_calls"] = 4
     result["response_digest"] = digest(result)
     return result
 
@@ -656,6 +713,7 @@ def send_state(*, environ, device_id, channel, state, before_send=None,
     attempted_at = None
     try:
         path = command_path(environ)
+        cloud = sonoff_entry(environ) is not None
         if not selected(environ) or type(channel) is not int or state not in {"ON", "OFF"}:
             raise HomeAssistantUnavailable("home_assistant_command_invalid")
         if state == "ON" and not callable(on_guard):
@@ -667,15 +725,16 @@ def send_state(*, environ, device_id, channel, state, before_send=None,
             phase = "entity_registry"; phase_started = time.monotonic()
             entities = client.request("config/entity_registry/list")
             phase = "entity_binding"; phase_started = time.monotonic()
-            device, bound = bind_entities(device_id, devices, entities)
+            device, bound = bind_entities(device_id, devices, entities, environ=environ)
             entity_id = bound[channel]
-            phase = "mqtt_discovery"; phase_started = time.monotonic()
-            debug = client.request("mqtt/device/debug_info", device_id=device["id"])
-            matches = [row for row in debug.get("entities") or []
-                if isinstance(row, dict) and row.get("entity_id") == entity_id]
-            if len(matches) != 1:
-                raise HomeAssistantUnavailable("home_assistant_mqtt_binding_invalid")
-            validate_discovery(device_id, channel, matches[0])
+            if not cloud:
+                phase = "mqtt_discovery"; phase_started = time.monotonic()
+                debug = client.request("mqtt/device/debug_info", device_id=device["id"])
+                matches = [row for row in debug.get("entities") or []
+                    if isinstance(row, dict) and row.get("entity_id") == entity_id]
+                if len(matches) != 1:
+                    raise HomeAssistantUnavailable("home_assistant_mqtt_binding_invalid")
+                validate_discovery(device_id, channel, matches[0])
             phase = "before_send"; phase_started = time.monotonic()
             if before_send is not None:
                 before_send()
@@ -719,6 +778,12 @@ def send_state(*, environ, device_id, channel, state, before_send=None,
                         "attempt_id": idempotency_key, "issued_at": attempted_at,
                         "expires_at": request_expires}.items())):
                 raise HomeAssistantUnavailable("home_assistant_controller_response_unproven")
+            if cloud and service_result.get("accepted") is True:
+                from modules.telemetry.rootline_command_acceptance import sonoff_provider_confirmed
+                if (service_result.get("transport") != "sonoff_cloud"
+                        or not sonoff_provider_confirmed(service_result)
+                        or service_result["provider_confirmation"]["sonoff_entry_id"] != sonoff_entry(environ)):
+                    raise HomeAssistantUnavailable("home_assistant_cloud_confirmation_unproven")
             expected_status = "ha_report_confirmed" if path == "mqtt_reported" else "controller_accepted"
             if service_result.get("accepted") is not True or service_result.get("status") != expected_status:
                 no_send = ((service_result.get("service_command_attempted") is False
@@ -752,7 +817,8 @@ def send_state(*, environ, device_id, channel, state, before_send=None,
             "home_assistant_on_deadline_reached", "home_assistant_command_edge_expired",
             "home_assistant_command_claim_missing", "home_assistant_command_conditions_changed",
             "home_assistant_operation_unproven", "home_assistant_controller_response_unproven",
-            "home_assistant_reported_response_unproven"}
+            "home_assistant_reported_response_unproven", "home_assistant_cloud_confirmation_unproven",
+            "home_assistant_sonoff_selection_invalid"}
         reason = str(exc) if isinstance(exc, (HomeAssistantUnavailable, ValueError)) and str(exc) in allowed else "unclassified"
         category = ("timeout" if isinstance(exc, TimeoutError) else "validation" if isinstance(exc, ValueError)
             else "home_assistant_unavailable" if isinstance(exc, HomeAssistantUnavailable) else "other")

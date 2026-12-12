@@ -106,10 +106,15 @@
 - The owner correction of 20 November identifies device 1002851416/channel 1
   as borehole AC backup; its OFF state does not prove that the separate solar
   pump stopped. Stable commissioned identities and authority remain in use.
-- `rootline_energy_policy.py` maps fresh sunshine at or above the agreed 1.5 kW
-  proxy to AC backup OFF eligibility. The existing managed execution path owns
-  shutdown and prevents a new AC start while solar conditions suffice. Existing
-  below-threshold battery/grid policy and other devices remain separate.
+- The10December owner successor lets the hybrid pump select solar or AC.
+  `rootline_energy_policy.py` keeps the saved1500W household reference advisory;
+  it no longer uses that crossing as an AC start veto or owned-stop reason.
+  Borehole SOC/grid/solar measurement validation rejects Boolean, nonfinite and
+  unavailable evidence before eligibility. Existing battery/grid floors,
+  weather, owner/manual, protection, claim and shutdown paths remain intact.
+- `rootline_water_energy_plan.py` describes this intended hybrid supply work
+  without restoring the superseded household-PV AC-OFF recommendation. Advice
+  does not bypass the existing current runtime eligibility or device authority.
 - Owner-facing transitions distinguish AC backup state from unmeasured pumping.
   Tests, release and genuine runtime/provider verification remain distinct gates.
 - Auxiliary historical outcomes remain appendable during command locks so final

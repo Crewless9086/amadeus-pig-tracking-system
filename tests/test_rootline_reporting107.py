@@ -162,3 +162,146 @@ def test_historical_body_transfer_byte_boundary(visible_bytes,allowed):
  if allowed:assert len(store._load_expected_identity_history(HistoryCursor(rows),'history',group_proof(rows)))==10
  else:
   with pytest.raises(RuntimeError,match='historical_body_bytes_exceeded'):store._load_expected_identity_history(HistoryCursor(rows),'history',group_proof(rows))
+
+
+# Current notice writer packets must remain readable by the canonical inventory.
+def _written_notice107(day=CURRENT):
+ from modules.oom_sakkie.rootline_reassessment_lifecycle import reassess_rootline
+ stamp=day+'T10:00:00+00:00'
+ generation='0123456789ABCDEF'
+ current={'success':True,'overall_status':'Plan ready','operating_date':day,
+  'result_id':'ROOTLINE-RESULT-'+day.replace('-','')+'-'+generation,
+  'generation':generation,'generated_at':stamp,'evidence_cutoff':stamp,
+  'current_power':{'battery_soc_pct':50},'battery_policy':{'governing_reserve_soc_pct':63},
+  'recommendations':[{'subject':zone,'status':'Hold','zone_decision':'Hold',
+   'reason':'Complete current fixture supports hold.',
+   'weekly_obligation':{'status':'available','ledger_complete_through':stamp,
+    'delivery_debt_days':1,'remaining_weekly_obligation_days':1,'completed_days':3,
+    'expected_days_by_now':4,'week_start':'2026-11-30'}}
+   for zone in ('A12345','B12345','C12345','E12345')],
+  'control_check':{'contract_version':'rootline_control_check.v1',
+   'source':'scheduled_rootline_supervision','success':True,'status':'supervised',
+   'observed_at':stamp,'result_id':'ROOTLINE-RESULT-'+day.replace('-','')+'-'+generation}}
+ packets={}
+ def memory(action,identity,payload):
+  if action=='record_observation':return {'success':True}
+  if action=='load_unresolved':return {'contract_version':'rootline_operating_day_delivery_inventory.v1',
+   'scope':{'kind':'operating_day','operating_date':day,'complete':True},
+   'global_history':{'complete':True},'historical_unresolved_identities':[],
+   'historical_identity_proofs':{},'complete':True,'packets':[]}
+  if action=='load_delivered':return None
+  if action=='claim_pending':packets[identity]=copy.deepcopy(payload);return {'success':True,'created':True}
+  if action=='load_identity':return copy.deepcopy(packets.get(identity))
+  raise AssertionError(action)
+ result=reassess_rootline(owner_user_id='42',chat_id='42',trigger='fixture',
+  specialist_loader=lambda:copy.deepcopy(current),state_store=memory,
+  now=datetime.fromisoformat(stamp))
+ assert result['notify_owner'] is True and len(packets)==1
+ body=next(iter(packets.values()))
+ assert body['owner_plan_fingerprint_version']=='rootline_owner_plan_semantics.v5'
+ body['event_id']=body['identity']
+ return current,[body['identity'],stamp,body['identity'],body]
+
+
+class _NoticeInventoryCursor107:
+ def __init__(self,rows):self.rows=copy.deepcopy(rows);self.calls=[]
+ def execute(self,sql,params):
+  assert sql==store._SCOPE_INVENTORY_SQL
+  assert params[:6]==(store.EVENT_SOURCE,'42','42',store.EVENT_SOURCE,4097,store.EVENT_SOURCE)
+  self.calls.append((sql,copy.deepcopy(params)))
+ def fetchall(self):
+  selected=self.calls[-1][1][-1]
+  fields=('identity','event_id','owner_user_id','chat_id','material_digest','operating_date',
+   'result_id','evidence_generation','delivery_state','contract_version','attempt_count',
+   'language','notification_kind','control_check_state','owner_schedule_version',
+   'owner_plan_fingerprint_version','owner_schedule_fingerprint','confirmed_predecessor_identity')
+  result=[]
+  for event,stamp,conversation,body in self.rows:
+   # Matching synthetic server body hashes exercise both actual loader phases.
+   body_sha=hashlib.sha256(json.dumps(body,sort_keys=True).encode()).hexdigest()
+   metadata={key:copy.deepcopy(body.get(key)) for key in fields}
+   metadata.update(answer='present' if isinstance(body.get('answer'),str) and body['answer'] else None,
+    provider_message_id='present' if isinstance(body.get('provider_message_id'),str) and body['provider_message_id'] else None,
+    _body_sha256=body_sha)
+   result.append(('metadata',event,stamp,conversation,metadata,None))
+   if event in selected:result.append(('packet',event,stamp,conversation,copy.deepcopy(body),body_sha))
+  return sorted(result,key=lambda row:(row[0],row[2],row[1]))
+
+
+@pytest.mark.parametrize('version',['rootline_owner_plan_semantics.v4','rootline_owner_plan_semantics.v5'])
+@pytest.mark.parametrize('historical',[False,True])
+def test_actual_notice_writer_inventory_accepts_only_bound_historical_and_current_versions(version,historical):
+ current,row=_written_notice107('2026-12-04' if historical else CURRENT)
+ row[3]['owner_plan_fingerprint_version']=version
+ original=copy.deepcopy(row);cursor=_NoticeInventoryCursor107([row])
+ value=store._load_scoped_unresolved(cursor,'42','42',CURRENT)
+ assert value['complete'] is True and row==original
+ if historical:
+  assert value['packets']==[] and value['historical_unresolved_identities']==[row[2]]
+  assert len(cursor.calls)==1
+ else:
+  assert len(value['packets'])==1 and value['packets'][0]['delivery_state']=='pending'
+  assert value['packets'][0]['answer']==row[3]['answer'] and len(cursor.calls)==2
+  assert cursor.calls[0][1][-1]==[] and cursor.calls[1][1][-1]==[row[0]]
+ assert value['global_history']['metadata_row_limit']==4096
+ assert value['global_history']['metadata_byte_limit']==4*1024*1024
+
+
+@pytest.mark.parametrize('version',[None,False,3,'','rootline_owner_plan_semantics.v3',
+ 'rootline_owner_plan_semantics.v6',[],{}])
+def test_notice_inventory_unknown_or_malformed_version_retains_refusal(version):
+ _,row=_written_notice107();row[3]['owner_plan_fingerprint_version']=version
+ cursor=_NoticeInventoryCursor107([row]);before=copy.deepcopy(row)
+ with pytest.raises(RuntimeError,match='rootline_unresolved_delivery_scope_unproven'):
+  store._load_scoped_unresolved(cursor,'42','42',CURRENT)
+ assert len(cursor.calls)==1 and row==before
+
+
+@pytest.mark.parametrize('field,value',[
+ ('owner_user_id','other'),('chat_id','other'),('identity','other'),('event_id','other'),
+ ('operating_date','2026-12-06'),('result_id','ROOTLINE-RESULT-20261206-0123456789ABCDEF'),
+ ('evidence_generation','FEDCBA9876543210'),('material_digest','malformed'),
+ ('owner_schedule_version','unknown'),('owner_schedule_fingerprint','f'*64),
+ ('language','xx'),('notification_kind','control_incident'),('control_check_state','unconfirmed'),
+ ('confirmed_predecessor_identity','different_predecessor'),('answer','')])
+def test_notice_inventory_version_acceptance_does_not_bypass_other_bindings(field,value):
+ _,row=_written_notice107();row[3][field]=value
+ before=copy.deepcopy(row);cursor=_NoticeInventoryCursor107([row])
+ with pytest.raises(RuntimeError,match='rootline_unresolved_delivery_scope_(unbound|unproven)'):
+  store._load_scoped_unresolved(cursor,'42','42',CURRENT)
+ assert len(cursor.calls)==1 and row==before
+
+
+@pytest.mark.parametrize('state',['ambiguous','delivered'])
+def test_actual_notice_inventory_keeps_ambiguity_and_confirmed_replay_zero_send(state):
+ from modules.oom_sakkie.telegram_gateway import handle_rootline_reassessment_trigger
+ current,pending=_written_notice107();sibling=copy.deepcopy(pending)
+ sibling[0]=sibling[3]['event_id']=pending[0]+'-MARK_'+state.upper()
+ sibling[1]=(datetime.fromisoformat(pending[1])+timedelta(seconds=1)).isoformat()
+ sibling[3]['delivery_state']=state
+ if state=='delivered':sibling[3]['provider_message_id']='synthetic-provider-proof'
+ rows=[pending,sibling];before=copy.deepcopy(rows);cursor=_NoticeInventoryCursor107(rows)
+ inventory=store._load_scoped_unresolved(cursor,'42','42',CURRENT)
+ assert inventory['complete'] is True and rows==before
+ if state=='ambiguous':assert inventory['packets'][0]['delivery_state']=='ambiguous'
+ else:assert inventory['packets']==[]
+ actions=[];sends=[]
+ def memory(action,identity,payload):
+  actions.append(action)
+  if action=='record_observation':return {'success':True}
+  if action=='load_unresolved':return copy.deepcopy(inventory)
+  if action=='load_delivered':return copy.deepcopy(sibling[3]) if state=='delivered' else None
+  if action=='load_identity':return copy.deepcopy(sibling[3]) if identity==pending[2] else None
+  raise AssertionError('unexpected state mutation: '+action)
+ env={'OOM_SAKKIE_TELEGRAM_GATEWAY_ENABLED':'true','OOM_SAKKIE_TELEGRAM_GATEWAY_TOKEN':'x'*40,
+  'OOM_SAKKIE_TELEGRAM_ALLOWED_USER_IDS':'42'}
+ payload={'owner_user_id':'42','chat_id':'42','trigger':'declared_time',
+  'trigger_id':'SYNTHETIC-NOTICE-INVENTORY','trigger_timestamp':current['evidence_cutoff']}
+ result,status=handle_rootline_reassessment_trigger(payload,{'X-Oom-Sakkie-Telegram-Token':'x'*40},env,
+  specialist_loader=lambda:copy.deepcopy(current),state_store=memory,
+  family_delivery=lambda *a,**k:sends.append((a,k)))
+ assert sends==[] and result.get('telegram_sends',0)==0 and rows==before
+ assert not any(action in {'claim_pending','mark_delivered','mark_ambiguous'} for action in actions)
+ assert status==(202 if state=='ambiguous' else 200)
+ assert result['status']==('rootline_reassessment_delivery_ambiguous' if state=='ambiguous'
+  else 'rootline_reassessment_unchanged')

@@ -372,9 +372,24 @@ def closed_no_send_command_session(rows, *, now):
 
 
 def closed_unknown_interrupted_session(rows, *, now):
-    """Prove final OFF after an attempted ambiguous ON, never ON or credit.
+    return _closed_unknown_interrupted_session(rows, now=now, injector=False)
 
-    An earlier OFF barrier can lack an outcome after an interrupted writer.
+
+def closed_injector_interrupted_session(rows, *, now):
+    """Release only a proven closed ambiguous injector duty, never its pulse.
+
+    The original consumption key/parent/policy remains spent. This proof permits
+    final-OFF reconciliation and consumed-slot projection, never pulse credit.
+    """
+    return _closed_unknown_interrupted_session(rows, now=now, injector=True)
+
+
+def _closed_unknown_interrupted_session(rows, *, now, injector):
+    """Prove final OFF after consumed dispatch, never ON or mixing credit.
+
+    The interrupted writer may have recorded an ambiguous ON or no ON outcome.
+    Neither means the command was unsent. An earlier OFF barrier may likewise
+    lack an outcome, but consumed dispatch and the final OFF must be proven.
     The entire claim-to-final-OFF interval remains conservatively chargeable;
     the consumed ON and reservation remainder can never be replayed/refunded.
     """
@@ -387,19 +402,34 @@ def closed_unknown_interrupted_session(rows, *, now):
     if not rows or any(not isinstance(row, dict) or row.get("action") not in allowed for row in rows):
         return None
     selected = {}
-    for action in (_CLAIM, "claim_auxiliary_dispatch", "record_auxiliary_on_outcome", "record_auxiliary_completed"):
+    for action in (_CLAIM, "claim_auxiliary_dispatch", "record_auxiliary_completed"):
         matches = [row for row in rows if row["action"] == action]
         if len(matches) != 1:
             return None
         selected[action] = matches[0]
-    claim, dispatch, on_row, terminal = (selected[action] for action in
-        (_CLAIM, "claim_auxiliary_dispatch", "record_auxiliary_on_outcome", "record_auxiliary_completed"))
+    claim, dispatch, terminal = (selected[action] for action in
+        (_CLAIM, "claim_auxiliary_dispatch", "record_auxiliary_completed"))
+    on_rows = [row for row in rows if row["action"] == "record_auxiliary_on_outcome"]
+    if len(on_rows) > 1:
+        return None
+    on_row = on_rows[0] if on_rows else None
     identity = claim.get("execution_id")
     claimed, deadline = moment(claim.get("claimed_at")), moment(claim.get("primary_stop_deadline"))
     duration = claim.get("maximum_duration_seconds")
+    immutable = _IMMUTABLE
+    if injector:
+        from modules.telemetry.rootline_command_acceptance import injector_target_claim
+        if (not injector_target_claim(claim) or claim.get("mixer_session") is not None
+                or type(claim.get("pulse_number")) is not int or type(claim.get("phase_number")) is not int
+                or any(row.get("injector_target") is not None for row in rows)):
+            return None
+        immutable += ("job_id", "job_sha256", "segment_identity", "zone_id", "zone_execution_id",
+            "pulse_number", "phase_number", "injection_policy", "injector_timing_contract")
     if (not isinstance(identity, str) or not identity
-            or claim.get("auxiliary_device_id") != DEVICE or claim.get("device_type") != "fertilizer_mixer"
-            or claim.get("device_id") != "100204d497" or type(claim.get("channel")) is not int or claim["channel"] != 2
+            or claim.get("auxiliary_device_id") != ("FERTILIZER-INJECTION-CH1" if injector else DEVICE)
+            or claim.get("device_type") != ("fertilizer_injection_valve" if injector else "fertilizer_mixer")
+            or claim.get("device_id") != "100204d497" or type(claim.get("channel")) is not int
+            or claim["channel"] != (1 if injector else 2)
             or claim.get("acceptance_mode") != MODE or claim.get("stop_mode") != "scheduled"
             or claim.get("state") != "claimed" or type(claim.get("on_attempts")) is not int or claim["on_attempts"] != 0
             or type(claim.get("off_attempts")) is not int or claim["off_attempts"] != 0
@@ -409,11 +439,13 @@ def closed_unknown_interrupted_session(rows, *, now):
                 or row.get("manual_isolation_active") is True or row.get("command_on_receipt") is not None for row in rows)
             or len({row.get("event_id") for row in rows}) != len(rows)):
         return None
+    counts = [(dispatch, {"on_attempts":0,"off_attempts":0}),
+        (terminal, {"on_attempts":0,"off_attempts":0,"commanded_runtime_seconds":0,
+            "command_accounted_mixing_seconds":0,"accounted_mixing_seconds":0,"verified_runtime_seconds":0})]
+    if on_row is not None:
+        counts.append((on_row, {"on_attempts":1,"off_attempts":0}))
     if any(type(row.get(key)) is not int or row[key] != expected
-            for row, fields in ((dispatch, {"on_attempts":0,"off_attempts":0}),
-                (on_row, {"on_attempts":1,"off_attempts":0}),
-                (terminal, {"on_attempts":0,"off_attempts":0,"commanded_runtime_seconds":0,
-                    "command_accounted_mixing_seconds":0,"accounted_mixing_seconds":0,"verified_runtime_seconds":0}))
+            for row, fields in counts
             for key, expected in fields.items()):
         return None
     if any(terminal.get(key) is not expected for key, expected in {
@@ -422,7 +454,7 @@ def closed_unknown_interrupted_session(rows, *, now):
             "objective_satisfied":False,"physical_outcome_verified":False,"fertilizer_delivery_verified":False}.items()):
         return None
     if any(type(row.get(key)) is not type(claim.get(key)) or row.get(key) != claim.get(key)
-            for row in (dispatch,on_row,terminal) for key in _IMMUTABLE):
+            for row in (dispatch,terminal)+((on_row,) if on_row is not None else ()) for key in immutable):
         return None
     for row in rows:
         if any(key in row and row[key] is not False for key in ("manual_off_active", "manual_isolation_active")):
@@ -431,27 +463,32 @@ def closed_unknown_interrupted_session(rows, *, now):
             return None
         if row["action"] != "record_auxiliary_on_outcome" and row.get("on_outcome") is not None:
             return None
-    on = on_row.get("on_outcome")
-    if (not isinstance(on, dict) or on.get("status") != "provider_outcome_ambiguous"
+    if (not all(_canonical(row) for row in (claim, dispatch))
+            or _body(dispatch) != _body(claim) or not rows.index(claim) < rows.index(dispatch)):
+        return None
+    attempted, last_on = claimed, dispatch
+    if on_row is not None:
+        on = on_row.get("on_outcome")
+        if (not isinstance(on, dict) or on.get("status") != "provider_outcome_ambiguous"
             or on.get("provider_command_attempted") is not True or on.get("accepted_unambiguous") is not False
             or on.get("provider") != "home_assistant"
             or any(on.get(key) is not None for key in ("accepted_at", "receipt_sha256", "reported_confirmation", "controller_acceptance"))):
-        return None
-    attempted = moment(on.get("command_attempted_at"))
-    if attempted is None or not claimed <= attempted < deadline:
-        return None
-    for key, expected in {"device_id":claim["device_id"], "channel":claim["channel"],
-            "requested_state":"ON", "idempotency_key":identity+":ON"}.items():
-        if key in on and (on[key] != expected or (key == "channel" and type(on[key]) is not int)):
             return None
-    if (not all(_canonical(row) for row in (claim, dispatch, on_row))
-            or _body(dispatch) != _body(claim)
-            or _body(on_row) != {**_body(claim), "on_attempts":1, "on_outcome":on}
-            or not rows.index(claim) < rows.index(dispatch) < rows.index(on_row)):
-        return None
+        attempted = moment(on.get("command_attempted_at"))
+        if attempted is None or not claimed <= attempted < deadline:
+            return None
+        for key, expected in {"device_id":claim["device_id"], "channel":claim["channel"],
+            "requested_state":"ON", "idempotency_key":identity+":ON"}.items():
+            if key in on and (on[key] != expected or (key == "channel" and type(on[key]) is not int)):
+                return None
+        if (not _canonical(on_row)
+                or _body(on_row) != {**_body(claim), "on_attempts":1, "on_outcome":on}
+                or not rows.index(dispatch) < rows.index(on_row)):
+            return None
+        last_on = on_row
     barriers = [row for row in rows if row["action"] == "claim_auxiliary_off_attempt"]
     outcomes = [row for row in rows if row["action"] == "record_auxiliary_off_outcome"]
-    if not barriers or not outcomes or rows.index(barriers[0]) <= rows.index(on_row):
+    if not barriers or not outcomes or rows.index(barriers[0]) <= rows.index(last_on):
         return None
     previous_time = attempted
     for number, barrier in enumerate(barriers, 1):
