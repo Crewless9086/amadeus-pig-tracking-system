@@ -48,6 +48,13 @@ COMMON_MANDATORY_DOCS = [
 ]
 
 MANDATORY_MISSION_PACKS = {
+    "charlie_admin": [
+        "docs/09-vault-brain/02-agents/owner-command/CHARLIE.md",
+        "docs/09-vault-brain/02-agents/owner-command/ADMIN.md",
+        "docs/09-vault-brain/07-standards/EVIDENCE_AND_REVIEW_STANDARD.md",
+        "docs/09-vault-brain/07-standards/TESTING_STANDARD.md",
+        "docs/09-vault-brain/07-standards/DEPLOYMENT_STANDARD.md",
+    ],
     "core": [
         "docs/09-vault-brain/01-identity/CHARLIE_CORE.md",
         "docs/09-vault-brain/02-agents/owner-command/CHARLIE.md",
@@ -394,6 +401,8 @@ def classify_mission_packs(mission):
 
     if has("charlie core", "control tower", "mission queue", "runner", "watchdog"):
         packs.append("core")
+    if has("gmail", "charlie admin", "charlie email"):
+        packs.append("charlie_admin")
     if has("oom sakkie", "farm manager"):
         packs.append("oom_sakkie")
     if has("rootline", "irrigation", "borehole", "fertiliser", "water plan", "valve"):

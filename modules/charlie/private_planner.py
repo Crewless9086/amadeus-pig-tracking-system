@@ -13,6 +13,7 @@ from modules.charlie.private_policy import private_policy
 from modules.charlie.mission_identity import extract_mission_id, extract_mission_ids, has_malformed_mission_id
 
 ALLOWED_INTENTS = {
+    "read_email_admin",
     "help", "investigate", "executive_brief", "read_core_status", "read_queue", "read_blocked",
     "read_mission", "read_workforce", "read_analyst", "read_decisions",
     "read_business_status", "read_sam_status", "read_beacon_status", "read_orders_status", "read_farm_status",
@@ -29,13 +30,31 @@ def plan_owner_intent(text, context=None, *, environ=None, http_open=None):
     text = str(text or "").strip()
     deterministic = _deterministic_plan(text, context or {})
     policy = private_policy(environ)
-    admin_family = _admin_semantic_family(text, context or {}, deterministic)
+    admin_family = _admin_semantic_family(text, context or {}, deterministic) or _email_semantic_family(text, context or {})
     if not policy["llm_enabled"]:
         return _admin_clarification() if admin_family else deterministic
     if deterministic["confidence"] >= 0.92 and not admin_family:
         return deterministic
     llm = _llm_plan(text, context or {}, policy, environ=environ, http_open=http_open)
     return llm if llm.get("type") in ALLOWED_INTENTS else (_admin_clarification() if admin_family else deterministic)
+
+
+def _email_semantic_family(text, context):
+    active = (context.get("open_context") or {}).get("active_subject") or {}
+    return bool(re.search(r"\b(?:gmail|email|emails|inbox|mailbox|e-pos|posbus)\b", text, re.I)
+        or (active.get("type") == "email_admin" and re.search(r"\b(?:status|reply|replies|waiting|urgent|summary|opsomming|antwoord)\b", text, re.I)))
+
+
+def _email_read_intent(text, result):
+    from modules.charlie.gmail_client import MAILBOX
+    confidence = result.get("confidence")
+    addresses = re.findall(r"[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}", text)
+    if (result.get("type") != "read_email_admin" or type(confidence) not in (int, float)
+            or not math.isfinite(confidence) or not .96 <= confidence <= 1
+            or any(address.casefold() != MAILBOX for address in addresses)
+            or result.get("risk_flags")):
+        return _intent("clarify", .99, {"question": "I can read CHARLIE's retained Gmail Admin findings for charlnieuwendyk@gmail.com. Sending or changing mail is not enabled. What would you like me to check?"})
+    return _intent("read_email_admin", confidence, {}, [], False)
 
 
 def _admin_semantic_family(text, context, deterministic=None):
@@ -370,6 +389,9 @@ def _llm_plan(text, context, policy, *, environ=None, http_open=None):
         "owner_text": text[:3000], "recent_context": recent, "allowed_intents": sorted(ALLOWED_INTENTS),
         "admin_target": _admin_subject(text, context),
         "administrative_output_contract": ADMINISTRATIVE_OUTPUT_CONTRACT,
+        "email_output_contract": {"intent": "read_email_admin", "args": {},
+            "scope": "Read retained Admin findings/coverage/urgent or waiting threads for charlnieuwendyk@gmail.com. Use this for an email brief or inbox status, not generic investigate or PR review.",
+            "limits": "No arbitrary mailbox/query, no other account, no send/draft/mark read/archive/delete/labels. Those requests require clarification; do not substitute a read for a requested write."},
         "administrative_meaning_contract": {
             "speech_act": "request, question, report, or conditional",
             "polarity": "affirmative or negative",
@@ -394,7 +416,7 @@ def _llm_plan(text, context, policy, *, environ=None, http_open=None):
         result = json.loads(parsed["choices"][0]["message"]["content"])
     except Exception:
         fallback = _deterministic_plan(text, context)
-        return _admin_clarification() if _admin_semantic_family(text, context, fallback) else fallback
+        return _admin_clarification() if (_admin_semantic_family(text, context, fallback) or _email_semantic_family(text, context)) else fallback
     if not isinstance(result, dict):
         return _admin_clarification()
     intent_type = str(result.get("type") or "clarify")
@@ -404,6 +426,8 @@ def _llm_plan(text, context, policy, *, environ=None, http_open=None):
     admin = _admin_subject(text, context)
     if admin:
         return _validated_admin_semantics(text, admin, result)
+    if intent_type == "read_email_admin" or _email_semantic_family(text, context):
+        return _email_read_intent(text, result)
     if intent_type in {"create_admin_work_item", "read_admin_work_items"}:
         return _validated_initial_admin_semantics(text, result)
     if _admin_semantic_family(text, context) and "admin_work" not in intent_type:

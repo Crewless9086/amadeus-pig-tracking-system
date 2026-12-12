@@ -1,5 +1,14 @@
 # Vault Brain Changelog
 
+## 2026-12-12 - CHARLIE Gmail successor after ROOTLINE prefix22
+
+Reconcile the retained Gmail Admin branch with the deployed ROOTLINE source.
+Preserve the complete applied22-entry migration prefix and prepare Gmail as the
+separately reviewed ordinal23 successor. Retain the never-applied Gmail SQL
+identifier and permission scope; require new exact source qualification and
+admission. This source preparation does not establish a Google grant, migration,
+activation, Telegram delivery or live email outcome.
+
 ## 2026-12-10 - Hybrid borehole source selection
 
 - Record the owner's automatic hybrid-source fact and approved removal of
@@ -11,7 +20,14 @@
 - Align the focused rule, owner decision and implementation map. Source
   qualification, exact release and later natural operation remain distinct.
 
+## 2026-12-06 - CHARLIE read-only Gmail Admin preparation
 
+Record Charl's approved Phase Two goal: reduce his workload with one native
+Admin specialist, durable Gmail authorization and the existing shared work
+ledger/private Telegram channel. Define fixed first-account read-only authority,
+whole-thread evidence, visible catch-up/holds, same-item follow-up, budget reuse
+and later independent-cycle acceptance. Preserve Hermes/n8n and distinguish source
+qualification from actual grant, activation, migration, delivery and live proof.
 
 ## 2026-12-06 - ROOTLINE reporting reliability successor
 

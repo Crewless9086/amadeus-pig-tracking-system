@@ -1,12 +1,40 @@
 """Actual canonical no-ON reconciliation, reservation and concurrency contracts."""
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+import time
 from threading import Event
 from copy import deepcopy
 import uuid
 
 import pytest
 from tests.test_rootline_managed_startup_handover_postgres import db, seed, rows, store, pytestmark
+
+
+@pytest.fixture(autouse=True)
+def deterministic_runtime_clock(monkeypatch):
+    """Keep claim, proof, terminal and accounting clocks on one ordinary day.
+
+    Tests of expired/future evidence and clock reversal still override their
+    original fields/clock. Boundary tests explicitly advance this clock.
+    """
+    anchor = datetime(2026, 12, 7, 10, 0, tzinfo=timezone.utc)
+    monotonic = time.monotonic
+    started = monotonic()
+
+    class FixtureClock(datetime):
+        current = None  # Boundary tests may explicitly freeze/advance this.
+
+        @classmethod
+        def now(cls, tz=None):
+            value = cls.current if cls.current is not None else anchor + timedelta(seconds=monotonic() - started)
+            return value.astimezone(tz) if tz else value.replace(tzinfo=None)
+
+    import datetime as datetime_module
+    monkeypatch.setitem(globals(), 'datetime', FixtureClock)
+    monkeypatch.setattr(store, 'datetime', FixtureClock)
+    # The canonical reconcile/ON functions also import datetime locally.
+    monkeypatch.setattr(datetime_module, 'datetime', FixtureClock)
+    return FixtureClock
 
 
 def new_claim():

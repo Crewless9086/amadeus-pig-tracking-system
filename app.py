@@ -54,6 +54,7 @@ from modules.telemetry.rootline_owner_control_routes import rootline_owner_contr
 from modules.auth.rootline_access import rootline_csrf_token
 from modules.oom_sakkie.routes import oom_sakkie_bp
 from modules.charlie.routes import charlie_bp
+from modules.charlie.email_routes import email_bp
 from modules.documents.green_print_api import green_print_api_bp
 from services.database_service import (
     check_irrigation_schema,
@@ -80,6 +81,7 @@ app.register_blueprint(telemetry_bp, url_prefix="/api")
 app.register_blueprint(rootline_owner_controls_bp, url_prefix="/api")
 app.register_blueprint(oom_sakkie_bp, url_prefix="/api")
 app.register_blueprint(charlie_bp, url_prefix="/api")
+app.register_blueprint(email_bp, url_prefix="/api")
 app.register_blueprint(green_print_api_bp, url_prefix="/api")
 
 # Render owns the morning lifecycle. Durable database/provider claims arbitrate
@@ -92,6 +94,8 @@ from modules.oom_sakkie.beacon_media_review_worker import start_private_media_re
 start_private_media_review_worker()
 from modules.sales.sam_live_stock_operating_loop import start_sam_live_stock_operating_loop
 start_sam_live_stock_operating_loop()
+from modules.charlie.email_runtime import start_email_runtime
+start_email_runtime()
 
 
 @app.context_processor

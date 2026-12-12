@@ -17,9 +17,20 @@ for name, obj in vars(ledger_tests).items():
     if hasattr(obj, '_fixture_function_marker') or hasattr(obj, '_pytestfixturefunction'):
         globals()[name] = obj
 
-ALL = rail.ALLOWLIST
+ALL = rail.ALLOWLIST[:next(i + 1 for i, item in enumerate(rail.ALLOWLIST)
+                              if item.migration_id == index.ESKOM_MIGRATION_ID)]
 ITEM = ALL[-1]
 PREFIX = ALL[:-1]
+
+
+@pytest.fixture(autouse=True)
+def closed_eskom_profile(request):
+    # This historical ROOT22 contract must not absorb a later Gmail tail.
+    if request.module.__name__ == __name__:
+        with patch.object(rail, 'ALLOWLIST', ALL):
+            yield
+    else:
+        yield
 
 
 def test_exact_append_keeps_the_complete_21_item_prefix():
