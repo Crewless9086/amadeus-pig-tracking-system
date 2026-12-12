@@ -770,6 +770,10 @@ def _claim_notification_recovery_epoch():
 
 def _load_connection(action):
     from modules.oom_sakkie.bounded_postgres_read import connect_bounded_rootline_postgres
+    sender = _COMMAND_ON_SENDER.get()
+    capability = sender.get("read_capability") if isinstance(sender, dict) else None
+    if action == "load_active" and type(capability) is _CommandOnReadCapability:
+        return capability.borrow()
     scope = _eligibility_read_scope.get()
     if (scope is not None and action in _ELIGIBILITY_READ_ACTIONS
             and _eligibility_read_call.get() is scope):
@@ -3336,7 +3340,9 @@ def _dispatch_managed_on_edge(body, *, borehole, irrigation=False):
                     return final_rejection("parent_edge_authority_revoked")
             try:
                 from modules.telemetry.rootline_command_acceptance import command_execution
-                with _command_on_sender_scope(body) if command_execution(body) else nullcontext():
+                with _command_on_sender_scope(body, connection=(connection
+                        if not borehole and not irrigation and body.get("device_type") == "fertilizer_injection_valve"
+                        else None)) if command_execution(body) else nullcontext():
                     return dispatch()
             except Exception:
                 return {"accepted_unambiguous":False,"status":"managed_sender_outcome_unknown"}
@@ -4696,12 +4702,93 @@ def _dispatch_auxiliary_off_edge(body):
 _COMMAND_ON_SENDER = ContextVar("rootline_command_on_sender", default=None)
 
 
+def _command_on_task():
+    import asyncio
+    try:
+        return asyncio.current_task()
+    except RuntimeError:
+        return None
+
+
+class _CommandOnReadCapability:
+    """One SELECT-only global inventory borrow inside its locked injector sender."""
+    def __init__(self, context, connection):
+        claim = context["claim"]
+        from modules.telemetry.rootline_command_acceptance import command_execution
+        if (_COMMAND_ON_SENDER.get() is not None or not command_execution(claim)
+                or claim.get("device_type") != "fertilizer_injection_valve"
+                or claim.get("auxiliary_device_id") != "FERTILIZER-INJECTION-CH1"
+                or claim.get("device_id") != "100204d497" or claim.get("channel") != 1
+                or claim.get("state") != "claimed" or claim.get("on_attempts") != 0):
+            raise RootlineExecutionStoreUnavailable("injector_read_scope_identity")
+        self.context, self.connection = context, connection
+        self.claim_digest = _event_digest(claim)
+        self.thread, self.task = threading.get_ident(), _command_on_task()
+        self.active, self.entered, self.completed, self.failed = True, False, False, False
+        self.context_token = None
+        claimed = _time(claim.get("claimed_at"));now = datetime.now(timezone.utc)
+        if claimed is None or claimed.tzinfo is None or not timedelta(0) <= now-claimed < timedelta(seconds=30):
+            raise RootlineExecutionStoreUnavailable("injector_read_scope_expired")
+        self.deadline = time.monotonic()+(claimed+timedelta(seconds=30)-now).total_seconds()
+
+    def check(self):
+        claimed = _time(self.context["claim"].get("claimed_at"));now = datetime.now(timezone.utc)
+        if (not self.active or self.connection is None or self.failed
+                or _COMMAND_ON_SENDER.get() is not self.context
+                or self.context["used"] or self.claim_digest != _event_digest(self.context["claim"])
+                or threading.get_ident() != self.thread or _command_on_task() is not self.task
+                or time.monotonic() >= self.deadline
+                or claimed is None or claimed.tzinfo is None
+                or not timedelta(0) <= now-claimed < timedelta(seconds=30)):
+            raise RootlineExecutionStoreUnavailable("injector_read_scope_refused")
+        # A copied ContextVar value is not the context that owns this token.
+        try:
+            _COMMAND_ON_SENDER.reset(self.context_token)
+        except (ValueError, RuntimeError) as exc:
+            raise RootlineExecutionStoreUnavailable("injector_read_scope_context") from exc
+        self.context_token = _COMMAND_ON_SENDER.set(self.context)
+
+    @contextmanager
+    def borrow(self):
+        try:
+            self.check()
+            if self.entered:
+                raise RootlineExecutionStoreUnavailable("injector_read_scope_already_used")
+            self.entered = True
+            # Borrowing never enters/exits, commits, rolls back or closes the owner.
+            with nullcontext(self.connection) as connection:
+                yield connection
+            self.check()
+            self.completed = True
+        except BaseException:
+            self.failed = True
+            raise
+
+    def authorize(self):
+        self.check()
+        if not self.completed:
+            raise RootlineExecutionStoreUnavailable("injector_read_scope_incomplete")
+
+    def invalidate(self):
+        self.active = False
+        self.connection = None
+
+
 @contextmanager
-def _command_on_sender_scope(claim):
-    token = _COMMAND_ON_SENDER.set({"claim": dict(claim), "used": False})
+def _command_on_sender_scope(claim, *, connection=None):
+    context = {"claim": dict(claim), "used": False}
+    capability = _CommandOnReadCapability(context, connection) if connection is not None else None
+    if capability is not None:
+        context["read_capability"] = capability
+    token = _COMMAND_ON_SENDER.set(context)
+    if capability is not None:
+        capability.context_token = token
     try:
         yield
     finally:
+        if capability is not None:
+            capability.invalidate()
+            token = capability.context_token
         _COMMAND_ON_SENDER.reset(token)
 
 
@@ -4712,4 +4799,7 @@ def authorize_command_on_sender(duty):
             duty.get(key) == value for key, value in context["claim"].items()
             if key not in {"action", "event_id"}):
         raise ValueError("home_assistant_locked_sender_required")
+    capability = context.get("read_capability")
+    if type(capability) is _CommandOnReadCapability:
+        capability.authorize()
     context["used"] = True

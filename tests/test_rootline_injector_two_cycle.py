@@ -364,12 +364,31 @@ def test_real_ha_sender_and_canonical_fences_across_two_cycles(monkeypatch,repor
     from modules.telemetry import rootline_ifttt_transport as adapter
     from modules.telemetry import rootline_irrigation_execution_store as canonical_store
     from tests.test_rootline_injector_target import Database
+    from contextlib import contextmanager
     from tests.test_rootline_home_assistant import fixture as ha_fixture
     import datetime as datetime_module
     rig=Rig(monkeypatch,phase=phase)
     rig.env["ROOTLINE_HOME_ASSISTANT_COMMAND_PATH"]=command_path
     endpoint="rootline_observer/reported_command" if command_path=="mqtt_reported" else "rootline_observer/command"
+    load_connection = canonical_store._load_connection
     d=Database(monkeypatch);d.rows=rig.store.rows
+    # Keep the actual borrow-selection seam; the older activation fixture
+    # otherwise replaces it with a blanket new-connection lambda.
+    monkeypatch.setattr(canonical_store, "_load_connection", load_connection)
+    original_connect = d.connect
+    held_connections = []
+    borrowed_global_reads = []
+    @contextmanager
+    def connect(**kwargs):
+        context = canonical_store._COMMAND_ON_SENDER.get()
+        assert context is None or context.get("read_capability") is None, "nested sender acquisition"
+        with original_connect(**kwargs) as connection:
+            held_connections.append(connection)
+            try:
+                yield connection
+            finally:
+                assert held_connections.pop() is connection
+    monkeypatch.setattr("modules.oom_sakkie.bounded_postgres_read.connect_bounded_rootline_postgres", connect)
     parent=deepcopy(rig.store.active)
     d.parents=[{**parent,"action":"claim_before_on"},
         {**parent,"action":"record_on_outcome","on_outcome":parent["command_on_receipt"]},
@@ -378,6 +397,7 @@ def test_real_ha_sender_and_canonical_fences_across_two_cycles(monkeypatch,repor
         @classmethod
         def now(cls,tz=None): return rig.now if tz else rig.now.replace(tzinfo=None)
     monkeypatch.setattr(datetime_module,"datetime",Clock)
+    monkeypatch.setattr(canonical_store,"datetime",Clock)
     monkeypatch.setattr(adapter,"datetime",Clock)
     monkeypatch.setattr(ha,"datetime",Clock)
     calls=[]
@@ -435,6 +455,19 @@ def test_real_ha_sender_and_canonical_fences_across_two_cycles(monkeypatch,repor
     original=type(rig.store).__call__
     execute=d.execute
     def sql(statement,args=()):
+        if statement == canonical_store._CAMP_INVENTORY_SQL:
+            context = canonical_store._COMMAND_ON_SENDER.get()
+            capability = context.get("read_capability") if isinstance(context, dict) else None
+            if capability is not None:
+                assert held_connections and held_connections[-1] is d
+                assert capability.connection is d
+                borrowed_global_reads.append(context["claim"]["execution_id"])
+            # Return the full global predicate, not a known-parent shortcut.
+            rows = [row for row in d.rows + d.parents if not isinstance(row, dict)
+                or not isinstance(row.get("action"), str)
+                or row["action"] in canonical_store._CAMP_INVENTORY_ACTIONS]
+            d.result = [(deepcopy(row),) for row in reversed(rows)]
+            return d
         if statement.lstrip().startswith("select exists("):
             d.result=[(False,)];return d
         if "execution_id'=%s" in statement and "order by created_at,review_event_id" in statement:
@@ -457,6 +490,12 @@ def test_real_ha_sender_and_canonical_fences_across_two_cycles(monkeypatch,repor
         return execute(statement,args)
     d.execute=sql
     def store(self,action,body):
+        if action == "load_active":
+            # Preserve the original simulated one-read cost and trace, while
+            # exercising the real canonical SQL/reducer and borrow capability.
+            rig.advance(rig.database_cost);d.now=rig.now
+            rig.trace.append((action,rig.now.isoformat()))
+            return canonical_store._load(action,body)
         if action=="claim_auxiliary_before_on": d.body=deepcopy(body)
         if action in {"dispatch_controller_off","dispatch_auxiliary_on_edge","dispatch_auxiliary_off_edge","mark_auxiliary_active","record_auxiliary_completed"}:
             rig.advance(1);d.now=rig.now
@@ -476,6 +515,8 @@ def test_real_ha_sender_and_canonical_fences_across_two_cycles(monkeypatch,repor
     first,_=rig.cycle()
     assert first.get("short_auxiliary_duty_owned") is True, __import__("json").dumps(first.get("managed_device_result"), default=str)
     assert [r["state"] for r in rig.commands]==["ON"]
+    assert borrowed_global_reads == [rig.store.auxiliary["FERTILIZER-INJECTION-CH1"]["execution_id"]]
+    assert not held_connections
     owned=deepcopy(rig.store.auxiliary["FERTILIZER-INJECTION-CH1"])
     from modules.telemetry.rootline_command_acceptance import injector_target_matches_rows
     assert injector_target_matches_rows(owned,d.rows)
@@ -508,6 +549,11 @@ def test_real_ha_sender_and_canonical_fences_across_two_cycles(monkeypatch,repor
         assert all(program_completed(row) and reported_confirmed(row["command_off_receipt"],row,"OFF")
             and not controller_accepted(row["command_off_receipt"],row,"OFF") for row in terminals)
         assert "rootline_observer/query" not in [kind for kind,fields in calls]
+
+    expected_borrows = [fields["attempt_id"].removesuffix(":ON") for kind,fields in calls
+        if kind == endpoint and fields["state"] == "ON"]
+    assert borrowed_global_reads == expected_borrows
+    assert not held_connections and canonical_store._COMMAND_ON_SENDER.get() is None
 
 
 def test_offline_fertilizer_controller_pauses_only_its_work_then_resumes_eligible_pulse(monkeypatch, reports):
