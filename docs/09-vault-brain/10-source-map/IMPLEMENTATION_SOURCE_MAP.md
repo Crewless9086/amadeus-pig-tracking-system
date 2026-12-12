@@ -21,7 +21,7 @@
   Only email events are consumed from the existing outbox; uncertain delivery is
   held, not blindly retried.
 - `scripts/charlie_email_contract.py` and its fixed catalogue extend only the
-  closed migration runner from the immutable 21-entry prefix to Gmail22. Actual
+  closed migration runner from the immutable ROOTLINE 22-entry prefix to Gmail23. Actual
   migration, Google configuration/consent, deployment and live Telegram acceptance
   remain separately evidenced release facts.
 - `tests/test_charlie_email_*.py`, `test_charlie_gmail_client.py` and the Phase Two
