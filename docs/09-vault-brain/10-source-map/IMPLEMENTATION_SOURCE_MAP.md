@@ -1,5 +1,17 @@
 # Implementation Source Map
 
+## ROOTLINE confirmed-report lookup
+
+- `modules/oom_sakkie/rootline_reassessment_store.py` retains recipient filtering,
+  timestamp/ID precedence and the existing delivery-proof enrichment rules.
+- `scripts/rootline_accounting_index.py`, the closed migration runner and
+  `20261212085206_rootline_reassessment_delivered_index.sql` own one additive
+  partial index for confirmed report history. The complete applied 22-entry
+  prefix stays immutable; the ROOTLINE repair stage exposes only ordinal 23.
+- The owning lookup and migration tests qualify selection equivalence, indexed
+  reads, replay, rollback and catalogue/history custody. Source qualification is
+  separate from production application and later scheduled-report acceptance.
+
 ## CHARLIE private Gmail Admin — Phase Two
 
 - Authority: `02-agents/owner-command/ADMIN.md`, owner-command CHARLIE and the
@@ -20,10 +32,11 @@
   arbitrate workers/restarts; due time and current source instance are retained.
   Only email events are consumed from the existing outbox; uncertain delivery is
   held, not blindly retried.
-- `scripts/charlie_email_contract.py` and its fixed catalogue extend only the
-  closed migration runner from the immutable ROOTLINE 22-entry prefix to Gmail23. Actual
-  migration, Google configuration/consent, deployment and live Telegram acceptance
-  remain separately evidenced release facts.
+- `scripts/charlie_email_contract.py` and its fixed catalogue retain the future
+  Gmail24 stage after the complete ROOTLINE23 prefix. Its unchanged SQL is omitted
+  from the production allowlist during the ROOTLINE repair; only disposable future
+  fixtures select it. Migration, Google configuration/consent, deployment and live
+  Telegram acceptance remain separately evidenced release facts.
 - `tests/test_charlie_email_*.py`, `test_charlie_gmail_client.py` and the Phase Two
   native workflow qualify synthetic providers and owned PostgreSQL17; they do
   not claim a live Gmail/Telegram outcome.

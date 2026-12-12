@@ -1,8 +1,9 @@
-"""Exact Gmail23 schema, effective ACL, parent preservation and full trigger custody."""
+"""Exact future Gmail24 schema, effective ACL, parent preservation and full trigger custody."""
 
 from copy import deepcopy
 from hashlib import sha256
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -11,6 +12,13 @@ from scripts import run_render_production_migrations as rail
 from tests.test_charlie_email_postgres import URL, schema, setup
 
 pytestmark = pytest.mark.skipif(not URL, reason="explicit disposable CHARLIE_EMAIL_TEST_DATABASE_URL required")
+
+FUTURE24 = rail.ALLOWLIST + (rail.AllowedMigration(email.MIGRATION_ID,email.FILENAME,email.SQL_SHA256),)
+
+@pytest.fixture(autouse=True)
+def future_email24_profile():
+    # Source-stage23 stays dormant; only this owned fixture appends futureGmail24.
+    with patch.object(rail,"ALLOWLIST",FUTURE24):yield
 
 
 @pytest.fixture
@@ -29,11 +37,11 @@ def fresh(setup):
             db.rollback()
 
 
-def test_frozen_prior22_prefix_sql_and_three_new_relations_plus_private_custody():
-    assert len(rail.ALLOWLIST) == 23
+def test_frozen_prior23_prefix_sql_and_three_new_relations_plus_private_custody():
+    assert len(rail.ALLOWLIST) == 24
     assert rail.ALLOWLIST[-1].migration_id == email.MIGRATION_ID
-    assert rail.ALLOWLIST[-2].migration_id == rail.accounting_index.ESKOM_MIGRATION_ID
-    assert email.PRIOR_PREFIX_SHA256 == "16519128613097a8c696c5f4c0d82a49254bfd7ff1085ad9370dddc887738be9"
+    assert rail.ALLOWLIST[-2].migration_id == rail.accounting_index.DELIVERED_MIGRATION_ID
+    assert email.PRIOR_PREFIX_SHA256 == "6fd217bdf9d66db2eaa8a47b4c26a3b6ec65a9f41f9c7e5a029c3565cbb81fac"
     assert rail._json_sha256(rail._allowlist_payload(rail.ALLOWLIST[:-1])) == email.PRIOR_PREFIX_SHA256
     assert sha256((rail.REPO_ROOT / "supabase/migrations" / email.FILENAME).read_bytes()).hexdigest() == email.SQL_SHA256
     assert rail._rootline_catalog_scope(rail.ALLOWLIST)[0] == rail._rootline_catalog_scope(rail.ALLOWLIST[:-1])[0] + list(email.RELATIONS)
