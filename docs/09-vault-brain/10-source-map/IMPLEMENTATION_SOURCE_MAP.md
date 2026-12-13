@@ -18,7 +18,7 @@
   `20261212211759_rootline_notification_candidate_index.sql` own one additive
   ordered partial index for the existing eight equipment-transition action types.
   The complete applied23-entry prefix remains immutable; this focused repair
-  exposes only ordinal24 and keeps the never-applied Gmail tail dormant.
+  owns ordinal24; Gmail25 follows only after its complete receipted prefix.
 - The existing notification query, recovery epoch, confirmed/ambiguous/rejected
   delivery precedence, event history, farm settings and safety timers stay
   unchanged. The index supports candidate selection by source and timestamp/ID.
@@ -47,11 +47,11 @@
   arbitrate workers/restarts; due time and current source instance are retained.
   Only email events are consumed from the existing outbox; uncertain delivery is
   held, not blindly retried.
-- `scripts/charlie_email_contract.py` and its fixed catalogue retain the future
-  Gmail25 stage after the complete ROOTLINE24 prefix. Its unchanged SQL is omitted
-  from the production allowlist during the ROOTLINE repair; only disposable future
-  fixtures select it. Migration, Google configuration/consent, deployment and live
-  Telegram acceptance remain separately evidenced release facts.
+- `scripts/charlie_email_contract.py` and its fixed catalogue append Gmail25 to the
+  complete, already-receipted ROOTLINE24 prefix through the closed production
+  migration rail. The original Gmail SQL and every prior migration remain intact.
+  Migration, Google configuration/consent, deployment and live Telegram acceptance
+  remain separately evidenced release facts.
 - `tests/test_charlie_email_*.py`, `test_charlie_gmail_client.py` and the Phase Two
   native workflow qualify synthetic providers and owned PostgreSQL17; they do
   not claim a live Gmail/Telegram outcome.

@@ -1,4 +1,4 @@
-"""Explicit FUTURE complete24-to-25 closed runner ceremony, never a production target."""
+"""Actual complete24-to-25 closed runner ceremony on disposable PostgreSQL only."""
 
 from unittest.mock import patch
 
@@ -14,12 +14,7 @@ for name, obj in vars(security).items():
     if hasattr(obj, "_fixture_function_marker") or hasattr(obj, "_pytestfixturefunction"):
         globals()[name] = obj
 
-ALL = rail.ALLOWLIST + (rail.AllowedMigration(email.MIGRATION_ID,email.FILENAME,email.SQL_SHA256),)
-
-@pytest.fixture(autouse=True)
-def future_email25_profile():
-    # Test-only future successor, never product allowlist activation.
-    with patch.object(rail,"ALLOWLIST",ALL):yield
+ALL = rail.ALLOWLIST
 
 
 @pytest.fixture(autouse=True)

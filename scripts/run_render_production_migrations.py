@@ -134,16 +134,18 @@ ALLOWLIST += (AllowedMigration(accounting_index.ESKOM_MIGRATION_ID,
     '492174883aa5bf24cea8faee2db9f406c177104402591353a522c88ecf45be7b'),)
 
 # Root23 appends only this delivered-report index to the exact applied22.
-# Never-applied Gmail source remains dormant; a later reviewed stage may append25.
 ALLOWLIST += (AllowedMigration(accounting_index.DELIVERED_MIGRATION_ID,
     accounting_index.DELIVERED_MIGRATION_ID + '.sql',
     'b5ea96a50b88638919e4ab5451b77d774e902f5d5477852a2b6092dad1e7cff6'),)
 
 # Root24 appends only the exact outer notification candidate index to applied23.
-# Gmail remains dormant; a later reviewed stage may append25.
 ALLOWLIST += (AllowedMigration(accounting_index.NOTIFICATION_CANDIDATE_MIGRATION_ID,
     accounting_index.NOTIFICATION_CANDIDATE_MIGRATION_ID + '.sql',
     'e01eca5f80c333a747ccca61a500e43ce3b9fcbdf694de649d5e158de74484a4'),)
+
+# Append the original Gmail SQL only after the complete, receipted ROOT24 prefix.
+ALLOWLIST += (AllowedMigration(charlie_email.MIGRATION_ID, charlie_email.FILENAME,
+    charlie_email.SQL_SHA256),)
 
 # One recorded external migration changed an object already covered by prefix 8.
 # This is a closed transition, not an alternate baseline or a generic drift waiver.
@@ -2933,8 +2935,8 @@ def _prepare_accounting_index(connection, runtime_env, *, service_id):
         candidate_tail = selected.migration_id == accounting_index.NOTIFICATION_CANDIDATE_MIGRATION_ID
         delivered_tail = selected.migration_id == accounting_index.DELIVERED_MIGRATION_ID
         if email_tail:
-            # Future Gmail25 requires the complete, already-receipted ROOT24.
-            # This guard does not append/enable that dormant production tail.
+            # Gmail25 requires the complete, already-receipted ROOT24.
+            # Missing predecessors are refused, never batched into this stage.
             if (len(ALLOWLIST) != 25
                     or ALLOWLIST[-1].migration_id != charlie_email.MIGRATION_ID
                     or index_prefix[-1] != selected

@@ -13,7 +13,9 @@ from tests.test_rootline_restoration_index_migration import IndexConnection
 for name,obj in vars(delivered).items():
     if hasattr(obj,'_fixture_function_marker') or hasattr(obj,'_pytestfixturefunction'):
         globals()[name]=obj
-ALL=rail.ALLOWLIST
+# Retain the historical ROOT24 ceremony when later production tails exist.
+ALL=rail.ALLOWLIST[:next(i for i,x in enumerate(rail.ALLOWLIST,1)
+                       if x.migration_id==index.NOTIFICATION_CANDIDATE_MIGRATION_ID)]
 ITEM=ALL[-1]
 PREFIX=ALL[:-1]
 
