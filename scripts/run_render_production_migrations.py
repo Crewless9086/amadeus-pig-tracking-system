@@ -138,7 +138,12 @@ ALLOWLIST += (AllowedMigration(accounting_index.DELIVERED_MIGRATION_ID,
     accounting_index.DELIVERED_MIGRATION_ID + '.sql',
     'b5ea96a50b88638919e4ab5451b77d774e902f5d5477852a2b6092dad1e7cff6'),)
 
-# Append the original Gmail SQL only after the complete, receipted ROOT23 prefix.
+# Root24 appends only the exact outer notification candidate index to applied23.
+ALLOWLIST += (AllowedMigration(accounting_index.NOTIFICATION_CANDIDATE_MIGRATION_ID,
+    accounting_index.NOTIFICATION_CANDIDATE_MIGRATION_ID + '.sql',
+    'e01eca5f80c333a747ccca61a500e43ce3b9fcbdf694de649d5e158de74484a4'),)
+
+# Append the original Gmail SQL only after the complete, receipted ROOT24 prefix.
 ALLOWLIST += (AllowedMigration(charlie_email.MIGRATION_ID, charlie_email.FILENAME,
     charlie_email.SQL_SHA256),)
 
@@ -230,6 +235,7 @@ EXPECTED_MIGRATION_LOG_DESCRIPTIONS = {
     accounting_index.REASSESSMENT_MIGRATION_ID: accounting_index.REASSESSMENT_DESCRIPTION,
     accounting_index.ESKOM_MIGRATION_ID: accounting_index.ESKOM_DESCRIPTION,
     accounting_index.DELIVERED_MIGRATION_ID: accounting_index.DELIVERED_DESCRIPTION,
+    accounting_index.NOTIFICATION_CANDIDATE_MIGRATION_ID: accounting_index.NOTIFICATION_CANDIDATE_DESCRIPTION,
     PURPOSE_MIGRATION.migration_id: (
         "Admit exact-preview HERDMASTER purpose review and correction claims; "
         "no farm facts or delegated permissions are changed."
@@ -2494,6 +2500,10 @@ def _verify_catalog_checkpoint(connection, *, service_id: str | None = None) -> 
     if delivered_id not in checkpoint_ids and any(item.migration_id == delivered_id for item in ALLOWLIST):
         manifest = _prior_catalog_without_prepared_restoration(connection, manifest, migration_id=delivered_id)
         digest = _json_sha256(manifest)
+    candidate_id = accounting_index.NOTIFICATION_CANDIDATE_MIGRATION_ID
+    if candidate_id not in checkpoint_ids and any(item.migration_id == candidate_id for item in ALLOWLIST):
+        manifest = _prior_catalog_without_prepared_restoration(connection, manifest, migration_id=candidate_id)
+        digest = _json_sha256(manifest)
     transition = None
     if digest != latest[3] or manifest != latest[4]:
         try:
@@ -2922,18 +2932,26 @@ def _prepare_accounting_index(connection, runtime_env, *, service_id):
         ledger_tail = any(item.migration_id == charlie_ledger.MIGRATION_ID for item in ALLOWLIST)
         email_tail = any(item.migration_id == charlie_email.MIGRATION_ID for item in ALLOWLIST)
         index_prefix = ALLOWLIST[:-1] if email_tail else ALLOWLIST
+        candidate_tail = selected.migration_id == accounting_index.NOTIFICATION_CANDIDATE_MIGRATION_ID
         delivered_tail = selected.migration_id == accounting_index.DELIVERED_MIGRATION_ID
         if email_tail:
-            # Gmail24 requires the complete, already-receipted ROOT23.
+            # Gmail25 requires the complete, already-receipted ROOT24.
             # Missing predecessors are refused, never batched into this stage.
-            if (len(ALLOWLIST) != 24
+            if (len(ALLOWLIST) != 25
                     or ALLOWLIST[-1].migration_id != charlie_email.MIGRATION_ID
                     or index_prefix[-1] != selected
-                    or not delivered_tail
+                    or not candidate_tail
                     or _json_sha256(_allowlist_payload(index_prefix)) != charlie_email.PRIOR_PREFIX_SHA256):
-                raise RuntimeError("charlie_email_requires_exact_receipted_rootline23_prefix")
+                raise RuntimeError("charlie_email_requires_exact_receipted_rootline24_prefix")
+            if not connection.execute("select exists(select 1 from app_private.production_migration_receipts where migration_id=%s and outcome='applied')", (accounting_index.NOTIFICATION_CANDIDATE_MIGRATION_ID,)).fetchone()[0]:
+                raise RuntimeError("charlie_email_requires_exact_receipted_rootline24_prefix")
+        if candidate_tail:
+            if (len(index_prefix) != 24 or index_prefix[-1] != selected
+                    or index_prefix[-2].migration_id != accounting_index.DELIVERED_MIGRATION_ID
+                    or _json_sha256(_allowlist_payload(index_prefix[:-1])) != '6fd217bdf9d66db2eaa8a47b4c26a3b6ec65a9f41f9c7e5a029c3565cbb81fac'):
+                raise RuntimeError("rootline_notification_candidate_requires_exact_receipted_23_prefix")
             if not connection.execute("select exists(select 1 from app_private.production_migration_receipts where migration_id=%s and outcome='applied')", (accounting_index.DELIVERED_MIGRATION_ID,)).fetchone()[0]:
-                raise RuntimeError("charlie_email_requires_exact_receipted_rootline23_prefix")
+                raise RuntimeError("rootline_notification_candidate_requires_exact_receipted_23_prefix")
         if delivered_tail:
             if (len(index_prefix) != 23 or index_prefix[-1] != selected
                     or index_prefix[-2].migration_id != accounting_index.ESKOM_MIGRATION_ID
@@ -2950,14 +2968,14 @@ def _prepare_accounting_index(connection, runtime_env, *, service_id):
                     or index_prefix[-3].migration_id != charlie_access.MIGRATION_ID
                     or index_prefix[-4].migration_id != accounting_index.REASSESSMENT_MIGRATION_ID):
                 raise RuntimeError("rootline_eskom_requires_exact_receipted_21_prefix")
-        if ledger_tail and not (eskom_tail or delivered_tail):
+        if ledger_tail and not (eskom_tail or delivered_tail or candidate_tail):
             if (ALLOWLIST[-1].migration_id != charlie_ledger.MIGRATION_ID
                     or ALLOWLIST[-2].migration_id != charlie_access.MIGRATION_ID
                     or ALLOWLIST[-3] != selected):
                 raise RuntimeError("charlie_ledger_requires_exact_receipted_security_prefix")
             if not connection.execute("select exists(select 1 from app_private.production_migration_receipts where migration_id=%s and outcome='applied')", (charlie_access.MIGRATION_ID,)).fetchone()[0]:
                 raise RuntimeError("charlie_ledger_requires_exact_receipted_security_prefix")
-        if security_tail and not (eskom_tail or delivered_tail):
+        if security_tail and not (eskom_tail or delivered_tail or candidate_tail):
             offset = -2 if ledger_tail else -1
             if ALLOWLIST[offset].migration_id != charlie_access.MIGRATION_ID or ALLOWLIST[offset-1] != selected:
                 raise RuntimeError("charlie_access_requires_exact_receipted_index_prefix")
@@ -2977,10 +2995,10 @@ def _prepare_accounting_index(connection, runtime_env, *, service_id):
                 if email_tail and item.migration_id == charlie_email.MIGRATION_ID:
                     _verify_migration_log(connection, item.migration_id, required=False)
                     continue
-                if ledger_tail and not (eskom_tail or delivered_tail) and item.migration_id == charlie_ledger.MIGRATION_ID:
+                if ledger_tail and not (eskom_tail or delivered_tail or candidate_tail) and item.migration_id == charlie_ledger.MIGRATION_ID:
                     _verify_migration_log(connection, item.migration_id, required=False)
                     continue
-                if security_tail and not ledger_tail and not eskom_tail and item.migration_id == charlie_access.MIGRATION_ID:
+                if security_tail and not ledger_tail and not eskom_tail and not candidate_tail and item.migration_id == charlie_access.MIGRATION_ID:
                     _verify_migration_log(connection, item.migration_id, required=False)
                     continue
                 if item.migration_id != selected.migration_id:
@@ -3032,7 +3050,9 @@ def run(database_url: str, environ: dict[str, str] | None = None) -> dict:
     with psycopg.connect(database_url, connect_timeout=10, autocommit=True) as connection:
         _acquire_migration_lock(connection)
         try:
-            preparation_key = ("delivered_report_index_preparation" if any(
+            preparation_key = ("notification_candidate_index_preparation" if any(
+                item.migration_id == accounting_index.NOTIFICATION_CANDIDATE_MIGRATION_ID for item in ALLOWLIST) else
+                "delivered_report_index_preparation" if any(
                 item.migration_id == accounting_index.DELIVERED_MIGRATION_ID for item in ALLOWLIST) else
                 "eskom_device_history_index_preparation" if any(
                 item.migration_id == accounting_index.ESKOM_MIGRATION_ID for item in ALLOWLIST) else

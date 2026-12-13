@@ -7,10 +7,25 @@
 - `scripts/rootline_accounting_index.py`, the closed migration runner and
   `20261212085206_rootline_reassessment_delivered_index.sql` own one additive
   partial index for confirmed report history. The complete applied 22-entry
-  prefix stays immutable; its historical ROOTLINE repair profile ends at ordinal 23.
+  prefix stays immutable; the delivered-report stage exposes ordinal 23.
 - The owning lookup and migration tests qualify selection equivalence, indexed
   reads, replay, rollback and catalogue/history custody. Source qualification is
   separate from production application and later scheduled-report acceptance.
+
+## ROOTLINE notification candidate lookup
+
+- `scripts/rootline_accounting_index.py`, the closed migration runner and
+  `20261212211759_rootline_notification_candidate_index.sql` own one additive
+  ordered partial index for the existing eight equipment-transition action types.
+  The complete applied23-entry prefix remains immutable; this focused repair
+  owns ordinal24; Gmail25 follows only after its complete receipted prefix.
+- The existing notification query, recovery epoch, confirmed/ambiguous/rejected
+  delivery precedence, event history, farm settings and safety timers stay
+  unchanged. The index supports candidate selection by source and timestamp/ID.
+- Owning tests compare complete selected rows and order under custom and generic
+  prepared plans and qualify apply/replay/rollback and catalogue/history custody.
+  Source qualification, production migration and later unattended notification
+  acceptance are separate facts; none is established by this map.
 
 ## CHARLIE private Gmail Admin — Phase Two
 
@@ -32,8 +47,8 @@
   arbitrate workers/restarts; due time and current source instance are retained.
   Only email events are consumed from the existing outbox; uncertain delivery is
   held, not blindly retried.
-- `scripts/charlie_email_contract.py` and its fixed catalogue append Gmail24 to the
-  complete, already-receipted ROOTLINE23 prefix through the closed production
+- `scripts/charlie_email_contract.py` and its fixed catalogue append Gmail25 to the
+  complete, already-receipted ROOTLINE24 prefix through the closed production
   migration rail. The original Gmail SQL and every prior migration remain intact.
   Migration, Google configuration/consent, deployment and live Telegram acceptance
   remain separately evidenced release facts.

@@ -1,4 +1,4 @@
-"""Closed Gmail24 catalogue/preservation contract; no apply CLI or selectable SQL."""
+"""Closed Gmail25 catalogue/preservation contract; no apply CLI or selectable SQL."""
 
 from copy import deepcopy
 from hashlib import sha256
@@ -11,7 +11,7 @@ FILENAME = MIGRATION_ID + ".sql"
 DESCRIPTION = "Add private Gmail readonly connector custody and source-linked Admin intake metadata."
 SQL_SHA256 = "0f5f24ac9d790911c724ed7f988cfee364ac768836e4d9e2ed562d0f44a2c3ac"
 EXPECTED_SHA256 = "ad697d4484823068fd92d46e6e4ef96d316ebdbdc5e9893f8a972ba27e60fffd"
-PRIOR_PREFIX_SHA256 = "6fd217bdf9d66db2eaa8a47b4c26a3b6ec65a9f41f9c7e5a029c3565cbb81fac"
+PRIOR_PREFIX_SHA256 = 'c7dcc6f6c4db581a9eb54baac0a80e64288d1a58d2a958d25bbf764d2c384285'
 NEW_RELATIONS = ("app_private.charlie_gmail_connections", "app_private.charlie_gmail_oauth_states", "public.charlie_email_sources")
 PRIVATE_RAILS = tuple("public." + name for name in (
     "charlie_owner_bindings", "charlie_conversation_threads", "charlie_conversation_messages",

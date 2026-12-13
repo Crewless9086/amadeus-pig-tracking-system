@@ -1,4 +1,4 @@
-"""Exact Gmail24 schema, effective ACL, parent preservation and full trigger custody."""
+"""Exact Gmail25 schema, effective ACL, parent preservation and full trigger custody."""
 
 from copy import deepcopy
 from hashlib import sha256
@@ -28,11 +28,13 @@ def fresh(setup):
             db.rollback()
 
 
-def test_frozen_prior23_prefix_sql_and_three_new_relations_plus_private_custody():
-    assert len(rail.ALLOWLIST) == 24
+def test_frozen_prior24_prefix_sql_and_three_new_relations_plus_private_custody():
+    assert len(rail.ALLOWLIST) == 25
     assert rail.ALLOWLIST[-1].migration_id == email.MIGRATION_ID
-    assert rail.ALLOWLIST[-2].migration_id == rail.accounting_index.DELIVERED_MIGRATION_ID
-    assert email.PRIOR_PREFIX_SHA256 == "6fd217bdf9d66db2eaa8a47b4c26a3b6ec65a9f41f9c7e5a029c3565cbb81fac"
+    assert rail.ALLOWLIST[-2].migration_id == rail.accounting_index.NOTIFICATION_CANDIDATE_MIGRATION_ID
+    assert rail.ALLOWLIST[-3].migration_id == rail.accounting_index.DELIVERED_MIGRATION_ID
+    assert rail._json_sha256(rail._allowlist_payload(rail.ALLOWLIST[:-2])) == '6fd217bdf9d66db2eaa8a47b4c26a3b6ec65a9f41f9c7e5a029c3565cbb81fac'
+    assert email.PRIOR_PREFIX_SHA256 == "c7dcc6f6c4db581a9eb54baac0a80e64288d1a58d2a958d25bbf764d2c384285"
     assert rail._json_sha256(rail._allowlist_payload(rail.ALLOWLIST[:-1])) == email.PRIOR_PREFIX_SHA256
     assert sha256((rail.REPO_ROOT / "supabase/migrations" / email.FILENAME).read_bytes()).hexdigest() == email.SQL_SHA256
     assert rail._rootline_catalog_scope(rail.ALLOWLIST)[0] == rail._rootline_catalog_scope(rail.ALLOWLIST[:-1])[0] + list(email.RELATIONS)
