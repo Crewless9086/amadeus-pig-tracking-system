@@ -1190,16 +1190,27 @@ from guarded g order by created_at desc,review_event_id"""
 
 
 def _borehole_inventory_query(cursor, statement, parameters, *, stage):
-    """Retain finite query attribution without changing SQL or exceptions."""
+    """Retain finite query failure evidence without changing SQL or exceptions."""
+    started = None
+    try:
+        started = time.monotonic()
+    except Exception:
+        pass  # Diagnostics must not prevent the original query.
     try:
         cursor.execute(statement, parameters)
         return cursor.fetchall()
     except Exception as exc:
         from modules.telemetry.rootline_failure_diagnostics import sanitize_failure
         try:
-            exc.failure_diagnostics = sanitize_failure({
-                **sanitize_failure(getattr(exc, "failure_diagnostics", None)),
-                "read_stage": stage})
+            measured = sanitize_failure(getattr(exc, "failure_diagnostics", None))
+            if "query_elapsed_ms" not in measured and started is not None:
+                try:
+                    elapsed = time.monotonic() - started
+                    if elapsed >= 0:
+                        measured["query_elapsed_ms"] = int(elapsed * 1000)
+                except Exception:
+                    pass
+            exc.failure_diagnostics = sanitize_failure({**measured, "read_stage": stage})
         except Exception:
             pass  # Diagnostics must never replace the original read failure.
         raise
