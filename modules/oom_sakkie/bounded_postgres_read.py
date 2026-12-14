@@ -636,9 +636,14 @@ class _CycleBudgetCursor(ReadBudgetCursor):
         try:
             return self._cursor.execute(statement, params, **kwargs)
         except Exception as exc:
-            from modules.telemetry.rootline_failure_diagnostics import sanitize_failure
-            exc.failure_diagnostics = sanitize_failure({
-                **getattr(exc, "failure_diagnostics", {}),
-                "statement_timeout_ms": acknowledged_timeout,
-                "query_elapsed_ms": int(max(0, time.monotonic()-started)*1000)})
+            try:
+                elapsed = int(max(0, time.monotonic()-started)*1000)
+                from modules.telemetry.rootline_failure_diagnostics import sanitize_failure, sql_failure_attribution
+                exc.failure_diagnostics = sanitize_failure({
+                    **sql_failure_attribution(statement, exc),
+                    **sanitize_failure(getattr(exc, "failure_diagnostics", None)),
+                    "statement_timeout_ms": acknowledged_timeout,
+                    "query_elapsed_ms": elapsed})
+            except Exception:
+                pass  # Diagnostics must never replace the original execute failure.
             raise

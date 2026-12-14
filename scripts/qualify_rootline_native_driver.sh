@@ -111,6 +111,7 @@ sources += ['deploy/home-assistant/test-requirements.txt',
   *['deploy/home-assistant/custom_components/rootline_observer/'+name+'.py' for name in (
     '__init__','command','protocol','sonoff','reported_command','observer','storage')],
   'modules/telemetry/rootline_home_assistant.py',
+  'modules/telemetry/rootline_controller_shutdown.py',
   'modules/telemetry/rootline_camp_confirmation.py']
 before = {p:hashlib.sha256(Path(p).read_bytes()).hexdigest() for p in sources}
 revision = subprocess.check_output(['git','rev-parse','HEAD'], text=True).strip()
