@@ -58,6 +58,7 @@ files = ['tests/test_rootline_no_send_preparation_postgres.py',
          'tests/test_rootline_home_assistant.py',
          'tests/test_rootline_water_energy_plan.py',
          'tests/test_rootline_plan_failure_diagnostics.py',
+         'tests/test_rootline_read_diagnostics.py',
          'tests/test_rootline_delivery_reserve.py',
          'tests/test_rootline_reporting_continuity.py',
          'tests/test_rootline_sonoff_transport.py']
