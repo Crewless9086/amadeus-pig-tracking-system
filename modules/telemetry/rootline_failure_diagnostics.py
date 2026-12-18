@@ -1,6 +1,7 @@
 """Finite diagnostic metadata only: never exception messages or provider payloads."""
 from collections.abc import Mapping
 import re
+import hashlib
 
 _ERROR_TYPES = frozenset({
     "RuntimeError", "ValueError", "TypeError", "KeyError", "AttributeError",
@@ -155,6 +156,36 @@ def sanitize_input_failures(value):
     return result
 
 
+_CANCELLATION_PRIMARY_MESSAGES = {
+    "canceling statement due to statement timeout": "statement_timeout",
+    "canceling statement due to user request": "user_request",
+}
+_CANCELLATION_MECHANISMS = frozenset({"statement_timeout", "user_request", "unknown"})
+
+
+def sql_failure_attribution(statement, exc):
+    """Failure-only SQL identity and exact server classification; never parameters/text.
+
+    Unsupported SQL objects are unattributed, never rendered with str/as_string.
+    user_request labels the server message, not the identity of a cancelling actor.
+    """
+    result = {}
+    if type(statement) is str:
+        try:
+            result["statement_sha256"] = hashlib.sha256(statement.encode("utf-8")).hexdigest()
+        except Exception:
+            pass  # Unencodable SQL must not replace the original failure.
+    try:
+        sqlstate = getattr(exc, "sqlstate", None)
+        if type(sqlstate) is str and sqlstate == "57014":
+            primary = getattr(getattr(exc, "diag", None), "message_primary", None)
+            result["cancellation_mechanism"] = (_CANCELLATION_PRIMARY_MESSAGES.get(primary, "unknown")
+                if type(primary) is str else "unknown")
+    except Exception:
+        pass  # Driver diagnostic access is optional and never exposes exception text.
+    return result
+
+
 def sanitize_failure(value):
     """Revalidate even typed metadata at the durable boundary; drop unknown fields."""
     if not isinstance(value, Mapping):
@@ -179,6 +210,12 @@ def sanitize_failure(value):
     sqlstate = value.get("sqlstate")
     if isinstance(sqlstate, str) and re.fullmatch(r"[0-9A-Z]{5}", sqlstate):
         result["sqlstate"] = sqlstate
+    statement_sha256 = value.get("statement_sha256")
+    if type(statement_sha256) is str and re.fullmatch(r"[0-9a-f]{64}", statement_sha256):
+        result["statement_sha256"] = statement_sha256
+    mechanism = value.get("cancellation_mechanism")
+    if type(mechanism) is str and mechanism in _CANCELLATION_MECHANISMS:
+        result["cancellation_mechanism"] = mechanism
     status = value.get("recorder_http_status")
     if type(status) is int and 100 <= status <= 599:
         result["recorder_http_status"] = status

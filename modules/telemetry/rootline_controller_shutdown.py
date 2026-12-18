@@ -1,8 +1,28 @@
 """Owned controller OFF retries on the existing execution audit rail."""
 import os
+from contextvars import ContextVar
+from dataclasses import dataclass, field
+import json
+from threading import Event
 from datetime import timedelta
 
 from modules.telemetry.rootline_command_acceptance import command_execution, command_confirmed, duty_closed
+
+
+@dataclass(frozen=True)
+class _OwnedShutdown:
+    execution_json: str
+    attempt: int
+    closed: Event = field(default_factory=Event, repr=False, compare=False)
+
+
+_owned_shutdown = ContextVar("rootline_owned_shutdown", default=None)
+
+
+def current_owned_shutdown():
+    """Only the currently locked canonical OFF dispatch can populate this slot."""
+    authority = _owned_shutdown.get()
+    return authority if isinstance(authority, _OwnedShutdown) and not authority.closed.is_set() else None
 
 
 def dispatch_owned_off(body):
@@ -82,10 +102,21 @@ def dispatch_owned_off(body):
             return {"accepted_unambiguous": False, "provider_command_attempted": False, "status": "shutdown_attempt_superseded"}
         if not valid:
             return {"accepted_unambiguous": False, "provider_command_attempted": False, "status": "shutdown_ownership_retired"}
+        # Carry the exact durable ON audit only within this still-locked OFF slot.
+        # Missing/unknown ON is valid recovery and keeps the original registry route.
+        on = next((row.get("on_outcome") for row in rows if row.get("action") in {
+            "record_on_outcome", "record_auxiliary_on_outcome", "record_borehole_on_outcome"}
+            and row.get("on_outcome") == execution.get("command_on_receipt")), None)
+        authority = _OwnedShutdown(json.dumps(
+            {**execution, "command_on_receipt": on}, sort_keys=True, default=str), number)
+        token = _owned_shutdown.set(authority)
         try:
             outcome = dispatch(number)
         except Exception:
             outcome = {"accepted_unambiguous": False, "provider_command_attempted": True, "status": "shutdown_response_unknown"}
+        finally:
+            authority.closed.set()
+            _owned_shutdown.reset(token)
         if not isinstance(outcome, dict):
             outcome = {"accepted_unambiguous": False, "provider_command_attempted": True, "status": "shutdown_response_unknown"}
         s._insert_managed_event(cursor, outcome_action, {**slot, "outcome": outcome})
@@ -94,6 +125,7 @@ def dispatch_owned_off(body):
 
 def bounded_off(execution, store, transport):
     outcomes, commands = [], 0
+    precommand_retry_used = False
     for _ in range(3):
         outcome = store("dispatch_controller_off", {"execution": execution,
             "dispatch": lambda attempt: transport.set_state(device_id=execution["device_id"], channel=execution["channel"],
@@ -105,6 +137,18 @@ def bounded_off(execution, store, transport):
             break
         outcomes.append(outcome)
         commands += int(outcome.get("provider_command_attempted") is True)
-        if command_confirmed(outcome, execution, "OFF") or outcome.get("provider_command_attempted") is not True:
+        if command_confirmed(outcome, execution, "OFF"):
             break
+        if outcome.get("provider_command_attempted") is not True:
+            diagnostic = outcome.get("diagnostic") or {}
+            retry = (not precommand_retry_used
+                and outcome.get("provider") == "home_assistant"
+                and outcome.get("accepted_unambiguous") is False
+                and outcome.get("provider_command_attempted") is False
+                and outcome.get("status") == "home_assistant_command_not_sent"
+                and isinstance(diagnostic, dict) and diagnostic.get("category") == "timeout"
+                and diagnostic.get("phase") in {"connection", "device_registry", "entity_registry"})
+            if not retry:
+                break
+            precommand_retry_used = True
     return {"commands": commands, "outcomes": outcomes}

@@ -705,8 +705,41 @@ def read_registered_device(device_id, *, environ=None, now=None, not_before=None
         raise HomeAssistantUnavailable("home_assistant_read_failed") from None
 
 
+def _owned_cloud_off_entity(authority, *, environ, device_id, channel, idempotency_key):
+    """Reuse an audited entity only for the exact live canonical cloud OFF slot."""
+    from modules.telemetry.rootline_controller_shutdown import current_owned_shutdown
+    if authority is None or authority is not current_owned_shutdown():
+        return None
+    from modules.telemetry.rootline_ewelink_request_budget import current_duty
+    from modules.telemetry.rootline_device_registry import find_device_contract
+    from modules.telemetry.rootline_command_acceptance import controller_accepted
+    execution = json.loads(authority.execution_json)
+    duty = current_duty()
+    contract = find_device_contract(device_id, channel)
+    role = "zone_id" if contract["collection"] == "irrigation_zones" else "auxiliary_device_id"
+    fields = ("execution_id", "device_id", "channel", "claimed_at", "primary_stop_deadline",
+        "job_id", "job_sha256", "zone_id", "auxiliary_device_id", "stop_mode")
+    receipt = execution.get("command_on_receipt")
+    proof = receipt.get("controller_acceptance") if isinstance(receipt, dict) else None
+    entry = sonoff_entry(environ)
+    if (execution.get("stop_mode") != "scheduled"
+            or any(duty.get(key) != execution.get(key) for key in fields)
+            or execution.get("device_id") != device_id or type(channel) is not int
+            or execution.get("channel") != channel or contract.get("identity") != execution.get(role)
+            or type(authority.attempt) is not int or authority.attempt < 1
+            or idempotency_key != str(execution.get("execution_id") or "")+f":OFF:{authority.attempt}"
+            or entry is None or command_path(environ) != "native"
+            or not controller_accepted(receipt, execution, "ON")
+            or not isinstance(proof, dict) or proof.get("transport") != "sonoff_cloud"
+            or (proof.get("provider_confirmation") or {}).get("sonoff_entry_id") != entry
+            or re.fullmatch(r"switch\.[a-z0-9_]+", str(receipt.get("entity_id") or "")) is None):
+        return None
+    return receipt["entity_id"], receipt["receipt_sha256"]
+
+
 def send_state(*, environ, device_id, channel, state, before_send=None,
-               network_attempt=None, on_guard=None, idempotency_key=None, client_factory=HomeAssistantClient):
+               network_attempt=None, on_guard=None, idempotency_key=None, owned_shutdown=None,
+               client_factory=HomeAssistantClient):
     started = phase_started = time.monotonic()
     phase = "configuration"
     attempted = False
@@ -720,21 +753,27 @@ def send_state(*, environ, device_id, channel, state, before_send=None,
             raise HomeAssistantUnavailable("home_assistant_on_guard_required")
         phase = "connection"; phase_started = time.monotonic()
         with client_factory(environ) as client:
-            phase = "device_registry"; phase_started = time.monotonic()
-            devices = client.request("config/device_registry/list")
-            phase = "entity_registry"; phase_started = time.monotonic()
-            entities = client.request("config/entity_registry/list")
-            phase = "entity_binding"; phase_started = time.monotonic()
-            device, bound = bind_entities(device_id, devices, entities, environ=environ)
-            entity_id = bound[channel]
-            if not cloud:
-                phase = "mqtt_discovery"; phase_started = time.monotonic()
-                debug = client.request("mqtt/device/debug_info", device_id=device["id"])
-                matches = [row for row in debug.get("entities") or []
-                    if isinstance(row, dict) and row.get("entity_id") == entity_id]
-                if len(matches) != 1:
-                    raise HomeAssistantUnavailable("home_assistant_mqtt_binding_invalid")
-                validate_discovery(device_id, channel, matches[0])
+            inherited = (_owned_cloud_off_entity(owned_shutdown, environ=environ,
+                device_id=device_id, channel=channel, idempotency_key=idempotency_key)
+                if cloud and path == "native" and state == "OFF" else None)
+            if inherited is not None:
+                entity_id = inherited[0]
+            else:
+                phase = "device_registry"; phase_started = time.monotonic()
+                devices = client.request("config/device_registry/list")
+                phase = "entity_registry"; phase_started = time.monotonic()
+                entities = client.request("config/entity_registry/list")
+                phase = "entity_binding"; phase_started = time.monotonic()
+                device, bound = bind_entities(device_id, devices, entities, environ=environ)
+                entity_id = bound[channel]
+                if not cloud:
+                    phase = "mqtt_discovery"; phase_started = time.monotonic()
+                    debug = client.request("mqtt/device/debug_info", device_id=device["id"])
+                    matches = [row for row in debug.get("entities") or []
+                        if isinstance(row, dict) and row.get("entity_id") == entity_id]
+                    if len(matches) != 1:
+                        raise HomeAssistantUnavailable("home_assistant_mqtt_binding_invalid")
+                    validate_discovery(device_id, channel, matches[0])
             phase = "before_send"; phase_started = time.monotonic()
             if before_send is not None:
                 before_send()
@@ -760,6 +799,9 @@ def send_state(*, environ, device_id, channel, state, before_send=None,
                     raise HomeAssistantUnavailable("home_assistant_on_deadline_reached")
                 client.command_deadline = min(deadline, final_deadline)
                 client.deadline = min(getattr(client, "deadline", client.command_deadline), client.command_deadline)
+            if inherited is not None and _owned_cloud_off_entity(owned_shutdown, environ=environ,
+                    device_id=device_id, channel=channel, idempotency_key=idempotency_key) != inherited:
+                raise HomeAssistantUnavailable("home_assistant_command_conditions_changed")
             phase = "command_request"; phase_started = time.monotonic()
             attempted_at = datetime.now(timezone.utc).isoformat()
             attempted = True
@@ -802,6 +844,9 @@ def send_state(*, environ, device_id, channel, state, before_send=None,
             "command_attempted_at": attempted_at, "accepted_at": datetime.now(timezone.utc).isoformat(),
             **({"reported_confirmation": service_result, "confirmation_scope": "ha_service_and_addon_report"}
                 if path == "mqtt_reported" else {"controller_acceptance": service_result})}
+        if inherited is not None:
+            receipt.update(entity_binding_source="owned_controller_accepted_on",
+                entity_binding_receipt_sha256=inherited[1])
         receipt["receipt_sha256"] = digest(receipt)
         if path == "mqtt_reported":
             from modules.telemetry.rootline_command_acceptance import reported_confirmed

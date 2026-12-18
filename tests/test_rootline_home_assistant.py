@@ -635,3 +635,311 @@ class CloudMiniR4RegistryTests(unittest.TestCase):
                 entities.append({**entities[0], "entity_id": "select.synthetic_same_uid"})
                 with self.assertRaises(ha.HomeAssistantUnavailable):
                     self.read(devices, entities, envelope, source)
+
+
+# Owned cloud OFF uses the existing canonical shutdown slot, never a cached route
+# alone. These synthetic provider replies prove commands, not physical output.
+def _owned_cloud_proof(execution, state, *, at, attempt=1):
+    from modules.telemetry.rootline_command_acceptance import RECEIPT, digest
+    key = execution["execution_id"]+(":ON" if state == "ON" else f":OFF:{attempt}")
+    issued = at.isoformat()
+    proof = {"version":"rootline_controller_command.v1", "accepted":True,
+        "status":"controller_accepted", "availability":"online", "transport":"sonoff_cloud",
+        "device_id":execution["device_id"], "channel":execution["channel"], "state":state,
+        "attempt_id":key, "issued_at":issued, "expires_at":(at+timedelta(seconds=30)).isoformat(),
+        "responded_at":issued, "response_digest":"a"*64,
+        "provider_confirmation":{"version":"rootline_sonoff_cloud_confirmation.v1",
+            "source":"authenticated_provider_query", "device_id":execution["device_id"],
+            "channel":execution["channel"], "state":state, "sonoff_entry_id":"entry-12345678",
+            "received_at":issued, "command_acknowledged_at":issued,
+            "command_sequence":"100", "query_sequence":"101", "command_error":0,
+            "query_error":0, "command_response_digest":"b"*64, "observer_epoch":"c"*32}}
+    receipt = {"contract_version":RECEIPT, "accepted_unambiguous":True,
+        "provider_command_attempted":True, "provider":"home_assistant", "status":"accepted",
+        "device_id":execution["device_id"], "channel":execution["channel"],
+        "entity_id":"switch.audit_injection_1", "requested_state":state,
+        "idempotency_key":key, "command_attempted_at":issued, "accepted_at":issued,
+        "controller_acceptance":proof}
+    receipt["receipt_sha256"] = digest(receipt)
+    return receipt
+
+
+def _owned_cloud_execution():
+    from modules.telemetry.rootline_command_acceptance import MODE
+    value = {"execution_id":"owned-cloud-off-synthetic", "acceptance_mode":MODE,
+        "device_id":"100204d497", "channel":1, "auxiliary_device_id":"FERTILIZER-INJECTION-CH1",
+        "claimed_at":(NOW-timedelta(seconds=5)).isoformat(),
+        "primary_stop_deadline":(NOW+timedelta(seconds=300)).isoformat(),
+        "stop_mode":"scheduled", "state":"Active", "job_id":"synthetic-job", "job_sha256":"d"*64}
+    value["command_on_receipt"] = _owned_cloud_proof(value,"ON",at=NOW)
+    return value
+
+
+def _fake_owned_off_database(monkeypatch, value, rows=None):
+    """Only database I/O is fake; dispatch_owned_off and its ownership checks run."""
+    from contextlib import contextmanager
+    from copy import deepcopy
+    from types import ModuleType
+    import sys
+    from modules import telemetry
+    from modules.telemetry import rootline_controller_shutdown as shutdown
+    events = deepcopy(rows if rows is not None else [
+        {**value,"action":"claim_auxiliary_before_on"},
+        {"execution_id":value["execution_id"],"action":"record_auxiliary_on_outcome",
+            "on_outcome":value.get("command_on_receipt")}])
+    store = ModuleType("modules.telemetry.rootline_irrigation_execution_store")
+    store.EVENT_SOURCE = "rootline_irrigation_execution"
+    store._managed_edge_rows = lambda cursor,identity:deepcopy(events)
+    def insert(cursor,action,body):
+        events.append({**deepcopy(body),"action":action})
+        return {"created":True}
+    store._insert_managed_event = insert
+    monkeypatch.setitem(sys.modules,store.__name__,store)
+    monkeypatch.setattr(telemetry,"rootline_irrigation_execution_store",store,raising=False)
+    class Cursor:
+        def __enter__(self):return self
+        def __exit__(self,*args):pass
+        def execute(self,sql,params=None):self.sql=sql
+        def fetchone(self):
+            return (False,) if "select exists" in self.sql else (NOW,)
+    class Connection:
+        def __enter__(self):return self
+        def __exit__(self,*args):pass
+        def cursor(self):return Cursor()
+    postgres = ModuleType("modules.oom_sakkie.bounded_postgres_read")
+    postgres.connect_bounded_rootline_postgres = lambda **kwargs:Connection()
+    monkeypatch.setitem(sys.modules,postgres.__name__,postgres)
+    return shutdown,events
+
+
+def test_owned_cloud_off_skips_registry_only_inside_actual_current_claim(monkeypatch):
+    from copy import deepcopy
+    from modules.telemetry.rootline_ewelink_request_budget import execution_duty
+    from modules.telemetry.rootline_command_acceptance import controller_accepted
+    value = _owned_cloud_execution()
+    shutdown,events = _fake_owned_off_database(monkeypatch,value)
+    calls = []
+    selected = {**ENV,"ROOTLINE_HOME_ASSISTANT_COMMAND_TRANSPORT":"sonoff_cloud",
+        "ROOTLINE_HOME_ASSISTANT_SONOFF_ENTRY_ID":"entry-12345678"}
+    class Client:
+        def __init__(self,env):pass
+        def __enter__(self):return self
+        def __exit__(self,*args):pass
+        def request(self,kind,**request):
+            calls.append((kind,deepcopy(request)))
+            assert kind == "rootline_observer/command"
+            proof = _owned_cloud_proof(value,"OFF",at=datetime.fromisoformat(request["issued_at"]))["controller_acceptance"]
+            proof.update(request)
+            return proof
+    original = ha.send_state
+    monkeypatch.setattr(ha,"send_state",lambda **kwargs:original(**kwargs,client_factory=Client))
+    transport = RootlineIFTTTTransport(token_store=None,environ=selected)
+    # Existing bounded read workers use copy_context; the slot is minted in
+    # the actual sending thread, then forwarded explicitly to the HA adapter.
+    from concurrent.futures import ThreadPoolExecutor
+    from contextvars import copy_context
+    with execution_duty(value), ThreadPoolExecutor(max_workers=1) as pool:
+        result = pool.submit(copy_context().run, lambda:shutdown.dispatch_owned_off({
+            "execution":value,"dispatch":lambda attempt:transport.set_state(
+                device_id=value["device_id"],channel=1,state="OFF",
+                idempotency_key=value["execution_id"]+f":OFF:{attempt}")})).result()
+    assert controller_accepted(result,value,"OFF")
+    assert [kind for kind,_ in calls] == ["rootline_observer/command"]
+    assert result["entity_id"] == value["command_on_receipt"]["entity_id"]
+    assert result["entity_binding_receipt_sha256"] == value["command_on_receipt"]["receipt_sha256"]
+    assert shutdown.current_owned_shutdown() is None
+    assert [row["action"] for row in events][-2:] == ["claim_auxiliary_off_attempt","record_auxiliary_off_outcome"]
+    with execution_duty(value):
+        reused=shutdown.dispatch_owned_off({"execution":value,"dispatch":lambda attempt:
+            (_ for _ in ()).throw(AssertionError("accepted OFF must not be resent"))})
+    assert reused=={"reused_outcome":result}
+    assert len(calls)==1 and shutdown.current_owned_shutdown() is None
+
+
+def test_owned_cloud_off_missing_or_damaged_on_keeps_registry_recovery(monkeypatch):
+    from copy import deepcopy
+    from modules.telemetry.rootline_command_acceptance import digest
+    from modules.telemetry.rootline_ewelink_request_budget import execution_duty
+    for damage in ("missing","old_queue_only","wrong_entry","damaged_digest","wrong_role","wrong_attempt","no_live_slot"):
+        value = _owned_cloud_execution()
+        if damage == "missing":value["command_on_receipt"] = None
+        elif damage == "old_queue_only":
+            value["command_on_receipt"].pop("controller_acceptance")
+            value["command_on_receipt"]["receipt_sha256"] = digest({k:v for k,v in value["command_on_receipt"].items() if k!="receipt_sha256"})
+        elif damage == "wrong_entry":
+            value["command_on_receipt"]["controller_acceptance"]["provider_confirmation"]["sonoff_entry_id"] = "another-entry"
+            value["command_on_receipt"]["receipt_sha256"] = digest({k:v for k,v in value["command_on_receipt"].items() if k!="receipt_sha256"})
+        elif damage == "damaged_digest":value["command_on_receipt"]["receipt_sha256"]="0"*64
+        shutdown,_ = _fake_owned_off_database(monkeypatch,value)
+        calls=[]
+        class Client:
+            def __init__(self,env):pass
+            def __enter__(self):return self
+            def __exit__(self,*args):pass
+            def request(self,kind,**kwargs):
+                calls.append(kind)
+                assert kind == "config/device_registry/list", damage
+                raise TimeoutError("synthetic registry timeout")
+        env={**ENV,"ROOTLINE_HOME_ASSISTANT_COMMAND_TRANSPORT":"sonoff_cloud",
+            "ROOTLINE_HOME_ASSISTANT_SONOFF_ENTRY_ID":"entry-12345678"}
+        duty=deepcopy(value)
+        if damage=="wrong_role":duty["auxiliary_device_id"]="FERTILIZER-MIXER-CH2"
+        def send(attempt):
+            return ha.send_state(environ=env,device_id=value["device_id"],channel=1,state="OFF",
+                idempotency_key=value["execution_id"]+f":OFF:{attempt+(damage=='wrong_attempt')}",
+                owned_shutdown=shutdown.current_owned_shutdown(),client_factory=Client)
+        with execution_duty(duty):
+            result=(send(1) if damage=="no_live_slot" else shutdown.dispatch_owned_off({"execution":value,"dispatch":send}))
+        assert calls == ["config/device_registry/list"],damage
+        assert result["provider_command_attempted"] is False
+        assert result["status"] == "home_assistant_command_not_sent"
+        assert shutdown.current_owned_shutdown() is None
+
+
+def test_owned_cloud_off_final_role_recheck_blocks_after_callback_change(monkeypatch):
+    from modules.telemetry.rootline_ewelink_request_budget import execution_duty
+    from modules.telemetry import rootline_device_registry as registry
+    value=_owned_cloud_execution();shutdown,_=_fake_owned_off_database(monkeypatch,value)
+    calls=[];original=registry.find_device_contract
+    class Client:
+        def __init__(self,env):pass
+        def __enter__(self):return self
+        def __exit__(self,*args):pass
+        def request(self,*args,**kwargs):calls.append(args);raise AssertionError("must not send")
+    def mutate():
+        monkeypatch.setattr(registry,"find_device_contract",lambda *args:{**original(*args),"identity":"changed-role"})
+    env={**ENV,"ROOTLINE_HOME_ASSISTANT_COMMAND_TRANSPORT":"sonoff_cloud",
+        "ROOTLINE_HOME_ASSISTANT_SONOFF_ENTRY_ID":"entry-12345678"}
+    with execution_duty(value):
+        result=shutdown.dispatch_owned_off({"execution":value,"dispatch":lambda attempt:
+            ha.send_state(environ=env,device_id=value["device_id"],channel=1,state="OFF",
+                idempotency_key=value["execution_id"]+f":OFF:{attempt}",
+                owned_shutdown=shutdown.current_owned_shutdown(),before_send=mutate,client_factory=Client)})
+    assert calls == []
+    assert result["provider_command_attempted"] is False
+    assert result["diagnostic"]["reason"] == "home_assistant_command_conditions_changed"
+
+
+def test_bounded_off_one_known_precommand_timeout_retry_and_unchanged_other_results():
+    from copy import deepcopy
+    from modules.telemetry.rootline_controller_shutdown import bounded_off
+    value=_owned_cloud_execution()
+    known={"accepted_unambiguous":False,"provider_command_attempted":False,
+        "provider":"home_assistant","status":"home_assistant_command_not_sent",
+        "diagnostic":{"category":"timeout","phase":"entity_registry"}}
+    cases=[(known,2),({**known,"diagnostic":{"category":"validation","phase":"entity_registry"}},1),
+        ({**known,"provider_command_attempted":None},1),
+        ({**known,"status":"shutdown_ownership_retired"},1),
+        ({**known,"diagnostic":{"category":"timeout","phase":"before_send"}},1),
+        ({**known,"provider_command_attempted":True,"status":"provider_outcome_ambiguous"},3)]
+    for outcome,expected in cases:
+        attempts=[]
+        def store(action,body):
+            assert action=="dispatch_controller_off"
+            attempts.append(len(attempts)+1)
+            return deepcopy(outcome)
+        result=bounded_off(value,store,None)
+        assert len(attempts)==expected,(outcome,attempts)
+        assert result["commands"]==(expected if outcome.get("provider_command_attempted") is True else 0)
+
+
+def test_owned_cloud_off_unknown_receipt_never_blocks_original_safety_route(monkeypatch):
+    from modules.telemetry.rootline_ewelink_request_budget import execution_duty
+    value=_owned_cloud_execution();value["command_on_receipt"]=None
+    shutdown,_=_fake_owned_off_database(monkeypatch,value)
+    calls=[];env={**ENV,"ROOTLINE_HOME_ASSISTANT_COMMAND_TRANSPORT":"sonoff_cloud",
+        "ROOTLINE_HOME_ASSISTANT_SONOFF_ENTRY_ID":"entry-12345678"}
+    devices=[{"id":"current-device","identifiers":[["sonoff",value["device_id"]]],
+        "manufacturer":"SONOFF","model":"4CHPROR3","config_entries":["entry-12345678"]}]
+    entities=[{"platform":"sonoff","unique_id":f"{value['device_id']}_{i}",
+        "config_entry_id":"entry-12345678","device_id":"current-device",
+        "entity_id":f"switch.current_{i}"} for i in range(1,5)]
+    class Client:
+        def __init__(self,env):pass
+        def __enter__(self):return self
+        def __exit__(self,*args):pass
+        def request(self,kind,**request):
+            calls.append(kind)
+            if kind=="config/device_registry/list":return devices
+            if kind=="config/entity_registry/list":return entities
+            proof=_owned_cloud_proof(value,"OFF",at=datetime.fromisoformat(request["issued_at"]))["controller_acceptance"]
+            proof.update(request);return proof
+    original=ha.send_state
+    monkeypatch.setattr(ha,"send_state",lambda **kwargs:original(**kwargs,client_factory=Client))
+    transport=RootlineIFTTTTransport(token_store=None,environ=env)
+    with execution_duty(value):
+        result=shutdown.dispatch_owned_off({"execution":value,"dispatch":lambda attempt:
+            transport.set_state(device_id=value["device_id"],channel=1,state="OFF",
+                idempotency_key=value["execution_id"]+f":OFF:{attempt}")})
+    assert result["accepted_unambiguous"] is True
+    assert result["entity_id"]=="switch.current_1"
+    assert "entity_binding_source" not in result
+    assert calls==["config/device_registry/list","config/entity_registry/list","rootline_observer/command"]
+
+
+def test_owned_cloud_off_slot_does_not_escape_and_callbacks_keep_order(monkeypatch):
+    from modules.telemetry.rootline_ewelink_request_budget import execution_duty
+    value=_owned_cloud_execution();shutdown,_=_fake_owned_off_database(monkeypatch,value)
+    from contextvars import copy_context
+    captured=[];contexts=[];calls=[];env={**ENV,"ROOTLINE_HOME_ASSISTANT_COMMAND_TRANSPORT":"sonoff_cloud",
+        "ROOTLINE_HOME_ASSISTANT_SONOFF_ENTRY_ID":"entry-12345678"}
+    class Client:
+        def __init__(self,env):pass
+        def __enter__(self):return self
+        def __exit__(self,*args):pass
+        def request(self,kind,**request):
+            calls.append(kind)
+            if kind!="rootline_observer/command":raise TimeoutError("synthetic registry timeout")
+            proof=_owned_cloud_proof(value,"OFF",at=datetime.fromisoformat(request["issued_at"]))["controller_acceptance"]
+            proof.update(request);return proof
+    def send(attempt):
+        captured.append(shutdown.current_owned_shutdown())
+        contexts.append(copy_context())
+        return ha.send_state(environ=env,device_id=value["device_id"],channel=1,state="OFF",
+            idempotency_key=value["execution_id"]+f":OFF:{attempt}",owned_shutdown=captured[-1],
+            before_send=lambda:calls.append("before"),network_attempt=lambda:calls.append("attempt"),client_factory=Client)
+    with execution_duty(value):
+        result=shutdown.dispatch_owned_off({"execution":value,"dispatch":send})
+        assert result["accepted_unambiguous"] is True
+        assert calls==["before","attempt","rootline_observer/command"]
+        calls.clear()
+        assert contexts[0].run(shutdown.current_owned_shutdown) is None
+        replay=contexts[0].run(lambda:ha.send_state(environ=env,device_id=value["device_id"],channel=1,state="OFF",
+            idempotency_key=value["execution_id"]+":OFF:1",owned_shutdown=captured[0],client_factory=Client))
+    assert calls==["config/device_registry/list"]
+    assert replay["provider_command_attempted"] is False
+    assert shutdown.current_owned_shutdown() is None
+
+
+def test_owned_cloud_off_live_slot_resets_when_dispatch_raises(monkeypatch):
+    from modules.telemetry.rootline_ewelink_request_budget import execution_duty
+    value=_owned_cloud_execution();shutdown,events=_fake_owned_off_database(monkeypatch,value)
+    captured=[]
+    def fail(attempt):
+        captured.append(shutdown.current_owned_shutdown())
+        assert captured[-1] is not None
+        raise RuntimeError("synthetic dispatch failure")
+    with execution_duty(value):
+        result=shutdown.dispatch_owned_off({"execution":value,"dispatch":fail})
+    assert result["status"]=="shutdown_response_unknown"
+    assert result["provider_command_attempted"] is True
+    assert shutdown.current_owned_shutdown() is None
+    assert events[-1]["action"]=="record_auxiliary_off_outcome"
+
+
+def test_owned_cloud_off_actual_transport_rejects_foreign_duty_before_connection(monkeypatch):
+    from modules.telemetry.rootline_ewelink_request_budget import execution_duty
+    value=_owned_cloud_execution();shutdown,_=_fake_owned_off_database(monkeypatch,value)
+    calls=[]
+    monkeypatch.setattr(ha,"send_state",lambda **kwargs:calls.append(kwargs))
+    transport=RootlineIFTTTTransport(token_store=None,environ={**ENV,
+        "ROOTLINE_HOME_ASSISTANT_COMMAND_TRANSPORT":"sonoff_cloud",
+        "ROOTLINE_HOME_ASSISTANT_SONOFF_ENTRY_ID":"entry-12345678"})
+    with execution_duty({**value,"auxiliary_device_id":"FERTILIZER-MIXER-CH2"}):
+        result=shutdown.dispatch_owned_off({"execution":value,"dispatch":lambda attempt:
+            transport.set_state(device_id=value["device_id"],channel=1,state="OFF",
+                idempotency_key=value["execution_id"]+f":OFF:{attempt}")})
+    assert calls==[]
+    assert result["status"]=="scheduled_execution_binding_missing"
+    assert result["provider_command_attempted"] is False
+    assert shutdown.current_owned_shutdown() is None
