@@ -80,10 +80,12 @@ def connect_page():
     denied = require_strict_owner_admin_access()
     if denied:
         return denied
-    return _page("<h1>Connect CHARLIE Gmail</h1><p>charlnieuwendyk@gmail.com only. "
+    response = _page("<h1>Connect CHARLIE Gmail</h1><p>charlnieuwendyk@gmail.com only. "
         "Read email and retain private Admin findings. No sending or mailbox changes.</p>"
         "<form method='post' action='/api/charlie/private/gmail/start'>"
         "<button>Continue to Google</button></form>")
+    response.headers["Referrer-Policy"] = "same-origin"
+    return response
 
 
 @email_bp.post("/charlie/private/gmail/start")
