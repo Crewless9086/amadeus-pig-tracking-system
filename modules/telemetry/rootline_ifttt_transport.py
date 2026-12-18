@@ -488,9 +488,12 @@ class RootlineIFTTTTransport:
             if state not in {"ON", "OFF"} or not str(idempotency_key or "").strip():
                 return {"accepted_unambiguous": False, "status": "transport_not_configured", "provider_command_attempted": False}
             from modules.telemetry.rootline_home_assistant import send_state
+            from modules.telemetry.rootline_controller_shutdown import current_owned_shutdown
+            owned_shutdown = current_owned_shutdown() if state == "OFF" else None
             result = send_state(environ=self.environ, device_id=device_id, channel=channel,
                 state=state, idempotency_key=idempotency_key, before_send=before_send, network_attempt=network_attempt,
-                **({"on_guard": on_guard} if state == "ON" else {}))
+                **({"on_guard": on_guard} if state == "ON" else {}),
+                **({"owned_shutdown": owned_shutdown} if owned_shutdown is not None else {}))
             if result.get("provider_command_attempted") is True:
                 # Invocation-local post-command fence, not observation evidence
                 # or a new durable store. Canonical outcomes retain this receipt.
