@@ -85,6 +85,8 @@ def connect_page():
         "<form method='post' action='/api/charlie/private/gmail/start'>"
         "<button>Continue to Google</button></form>")
     response.headers["Referrer-Policy"] = "same-origin"
+    response.headers["Content-Security-Policy"] = (
+        "default-src 'none'; form-action 'self' https://accounts.google.com; frame-ancestors 'none'")
     return response
 
 

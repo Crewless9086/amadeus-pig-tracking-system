@@ -77,6 +77,8 @@ def test_start_checks_origin_and_real_session_then_callback_uses_same_digest(app
     assert b"SECRET-CODE" not in response.data and b"CIPHERTEXT" not in response.data
     assert response.headers["Cache-Control"] == "no-store"
     assert response.headers["Referrer-Policy"] == "no-referrer"
+    assert response.headers["Content-Security-Policy"] == (
+        "default-src 'none'; form-action 'self'; frame-ancestors 'none'")
 
 
 def test_callback_denial_or_wrong_session_never_exchanges(app, monkeypatch):
@@ -88,6 +90,8 @@ def test_callback_denial_or_wrong_session_never_exchanges(app, monkeypatch):
     assert response.status_code == 409 and not calls
     assert b"SECRET-CODE" not in response.data
     assert response.headers["Referrer-Policy"] == "no-referrer"
+    assert response.headers["Content-Security-Policy"] == (
+        "default-src 'none'; form-action 'self'; frame-ancestors 'none'")
 
 
 def test_google_information_and_limited_use_notice_are_public_without_credentials(app, monkeypatch):
@@ -110,8 +114,12 @@ def test_connect_form_referrer_policy_is_same_origin_only(app):
     response = client.get("/api/charlie/private/gmail/connect", base_url="https://example.com")
     assert response.status_code == 200
     assert response.headers["Referrer-Policy"] == "same-origin"
+    assert response.headers["Content-Security-Policy"] == (
+        "default-src 'none'; form-action 'self' https://accounts.google.com; frame-ancestors 'none'")
     assert response.headers["Cache-Control"] == "no-store"
     for route in ("/api/charlie/email", "/api/charlie/email/privacy"):
         response = client.get(route, base_url="https://example.com")
         assert response.status_code == 200
         assert response.headers["Referrer-Policy"] == "no-referrer"
+        assert response.headers["Content-Security-Policy"] == (
+            "default-src 'none'; form-action 'self'; frame-ancestors 'none'")
