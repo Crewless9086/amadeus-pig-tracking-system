@@ -87,6 +87,7 @@ def test_callback_denial_or_wrong_session_never_exchanges(app, monkeypatch):
     response = client.get(CALLBACK_PATH + "?state=unknown&code=SECRET-CODE", base_url="https://example.com")
     assert response.status_code == 409 and not calls
     assert b"SECRET-CODE" not in response.data
+    assert response.headers["Referrer-Policy"] == "no-referrer"
 
 
 def test_google_information_and_limited_use_notice_are_public_without_credentials(app, monkeypatch):
@@ -101,3 +102,16 @@ def test_google_information_and_limited_use_notice_are_public_without_credential
     assert b"Limited Use" in notice.data and b"OpenAI API" in notice.data
     assert b"workspace-api-user-data-developer-policy" in notice.data
     assert b"synthetic-client-secret" not in notice.data
+
+
+def test_connect_form_referrer_policy_is_same_origin_only(app):
+    client = app.test_client()
+    client.post("/test-only-login/admin", base_url="https://example.com")
+    response = client.get("/api/charlie/private/gmail/connect", base_url="https://example.com")
+    assert response.status_code == 200
+    assert response.headers["Referrer-Policy"] == "same-origin"
+    assert response.headers["Cache-Control"] == "no-store"
+    for route in ("/api/charlie/email", "/api/charlie/email/privacy"):
+        response = client.get(route, base_url="https://example.com")
+        assert response.status_code == 200
+        assert response.headers["Referrer-Policy"] == "no-referrer"
