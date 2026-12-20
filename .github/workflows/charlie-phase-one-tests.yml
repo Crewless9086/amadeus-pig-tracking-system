@@ -12,6 +12,12 @@ on:
       - 'tests/test_charlie_bounded_context.py'
       - 'tests/test_charlie_ceo_worker_postgres.py'
       - 'tests/test_charlie_ceo_*_unit.py'
+      - 'tests/test_charlie_ceo_core_runner.py'
+      - 'tests/test_charlie_ceo_runner_fidelity.py'
+      - 'tests/test_charlie_ceo_delegation_fidelity.py'
+      - 'tests/test_charlie_ceo_executive_loop.py'
+      - 'tests/test_charlie_ceo_bounded_reads.py'
+      - 'tests/fixtures/charlie_ceo_delegation_checks.py'
       - 'scripts/charlie_ceo_worker_contract.py'
       - 'scripts/charlie_ceo_worker_catalog.json'
       - 'scripts/run_render_production_migrations.py'
@@ -56,3 +62,5 @@ jobs:
           tests.test_charlie_hosted_delivery tests.test_charlie_bounded_context
           tests.test_charlie_ceo_worker_postgres
           tests.test_charlie_ceo_worker_contract_unit tests.test_charlie_ceo_migration_rail_unit
+          tests.test_charlie_ceo_core_runner tests.test_charlie_ceo_runner_fidelity tests.test_charlie_ceo_delegation_fidelity
+          tests.test_charlie_ceo_executive_loop tests.test_charlie_ceo_bounded_reads

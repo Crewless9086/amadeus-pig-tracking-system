@@ -286,6 +286,8 @@ class PostgresBudgetStore:
             raise ModelBudgetError("farm_model_budget_event_conflict")
 
     def reserve(self, metadata):
+        if isinstance(metadata, dict) and "ceo_core_version" in metadata:
+            return _reserve_ceo_core_budget(self, metadata)
         with self._connect() as connection:
             with connection.cursor() as cursor:
                 self._begin(cursor)
@@ -324,6 +326,8 @@ class PostgresBudgetStore:
                 "in_flight_or_unknown_outcome": len(reservations) - len(settled)}}
 
     def settle(self, reservation, usage):
+        if isinstance(reservation, dict) and "ceo_core_version" in reservation:
+            return _settle_ceo_core_budget(self, reservation, usage)
         with self._connect() as connection:
             with connection.cursor() as cursor:
                 self._begin(cursor)
@@ -402,3 +406,219 @@ def budget_status(*, environ=None, store=None):
         return ledger.report()
     except Exception:
         return {"status": "farm_model_budget_store_unavailable", "available": False}
+
+
+# Typed CORE shares the existing append-only farm ledger and daily ceiling.
+# Stable historical policy/source identifiers remain unchanged; provider and
+# ceo_core_version distinguish this restricted, source-owned request contract.
+CEO_CORE_BUDGET_VERSION = "charlie_ceo_core_model_attempt_v1"
+CEO_CORE_MODEL = "claude-sonnet-5"
+CEO_CORE_PRICING = {"input_micro_usd_per_token": 2, "output_micro_usd_per_token": 10}
+CEO_CORE_PRICE_SOURCES = (
+    "https://platform.claude.com/docs/en/models/sonnet-5/overview",
+    "https://platform.claude.com/docs/en/about-claude/pricing",
+    "https://platform.claude.com/docs/en/build-with-claude/prompt-caching",
+    "https://platform.claude.com/docs/en/api/messages/create",
+    "https://platform.claude.com/docs/en/build-with-claude/token-counting",
+)
+
+
+def _ceo_core_budget_shape(metadata, *, settled=False):
+    required = {"attempt_id", "purpose", "model", "policy", "provider",
+        "input_token_bound", "output_token_bound", "reserved_micro_usd",
+        "ceo_core_version", "mission_id", "command_id", "request_sha256", "execution_id", "agent", "attempt"}
+    if settled:
+        required |= {"day", "state", "scope_hash", "policy_id", "created"}
+    if (not isinstance(metadata, dict) or set(metadata) != required
+            or metadata.get("ceo_core_version") != CEO_CORE_BUDGET_VERSION
+            or metadata.get("provider") != "anthropic"
+            or metadata.get("model") != CEO_CORE_MODEL or metadata.get("policy") != POLICY_VERSION
+            or metadata.get("purpose") != "charlie.core.engineering_prepare"
+            or not _ATTEMPT.fullmatch(str(metadata.get("attempt_id", "")))
+            or not re.fullmatch(r"[a-f0-9]{64}", str(metadata.get("request_sha256", "")))
+            or any(not isinstance(metadata.get(k), str) or not 1 <= len(metadata[k]) <= 160
+                   for k in ("mission_id", "command_id"))):
+        raise ModelBudgetError("ceo_core_model_reservation_invalid")
+    if (not isinstance(metadata.get("execution_id"),str) or not 1<=len(metadata["execution_id"])<=160
+            or not isinstance(metadata.get("agent"),str) or not re.fullmatch(r"[a-z0-9_]{1,60}",metadata["agent"])
+            or type(metadata.get("attempt")) is not int or not 1<=metadata["attempt"]<=20):
+        raise ModelBudgetError("ceo_core_model_stage_provenance_invalid")
+    inp = _integer(metadata["input_token_bound"], maximum=MAX_INPUT_BYTES + FRAMING_TOKEN_ALLOWANCE)
+    out = _integer(metadata["output_token_bound"], maximum=16000)
+    if not inp or not out or metadata["reserved_micro_usd"] != inp * 2 + out * 10:
+        raise ModelBudgetError("ceo_core_model_quote_invalid")
+    return metadata
+
+
+def _ceo_core_budget_authority(cursor, metadata):
+    from modules.charlie.executive_store import verify_ceo_core_command_cursor
+    from modules.charlie.execution_bridge import _ceo_core_runner_current
+    checked = verify_ceo_core_command_cursor(cursor, metadata["mission_id"],
+        metadata["command_id"], phase="model_reservation")
+    if (not isinstance(checked, dict) or checked.get("allowed") is not True
+            or checked.get("command_id") != metadata["command_id"]
+            or checked.get("mission_id") != metadata["mission_id"]):
+        error=ModelBudgetError(str(checked.get("status","ceo_core_model_authority_unavailable")) if isinstance(checked,dict) else "ceo_core_model_authority_unknown")
+        error.reconciliation_required=(not isinstance(checked,dict) or checked.get("reconciliation_required") is True)
+        raise error
+    cursor.execute("select status, coalesce(metadata_json,'{}'::jsonb), clock_timestamp() "
+        "from public.charlie_missions where mission_id=%s for update", (metadata["mission_id"],))
+    row = cursor.fetchone()
+    if not row or row[0] != "in_progress":
+        raise ModelBudgetError("ceo_core_execution_lease_unavailable")
+    current = _ceo_core_runner_current({"mission_id": metadata["mission_id"],
+        "status": row[0], "metadata": row[1]}, db_now=row[2])
+    if current.get("allowed") is not True:
+        raise ModelBudgetError("ceo_core_execution_lease_unavailable")
+    try:
+        limit = Decimal(str(checked["model_cost_limit"]))
+        if not limit.is_finite() or not 0 < limit <= Decimal(2**63-1)/Decimal(1_000_000):
+            raise ValueError()
+        cap = int(limit * 1_000_000)  # Round down; never expand a canonical cap.
+    except (KeyError, ValueError, TypeError, ArithmeticError):
+        raise ModelBudgetError("ceo_core_model_task_cap_invalid") from None
+    if not isinstance(checked.get("scope_hash"), str) or not isinstance(checked.get("policy_id"), str):
+        raise ModelBudgetError("ceo_core_model_scope_invalid")
+    return checked, cap
+
+
+def _ceo_core_command_rows(cursor, command_id):
+    cursor.execute("""select review_json from public.sam_live_stock_conversation_review_events
+        where event_source=%s and review_json->>'ceo_core_version'=%s
+          and review_json->>'command_id'=%s """,
+        (EVENT_SOURCE, CEO_CORE_BUDGET_VERSION, command_id))
+    return cursor.fetchall()
+
+
+def _reserve_ceo_core_budget(store, metadata):
+    metadata = dict(_ceo_core_budget_shape(metadata))
+    from modules.charlie.email_store import transaction
+    with transaction(database_url=store.database_url, connect_factory=store.connect_factory) as cursor:
+        # Lock order: current state/policy/binding/typed command, then daily ledger.
+        checked, cap = _ceo_core_budget_authority(cursor, metadata)
+        cursor.execute("select (clock_timestamp() at time zone 'Africa/Johannesburg')::date::text")
+        day = cursor.fetchone()[0]
+        store._lock(cursor, day)
+        cursor.execute("select (clock_timestamp() at time zone 'Africa/Johannesburg')::date::text")
+        if cursor.fetchone()[0] != day:
+            raise ModelBudgetError("farm_model_budget_day_changed")
+        daily, attempts = _aggregate(store._rows(cursor, day))
+        task_rows = _ceo_core_command_rows(cursor, metadata["command_id"])
+        task_total, task_attempts = _aggregate(task_rows)
+        settled_ids = {row[0]["attempt_id"] for row in task_rows if row[0].get("state") == "settled"}
+        if any(identity not in settled_ids for identity in task_attempts):
+            raise ModelBudgetError("ceo_core_model_prior_attempt_unresolved")
+        if any(row[0].get("execution_id") == metadata["execution_id"]
+                and row[0].get("agent") == metadata["agent"]
+                and row[0].get("attempt") == metadata["attempt"] for row in task_rows
+                if row[0].get("state") == "reserved"):
+            raise ModelBudgetError("ceo_core_model_stage_attempt_replayed")
+        amount = _integer(metadata["reserved_micro_usd"], maximum=DAY_CAP_MICRO_USD)
+        if metadata["attempt_id"] in attempts or metadata["attempt_id"] in task_attempts:
+            raise ModelBudgetError("farm_model_budget_attempt_replayed")
+        if daily + amount > DAY_CAP_MICRO_USD:
+            raise ModelBudgetError("farm_model_daily_budget_exhausted")
+        if task_total + amount > cap:
+            raise ModelBudgetError("ceo_core_model_task_budget_exhausted")
+        event = {**metadata, "scope_hash": checked["scope_hash"], "policy_id": checked["policy_id"],
+            "day": day, "state": "reserved"}
+        store._insert(cursor, event)
+    return {**event, "created": True}
+
+
+def _settle_ceo_core_budget(store, reservation, usage):
+    _ceo_core_budget_shape(reservation, settled=True)
+    if (not isinstance(usage, dict) or set(usage) != {"prompt_tokens", "completion_tokens", "charged_micro_usd"}
+            or type(usage.get("prompt_tokens")) is not int or type(usage.get("completion_tokens")) is not int
+            or not 0 <= usage["prompt_tokens"] <= reservation["input_token_bound"]
+            or not 0 <= usage["completion_tokens"] <= reservation["output_token_bound"]
+            or usage.get("charged_micro_usd") != usage["prompt_tokens"] * 2 + usage["completion_tokens"] * 10):
+        raise ModelBudgetError("ceo_core_model_usage_unproven")
+    from modules.charlie.email_store import transaction
+    with transaction(database_url=store.database_url, connect_factory=store.connect_factory) as cursor:
+        checked, _ = _ceo_core_budget_authority(cursor, reservation)
+        if any(checked[k] != reservation[k] for k in ("scope_hash", "policy_id")):
+            raise ModelBudgetError("ceo_core_model_scope_changed")
+        store._lock(cursor, reservation["day"])
+        rows = store._rows(cursor, reservation["day"])
+        _, existing = _aggregate(rows)
+        stored = existing.get(reservation["attempt_id"])
+        if not stored or any(stored.get(k) != v for k,v in reservation.items() if k != "created"):
+            raise ModelBudgetError("farm_model_budget_reservation_conflict")
+        _integer(usage["charged_micro_usd"], maximum=stored["reserved_micro_usd"])
+        event = {**stored, **usage, "state": "settled"}
+        prior = [row[0] for row in rows if row[0].get("state") == "settled"
+                 and row[0].get("attempt_id") == reservation["attempt_id"]]
+        if prior:
+            if prior != [event]:
+                raise ModelBudgetError("farm_model_budget_settlement_conflict")
+            return {"created": False, "settled": True}
+        store._insert(cursor, event)
+    return {"created": True, "settled": True}
+
+
+def budgeted_ceo_core_anthropic_urlopen(request, *, timeout, context, http_open=None):
+    # No generic callback grant: context contains identifiers only; the canonical
+    # command and current runner are reloaded within reserve AND settle.
+    if (not isinstance(context, dict) or set(context) != {"mission_id", "command_id", "execution_id", "agent", "attempt"}
+            or not isinstance(request, urllib_request.Request)
+            or request.full_url != "https://api.anthropic.com/v1/messages"
+            or request.get_method() != "POST" or not isinstance(request.data, bytes)
+            or len(request.data) > MAX_INPUT_BYTES):
+        raise ModelBudgetError("ceo_core_model_request_invalid")
+    try:
+        body = json.loads(request.data.decode("utf-8"))
+        if (set(body) != {"model", "max_tokens", "messages"} or body["model"] != CEO_CORE_MODEL
+                or type(body["max_tokens"]) is not int or not 1 <= body["max_tokens"] <= 16000
+                or not isinstance(body["messages"], list) or len(body["messages"]) != 1
+                or set(body["messages"][0]) != {"role", "content"}
+                or body["messages"][0]["role"] != "user"
+                or not isinstance(body["messages"][0]["content"], str)):
+            raise ValueError()
+    except (TypeError, ValueError, KeyError, UnicodeError):
+        raise ModelBudgetError("ceo_core_model_request_unpriced") from None
+    # Conservative SOURCE assumption, not an official Anthropic token guarantee:
+    # full UTF-8/JSON bytes plus the existing generous framing allowance.
+    inp, out = len(request.data) + FRAMING_TOKEN_ALLOWANCE, body["max_tokens"]
+    metadata = {"attempt_id": uuid4().hex, "purpose": "charlie.core.engineering_prepare",
+        "model": CEO_CORE_MODEL, "provider": "anthropic", "policy": POLICY_VERSION,
+        "input_token_bound": inp, "output_token_bound": out, "reserved_micro_usd": inp*2+out*10,
+        "ceo_core_version": CEO_CORE_BUDGET_VERSION, **context,
+        "request_sha256": __import__("hashlib").sha256(request.data).hexdigest()}
+    ledger = _default_store(None)
+    reservation = ledger.reserve(metadata)
+    if (not isinstance(reservation, dict) or reservation.get("created") is not True
+            or any(reservation.get(k) != v for k,v in metadata.items())):
+        raise ModelBudgetError("farm_model_budget_reservation_unproven")
+    # No redirects or automatic retries. Any exception retains the full reserve.
+    with (http_open or _open_no_redirect)(request, timeout=timeout) as response:
+        status = getattr(response, "status", 200)
+        raw = response.read(MAX_RESPONSE_BYTES + 1)
+        headers = getattr(response, "headers", {})
+    if not isinstance(raw, bytes) or len(raw) > MAX_RESPONSE_BYTES or status != 200:
+        raise ModelBudgetError("ceo_core_model_outcome_uncertain")
+    try:
+        result = json.loads(raw.decode("utf-8"))
+        usage = result["usage"]
+        if (result.get("model") != CEO_CORE_MODEL or not isinstance(usage, dict)
+                or any(type(usage.get(k)) is not int or usage[k] != 0
+                       for k in ("cache_creation_input_tokens", "cache_read_input_tokens"))
+                or any(type(usage.get(k)) is not int or usage[k] < 0 for k in ("input_tokens", "output_tokens"))
+                or usage["input_tokens"] > inp or usage["output_tokens"] > out
+                or any(k not in {"input_tokens", "output_tokens", "cache_creation_input_tokens",
+                    "cache_read_input_tokens", "cache_creation", "service_tier", "inference_geo"} for k in usage)
+                or usage.get("service_tier", "standard") != "standard"
+                or usage.get("inference_geo", "global") != "global"
+                or (usage.get("cache_creation") not in (None, {},
+                    {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 0}))
+                or not isinstance(result.get("content"), list)
+                or any(not isinstance(x,dict) or x.get("type") != "text" for x in result["content"])):
+            raise ValueError()
+        settled = ledger.settle(reservation, {"prompt_tokens": usage["input_tokens"],
+            "completion_tokens": usage["output_tokens"],
+            "charged_micro_usd": usage["input_tokens"]*2+usage["output_tokens"]*10})
+        if not isinstance(settled,dict) or settled.get("settled") is not True:
+            raise ValueError()
+    except Exception:
+        raise ModelBudgetError("ceo_core_model_usage_or_settlement_uncertain") from None
+    return BufferedResponse(raw, status=status, headers=headers, url=request.full_url)

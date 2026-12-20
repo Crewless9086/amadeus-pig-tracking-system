@@ -97,8 +97,26 @@
   release-auditor agent provide semantic capture plus fixed-repository,
   positive-PR metadata reads. Current policy/goal/resource checks remain backend
   authority; semantic confidence is not an action grant.
-- The pickup script changes only `_deliver_executive_outbox`, preserving local
-  startup, governed stop, mission dispatch and all other CORE functions.
+- The full programme successor adds canonical charter/portfolio reconciliation,
+  current-policy typed follow-ups, semantic source paging and explicit retained
+  evidence/as-of reporting. `private_tools.py` reuses fixed scoped readers;
+  `email_store.py` owns the non-finalizing managed read transaction seam.
+- `admin_work.py`, `executive_store.py`, `mission_store.py`, `execution_bridge.py`
+  and `scripts/charlie_mission_pickup.py` bind typed owner/goal engineering work to
+  its current command, NEW mission, exact local CORE generation and strong
+  canonical outcome gate. Ordinary mission paths remain separately governed.
+- `anthropic_provider.py` and `modules/oom_sakkie/model_budget.py` use the existing
+  farm ledger for reserve-before-request daily and task-lifetime limits. Unknown
+  charge/settlement is held; no model/budget expansion or free fallback is implied.
+- Gmail's optional committed-source wake preserves its existing cycle result.
+  The existing bounded reader modules own SQL/business interpretation; no new
+  Sheets or live Chatwoot permission is introduced. Native Linux test containment
+  and the actual installed CORE generation require separate qualification.
+- `tests/test_charlie_ceo_core_runner.py`, `test_charlie_ceo_runner_fidelity.py`,
+  `test_charlie_ceo_delegation_fidelity.py`, `test_charlie_ceo_executive_loop.py`,
+  `test_charlie_ceo_bounded_reads.py` and `test_charlie_ceo_email_wake.py` own the
+  added source boundaries. The delegation fixture is reached through its unittest
+  wrapper; the Gmail wake file uses pytest. Existing workflows select each style.
 - Owning hosted-runtime, follow-up, Admin and PostgreSQL tests distinguish source
   qualification from live activation, confirmed delivery and the later natural
   72-hour operational proof. The completed Gmail slice remains independent.

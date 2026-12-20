@@ -8,7 +8,7 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 
 from modules.charlie.private_media import normalize_private_media, transcribe_voice
-from modules.charlie.private_executive import build_executive_plan, compose_executive_reply, context_after_plan, run_executive_plan
+from modules.charlie.private_executive import build_executive_plan, build_schedulable_read, compose_executive_reply, context_after_plan, run_executive_plan
 from modules.charlie.private_planner import plan_owner_intent
 from modules.charlie.private_policy import (
     authenticate_private_update, authenticate_private_action_context,
@@ -19,7 +19,7 @@ from modules.charlie.private_store import (
     recent_context, record_intent, record_message, record_tool_execution, stable_id,
     remember_preference,
     update_thread_context,
-    request_private_ceo_wake,
+    request_private_ceo_wake, qualify_private_scheduled_read,
 )
 from modules.charlie.private_tools import TOOL_FOR_INTENT, execute_private_tool
 from modules.charlie.private_response import build_executive_response_packet
@@ -139,6 +139,9 @@ def _handle_message(payload, binding, store, sender, environ, *, event_sink=None
         reply = "I have prepared this as an owner decision instead of executing it. Confirm it from the decision card after checking the exact action."
         return _reply(binding, reply, store, sender, update_id, [], environ, reply_markup=_bundle_keyboard(bundle))
     if intent["type"] == "schedule_follow_up":
+        source = environ if environ is not None else __import__("os").environ
+        if source.get("CHARLIE_CEO_WORKER_ENABLED") != "1":
+            return _reply(binding, "Automatic follow-ups are not active. I have not promised or changed a scheduled check.", store, sender, update_id, [], environ)
         delay = max(1, min(int(intent["args"].get("delay_minutes") or 1), 10080))
         request_text = str(intent["args"].get("request") or "").strip()[:1000]
         read_intent = plan_owner_intent(request_text, context, environ=environ)
@@ -147,16 +150,31 @@ def _handle_message(payload, binding, store, sender, environ, *, event_sink=None
                 or not isinstance(read_intent.get("args"), dict)):
             return _reply(binding, "What exact read-only item should I check at that time?", store, sender, update_id, [], environ)
         try:
-            read_plan = build_executive_plan(request_text, read_intent, context, exact_read=True)
-        except ValueError:
-            return _reply(binding, "What exact read-only item should I check at that time?", store, sender, update_id, [], environ)
+            descriptor = build_schedulable_read(request_text, read_intent, context, binding_id=binding["binding_id"])
+            qualify = getattr(store, "qualify_private_scheduled_read", None)
+            if not callable(qualify):
+                raise ValueError("scheduled_read_qualification_unavailable")
+            active_subject = (context.get("open_context") or {}).get("active_subject")
+            retained_goal = active_subject.get("goal_id") if isinstance(active_subject, dict) else None
+            qualified, qualification_status = qualify(binding["binding_id"], descriptor, owner_message["message_id"], goal_id=retained_goal)
+            if (qualification_status >= 400 or qualified.get("allowed") is not True
+                    or qualified.get("binding_id") != binding["binding_id"]
+                    or not isinstance(qualified.get("goal_id"), str) or not qualified["goal_id"]
+                    or not isinstance(qualified.get("policy_id"), str) or not qualified["policy_id"]
+                    or not isinstance(qualified.get("scope_hash"), str) or len(qualified["scope_hash"]) != 64):
+                raise ValueError("scheduled_read_not_qualified")
+        except (ValueError, KeyError, TypeError) as exc:
+            if str(exc) == "scheduled_fresh_provider_history_not_qualified":
+                return _reply(binding, "I can check retained canonical conversation records, but I cannot promise refreshed Chatwoot history or provider freshness. I have not scheduled that fresh-provider request.", store, sender, update_id, [], environ)
+            return _reply(binding, "That exact follow-up is not currently qualified for an unambiguous owner goal and read scope. Which approved goal and item do you mean? I have not scheduled it.", store, sender, update_id, [], environ)
         due_at = datetime.now(timezone.utc) + timedelta(minutes=delay)
         open_context = dict(context.get("open_context") or {})
         follow_up = {
             "follow_up_id": stable_id("FOLLOWUP", binding["thread_id"], owner_message["message_id"], due_at.isoformat()),
-            "request": request_text, "binding_id": binding["binding_id"],
-            "read_spec": {"intent_type": read_intent["type"], "args": read_plan["tools"][0]["args"],
-                          "subject": read_plan["subject"]},
+            "request": request_text, "binding_id": binding["binding_id"], "goal_id": qualified["goal_id"],
+            "read_spec": descriptor["read_spec"], "resource_id": descriptor["resource_id"],
+            "read_subject_sha256": descriptor["subject_sha256"],
+            "qualified_policy_id": qualified["policy_id"], "qualified_scope_hash": qualified["scope_hash"],
             "due_at": due_at.isoformat(), "status": "pending", "source_message_id": owner_message["message_id"],
         }
         open_context.update({"goal": follow_up["request"], "stage": "monitoring", "updated_at": datetime.now(timezone.utc).isoformat()})
@@ -164,8 +182,10 @@ def _handle_message(payload, binding, store, sender, environ, *, event_sink=None
         saved = updated_status < 400 and updated.get("success") is True
         summary = (f"I will check {follow_up['request']} again in {delay} minute(s) and report through your private CHARLIE channel."
                    if saved else "I could not save that follow-up safely. Your existing follow-ups are unchanged.")
+        if saved and descriptor.get("coverage"):
+            summary += " This reads retained canonical conversation records; it does not refresh Chatwoot, and provider freshness is unverified."
         result = {"success": saved, "status": updated.get("status"), "summary": summary, "follow_up": follow_up if saved else None}
-        store.record_tool_execution(intent_record["intent_id"], "schedule_follow_up", authority["tier"], intent.get("args") or {}, result, status="succeeded" if updated_status < 400 else "failed")
+        store.record_tool_execution(intent_record["intent_id"], "schedule_follow_up", authority["tier"], intent.get("args") or {}, result, status="succeeded" if saved else "failed")
         return _reply(binding, result["summary"], store, sender, update_id, [], environ, status_code=updated_status)
     if intent["type"] in {"read_email_admin", "read_admin_work_items", "read_admin_work_item", "create_admin_work_item", "complete_admin_work_item", "resume_admin_work_item"}:
         if not authority["allowed"]:
@@ -426,4 +446,5 @@ class _StoreFacade:
     remember_preference = staticmethod(remember_preference)
     update_thread_context = staticmethod(update_thread_context)
     request_private_ceo_wake = staticmethod(request_private_ceo_wake)
+    qualify_private_scheduled_read = staticmethod(qualify_private_scheduled_read)
     record_capability_outcome = staticmethod(record_capability_outcome)

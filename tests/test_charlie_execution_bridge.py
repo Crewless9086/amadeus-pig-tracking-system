@@ -5494,16 +5494,20 @@ class CharlieExecutionBridgeTests(unittest.TestCase):
         update_workflow.return_value = ({"success": True, "status": "ok"}, 200)
         update_vault.return_value = ({"success": True, "status": "ok"}, 200)
 
-        with tempfile.TemporaryDirectory() as tmp:
-            final_path = Path(tmp) / "EXEC123-20260630T000000Z-1.final.md"
-            final_path.write_text(
-                "Summary complete\nOpen: http://127.0.0.1:5002/charlie\nTests run: checks passed",
-                encoding="utf-8",
-            )
-            result, status_code = execution_bridge.complete_codex_execution_from_artifact(
-                "CHARLIE-MISSION-EXEC123",
-                final_path=final_path,
-            )
+        canonical = {"mission_id": "CHARLIE-MISSION-EXEC123", "status": "in_progress", "metadata": {}}
+        with patch.object(execution_bridge, "get_mission", return_value=({"success": True, "mission": canonical}, 200)) as lookup:
+            with tempfile.TemporaryDirectory() as tmp:
+                final_path = Path(tmp) / "EXEC123-20260630T000000Z-1.final.md"
+                final_path.write_text(
+                    "Summary complete\nOpen: http://127.0.0.1:5002/charlie\nTests run: checks passed",
+                    encoding="utf-8",
+                )
+                result, status_code = execution_bridge.complete_codex_execution_from_artifact(
+                    "CHARLIE-MISSION-EXEC123",
+                    final_path=final_path,
+                )
+
+        lookup.assert_called_once_with("CHARLIE-MISSION-EXEC123", database_url=None, connect_factory=None)
 
         self.assertEqual(status_code, 200)
         self.assertEqual(result["status"], "codex_execution_completed")
@@ -5563,16 +5567,20 @@ class CharlieExecutionBridgeTests(unittest.TestCase):
         update_workflow.return_value = ({"success": True, "status": "ok"}, 200)
         update_vault.return_value = ({"success": True, "status": "ok"}, 200)
 
-        with tempfile.TemporaryDirectory() as tmp:
-            final_path = Path(tmp) / "EXEC123-20260630T000000Z-1.final.md"
-            final_path.write_text(
-                "Summary complete\nTests run: checks passed\nNo local preview was provided.",
-                encoding="utf-8",
-            )
-            result, status_code = execution_bridge.complete_codex_execution_from_artifact(
-                "CHARLIE-MISSION-EXEC123",
-                final_path=final_path,
-            )
+        canonical = {"mission_id": "CHARLIE-MISSION-EXEC123", "status": "in_progress", "metadata": {}}
+        with patch.object(execution_bridge, "get_mission", return_value=({"success": True, "mission": canonical}, 200)) as lookup:
+            with tempfile.TemporaryDirectory() as tmp:
+                final_path = Path(tmp) / "EXEC123-20260630T000000Z-1.final.md"
+                final_path.write_text(
+                    "Summary complete\nTests run: checks passed\nNo local preview was provided.",
+                    encoding="utf-8",
+                )
+                result, status_code = execution_bridge.complete_codex_execution_from_artifact(
+                    "CHARLIE-MISSION-EXEC123",
+                    final_path=final_path,
+                )
+
+        lookup.assert_called_once_with("CHARLIE-MISSION-EXEC123", database_url=None, connect_factory=None)
 
         self.assertEqual(status_code, 200)
         self.assertEqual(result["status"], "codex_execution_completed")

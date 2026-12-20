@@ -8,7 +8,8 @@ from zoneinfo import ZoneInfo
 
 from modules.charlie.mission_store import _connect, _database_url
 from modules.charlie.private_store import stable_id
-from modules.charlie.private_executive import build_executive_plan, compose_executive_reply, run_executive_plan
+from modules.charlie.private_executive import (build_executive_plan, build_schedulable_read, compose_executive_reply, run_executive_plan,
+    CEO_SCHEDULABLE_READ_RESOURCES, reconcile_ceo_portfolio, render_ceo_portfolio)
 
 
 def queue_due_private_briefs(*, now=None, database_url=None, connect_factory=None):
@@ -67,7 +68,7 @@ def _due(value, now):
 _CEO_PAYLOAD_VERSION = "charlie_private_ceo_outbox_v1"
 _CEO_MAILBOX_RESOURCE = "gmail_mailbox:charlnieuwendyk@gmail.com"
 _CEO_SLOT_WINDOW = timedelta(minutes=15)
-_CEO_READ_TYPES = frozenset(("read_email_admin", "read_admin_work_items", "read_admin_work_item"))
+_CEO_READ_TYPES = frozenset(CEO_SCHEDULABLE_READ_RESOURCES)
 
 
 def _ceo_aware(value):
@@ -97,7 +98,7 @@ def _ceo_cadence_slot(db_now, activation_not_before=None):
 def _ceo_digest(value):
     import hashlib
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"),
-        ensure_ascii=False, allow_nan=False).encode("utf-8")).hexdigest()
+        ensure_ascii=False, allow_nan=False, default=_ceo_json_default).encode("utf-8")).hexdigest()
 
 
 def _ceo_connection(db):
@@ -122,21 +123,25 @@ def _ceo_snapshot(store, lease, policy_contract, db):
             cursor.execute("""
                 select t.thread_id,b.telegram_chat_id,
                        coalesce(t.open_context_json->'scheduled_reads_v1','[]'::jsonb),
-                       coalesce(t.open_context_json->'pending_follow_ups','[]'::jsonb),clock_timestamp()
+                       coalesce(t.open_context_json->'pending_follow_ups','[]'::jsonb),clock_timestamp(),
+                       coalesce(t.open_context_json,'{}'::jsonb)
                 from public.charlie_conversation_threads t
                 join public.charlie_owner_bindings b on b.binding_id=t.binding_id
                 where t.binding_id=%(binding)s and t.status='active' and b.status='active'
                 order by t.thread_id limit 2
             """, {"binding": lease["binding_id"]})
             rows = cursor.fetchall()
-            if len(rows) != 1:
+            if len(rows) != 1 or len(rows[0]) != 6:
                 raise ValueError("ceo_exact_owner_thread_required")
-            thread_id, chat_id, scheduled, legacy, observed = rows[0]
-            if not isinstance(scheduled, list) or not isinstance(legacy, list) or len(scheduled) > 20:
+            thread_id, chat_id, scheduled, legacy, observed, context = rows[0]
+            if (not isinstance(scheduled, list) or not isinstance(legacy, list) or len(scheduled) > 20
+                    or not isinstance(context, dict) or not isinstance(context.get("commitments", []), list)
+                    or len(context.get("commitments", [])) > 500):
                 raise ValueError("ceo_work_context_shape_denied")
             goals = contract["scope"]["allowed_goal_ids"]
             cursor.execute("""
-                select goal_id,title,status,priority from public.charlie_executive_goals
+                select goal_id,title,status,priority,objective,business_area,success_metrics_json,constraints_json
+                from public.charlie_executive_goals
                 where goal_id=any(%(goals)s) and status='active'
                 order by priority desc,goal_id limit 101
             """, {"goals": goals})
@@ -144,8 +149,11 @@ def _ceo_snapshot(store, lease, policy_contract, db):
             if any(row[0] not in goals for row in active) or len(active) > 100:
                 raise ValueError("ceo_goal_scope_denied")
             return {"thread_id": thread_id, "chat_id": str(chat_id), "scheduled": scheduled,
-                    "legacy_count": len(legacy), "observed_at": _ceo_aware(observed),
-                    "goals": [{"goal_id": row[0], "title": str(row[1] or "")[:500], "priority": row[3]} for row in active]}
+                "legacy_count": len(legacy), "observed_at": _ceo_aware(observed),
+                "commitments": [dict(item) for item in context.get("commitments", [])],
+                "portfolio": context.get("ceo_portfolio_v1"), "goal_source_sha256": _ceo_digest(active),
+                "goals": [{"goal_id": row[0], "title": str(row[1] or "")[:500], "priority": row[3],
+                    "objective": row[4], "business_area": row[5], "success_metrics": row[6], "constraints": row[7]} for row in active]}
 
 
 def _ceo_goal(explicit, snapshot, policy_contract):
@@ -157,12 +165,12 @@ def _ceo_goal(explicit, snapshot, policy_contract):
     return candidates[0] if len(candidates) == 1 else None
 
 
-def _ceo_read_resource(lease, capability):
-    if capability == "read_email_admin":
-        return _CEO_MAILBOX_RESOURCE
-    if capability in ("read_admin_work_items", "read_admin_work_item"):
-        return "charlie_owner:" + lease["binding_id"]
-    return None
+def _ceo_read_resource(lease, capability, args=None):
+    try:
+        descriptor = build_schedulable_read("Read the approved exact source", {"type": capability, "args": args or {}, "risk_flags": []}, {}, binding_id=lease["binding_id"])
+        return descriptor["resource_id"]
+    except (ValueError, KeyError, TypeError):
+        return None
 
 
 def _ceo_read_plan(item, lease, policy_contract):
@@ -171,16 +179,16 @@ def _ceo_read_plan(item, lease, policy_contract):
             or set(spec) != {"intent_type", "args", "subject"}
             or not isinstance(spec["args"], dict) or not isinstance(spec["subject"], dict)):
         raise ValueError("ceo_typed_read_binding_required")
-    capability = spec["intent_type"]
-    resource = _ceo_read_resource(lease, capability)
+    descriptor = build_schedulable_read(item.get("request") or "", {"type": spec["intent_type"], "args": spec["args"], "risk_flags": []},
+        {"open_context": {"active_subject": spec["subject"]}}, binding_id=lease["binding_id"])
+    capability, resource = descriptor["capability"], descriptor["resource_id"]
     scope = policy_contract["scope"]
-    if capability not in _CEO_READ_TYPES or capability not in scope["allowed_capabilities"] or resource not in scope["allowed_resource_ids"]:
-        raise ValueError("ceo_read_scope_denied")
-    plan = build_executive_plan(item.get("request") or "", {"type": capability, "args": spec["args"], "risk_flags": []},
-        {"open_context": {"active_subject": spec["subject"]}}, exact_read=True)
-    if plan["subject"] != spec["subject"] or plan["tools"][0]["args"] != spec["args"]:
-        raise ValueError("ceo_exact_read_target_required")
-    return plan, capability, resource
+    if (capability not in scope["allowed_capabilities"] or resource not in scope["allowed_resource_ids"]
+            or descriptor["read_spec"] != spec
+            or ("resource_id" in item and item["resource_id"] != resource)
+            or ("read_subject_sha256" in item and item["read_subject_sha256"] != descriptor["subject_sha256"])):
+        raise ValueError("ceo_read_scope_or_target_denied")
+    return descriptor["plan"], capability, resource
 
 
 def _ceo_reserve(cursor, store, lease, capability, resource, goal_id, subject_sha):
@@ -206,12 +214,17 @@ def _ceo_action_guard(guard, store, lease, command, capability, resource, subjec
         return False
 
 
-def _ceo_read(store, lease, plan, command_id, capability, resource, subject_sha, guard, db, source_message_id=None):
+def _ceo_read(store, lease, plan, command_id, capability, resource, subject_sha, guard, db, source_message_id=None, policy_contract=None):
     current = lambda: _ceo_action_guard(guard, store, lease, command_id, capability, resource, subject_sha, db)
     current.remaining_seconds = guard.remaining_seconds
     evidence = run_executive_plan(plan, command_id, runtime_context={"binding_id": lease["binding_id"],
-        "source_message_id": source_message_id, "ceo_worker_lease": dict(lease)},
+        "source_message_id": source_message_id, "ceo_worker_lease": dict(lease), "model_calls_forbidden": True,
+        "ceo_read_guard": current, "ceo_read_capability": capability, "ceo_read_resource": resource,
+        "ceo_read_command_id": command_id, "ceo_read_subject_sha256": subject_sha, "ceo_read_db": db,
+        "ceo_read_scope": (policy_contract or {}).get("scope")},
         guard=current, minimum_remaining_seconds=30)
+    if any((item.get("result") or {}).get("reconciliation_required") is True for item in evidence):
+        raise ValueError("ceo_read_transport_reconciliation_required")
     # Autonomous work is deliberately deterministic: no model/provider fallback.
     text = compose_executive_reply(plan, evidence, allow_model=False)
     return evidence, text
@@ -377,7 +390,45 @@ def _ceo_finish_followup(store, lease, policy_contract, snapshot, claimed, goal_
     return result
 
 
-def _ceo_cadence(store, lease, policy_contract, snapshot, slot, goal_id, guard, db, source_limit):
+def _ceo_cadence_portfolio_lines(lease, policy_contract, snapshot, *, reconciled_this_cycle=False):
+    """Current charter projection; a retained review is never current verification."""
+    previous = snapshot.get("portfolio")
+    previous = previous if isinstance(previous, dict) else {}
+    scope = policy_contract["scope"]
+    goals = [goal for goal in snapshot["goals"] if goal["goal_id"] in scope["allowed_goal_ids"]]
+    current_ids = {goal["goal_id"] for goal in goals}
+    cached = previous.get("goals")
+    same_source = (scope.get("binding_id") == lease["binding_id"]
+        and previous.get("policy_id") == policy_contract.get("policy_id")
+        and previous.get("scope_sha256") == policy_contract.get("scope_sha256")
+        and previous.get("goal_source_sha256") == snapshot["goal_source_sha256"]
+        and isinstance(cached, list) and all(isinstance(goal, dict) for goal in cached)
+        and len(cached) == len(current_ids)
+        and {goal.get("goal_id") for goal in cached} == current_ids)
+    try:
+        observed = _ceo_aware(previous.get("observed_at"))
+        if observed > snapshot["observed_at"]:
+            observed = None
+    except (TypeError, ValueError):
+        observed = None
+    if (reconciled_this_cycle is True and same_source
+            and observed is not None and observed == snapshot["observed_at"]):
+        return ["Portfolio reviewed as of " + observed.isoformat() + "."] + render_ceo_portfolio(previous)
+    if observed is not None:
+        heading = "Retained portfolio review as of " + observed.isoformat() + "; current outcomes have not been rechecked."
+        if not same_source:
+            heading += " The retained review is not verified for the current goal scope."
+    else:
+        heading = "Portfolio timing is not verified; current outcomes need fresh reconciliation."
+    # Use only the freshly loaded current goal titles. Old scope, evidence and
+    # verified status remain retained in metadata, never copied into this brief.
+    retained = {"goals": [{"goal_id": goal["goal_id"], "title": goal.get("title"),
+        "status": "open", "waiting_reasons": ["current_outcome_unverified"],
+        "current_evidence": []} for goal in goals], "scope_complete": False}
+    return [heading] + render_ceo_portfolio(retained)
+
+
+def _ceo_cadence(store, lease, policy_contract, snapshot, slot, goal_id, guard, db, source_limit, portfolio_current=False):
     scope = policy_contract["scope"]
     choices = [(capability, _ceo_read_resource(lease, capability))
         for capability in ("read_email_admin", "read_admin_work_items")
@@ -405,7 +456,8 @@ def _ceo_cadence(store, lease, policy_contract, snapshot, slot, goal_id, guard, 
         if not guard() or guard.remaining_seconds() < 30:
             break
         subject = {"kind": "cadence", "event_type": slot["event_type"], "brief_slot": slot["brief_slot"],
-                   "read_type": capability, "binding_id": lease["binding_id"]}
+                   "read_type": capability, "binding_id": lease["binding_id"],
+                   "goal_ids": sorted(row["goal_id"] for row in snapshot["goals"]), "goal_source_sha256": snapshot["goal_source_sha256"]}
         subject_sha = _ceo_digest(subject)
         with _ceo_connection(db) as connection:
             with connection.cursor() as cursor:
@@ -415,15 +467,14 @@ def _ceo_cadence(store, lease, policy_contract, snapshot, slot, goal_id, guard, 
             # A prior attempt is not permission to repeat source work or synthesize success.
             return None, len(reads), "outcome_unknown"
         plan = build_executive_plan("Read the approved executive source", {"type": capability, "args": {}, "risk_flags": []}, {}, exact_read=True)
-        actual, _ = _ceo_read(store, lease, plan, reserved["command_id"], capability, resource, subject_sha, guard, db)
+        actual, _ = _ceo_read(store, lease, plan, reserved["command_id"], capability, resource, subject_sha, guard, db, policy_contract=policy_contract)
         reads.append((reserved["command_id"], capability, resource, subject_sha, actual))
         evidence.extend(actual)
     if not reads or not guard():
         return None, len(reads), "budget_held"
     heading = "CHARLIE weekly review and morning brief" if slot["cadence"] == "weekly" else ("CHARLIE morning brief" if "T07:00:" in slot["brief_slot"] else "CHARLIE afternoon brief")
     lines = [heading]
-    if snapshot["goals"]:
-        lines.append("Priorities: " + "; ".join(row["title"] or row["goal_id"] for row in snapshot["goals"][:5]))
+    lines.extend(_ceo_cadence_portfolio_lines(lease, policy_contract, snapshot, reconciled_this_cycle=portfolio_current))
     for entry in evidence:
         lines.append(str((entry.get("result") or {}).get("summary") or "An approved source could not be verified.")[:1600])
     if snapshot["legacy_count"]:
@@ -470,8 +521,43 @@ def run_ceo_work(lease, policy_contract, *, guard, sweep_due, db=None):
     from modules.charlie import executive_store as store
     db = dict(db or {})
     sources = 0
+    due_scope_checked = True
     try:
         snapshot = _ceo_snapshot(store, lease, policy_contract, db)
+        portfolio_complete = not sweep_due
+        portfolio_current = False
+        if sweep_due:
+            portfolio, delegated = _ceo_reconcile_portfolio(store, lease, policy_contract, snapshot, guard, db)
+            if delegated.get("success") is not True:
+                raise ValueError("ceo_delegated_work_not_reconciled")
+            for key, value in (delegated.get("counts") or {}).items():
+                if key not in counts or type(value) is not int or value < 0:
+                    raise ValueError("ceo_delegated_counts_invalid")
+                counts[key] += value
+            portfolio_complete = portfolio is not None and portfolio["scope_complete"] is True
+            portfolio_current = portfolio is not None
+            sources += delegated.get("private_read_count", 0)
+        slot = _ceo_cadence_slot(snapshot["observed_at"], policy_contract["activated_at"])
+        if slot and sources < 2 and guard() and guard.remaining_seconds() >= 30:
+            candidates = [goal for goal in snapshot["goals"] if goal["goal_id"] in policy_contract["scope"]["allowed_goal_ids"]]
+            goal_id = sorted(candidates, key=lambda goal: (-int(goal.get("priority") or 0), goal["goal_id"]))[0]["goal_id"] if candidates else None
+            if goal_id is None:
+                counts["blocked_count"] += 1
+            else:
+                result, used, disposition = _ceo_cadence(store, lease, policy_contract, snapshot, slot, goal_id, guard, db, 2-sources, portfolio_current)
+                sources += used
+                if disposition == "queued":
+                    counts["processed_count"] += 1
+                    counts["notification_queued_count"] += int(result.get("created") is True)
+                elif disposition == "outcome_unknown":
+                    counts["failed_count"] += 1
+                    return {"success": False, "counts": counts, "sweep_completed": False,
+                        "status": "ceo_cadence_outcome_unknown_no_replay", "reconciliation_required": True,
+                        "retry_permitted": False, "model_calls": 0, "business_completion_claim": False}
+                elif disposition == "scope_unavailable":
+                    counts["blocked_count"] += 1
+                elif disposition == "budget_held":
+                    counts["deferred_count"] += 1
         for item in sorted(snapshot["scheduled"], key=lambda value: str(value.get("due_at") or "") if isinstance(value, dict) else ""):
             if not isinstance(item, dict):
                 counts["blocked_count"] += 1
@@ -488,6 +574,7 @@ def run_ceo_work(lease, policy_contract, *, guard, sweep_due, db=None):
                 continue
             if sources >= 2 or not guard() or guard.remaining_seconds() < 30:
                 counts["deferred_count"] += 1
+                due_scope_checked = False
                 continue
             goal_id = _ceo_goal(item.get("goal_id"), snapshot, policy_contract)
             try:
@@ -503,9 +590,11 @@ def run_ceo_work(lease, policy_contract, *, guard, sweep_due, db=None):
             claimed = _ceo_claim_followup(store, lease, policy_contract, snapshot, item, capability, resource, goal_id, subject_sha, db)
             if claimed is None:
                 counts["deferred_count"] += 1
-                continue
+                return {"success": False, "counts": counts, "sweep_completed": False,
+                    "status": "ceo_followup_claim_reconciliation_required", "reconciliation_required": True,
+                    "retry_permitted": False, "model_calls": 0, "business_completion_claim": False}
             evidence, text = _ceo_read(store, lease, plan, claimed["read_command_id"], capability,
-                resource, subject_sha, guard, db, item["source_message_id"])
+                resource, subject_sha, guard, db, item["source_message_id"], policy_contract)
             sources += 1
             if not guard():
                 counts["deferred_count"] += 1
@@ -515,29 +604,184 @@ def run_ceo_work(lease, policy_contract, *, guard, sweep_due, db=None):
             counts["processed_count"] += 1
             counts["notification_queued_count"] += int(result.get("created") is True)
             counts["failed_count"] += int(not evidence or not all(entry.get("success") is True for entry in evidence))
-        slot = _ceo_cadence_slot(snapshot["observed_at"], policy_contract["activated_at"])
-        if slot and sources < 2 and guard() and guard.remaining_seconds() >= 30:
-            goal_id = _ceo_goal(None, snapshot, policy_contract)
-            if goal_id is None:
-                counts["blocked_count"] += 1
-            else:
-                result, used, disposition = _ceo_cadence(store, lease, policy_contract, snapshot, slot, goal_id, guard, db, 2-sources)
-                sources += used
-                if disposition == "queued":
-                    counts["processed_count"] += 1
-                    counts["notification_queued_count"] += int(result.get("created") is True)
-                elif disposition == "outcome_unknown":
-                    counts["failed_count"] += 1
-                elif disposition == "scope_unavailable":
-                    counts["blocked_count"] += 1
-                elif disposition == "budget_held":
-                    counts["deferred_count"] += 1
         success = counts["failed_count"] == 0 and counts["blocked_count"] == 0
         return {"success": success, "counts": counts,
-                "sweep_completed": bool(sweep_due) and success,
+                "sweep_completed": bool(sweep_due) and success and portfolio_complete and due_scope_checked,
                 "status": "ceo_work_reconciled", "model_calls": 0, "business_completion_claim": False}
     except Exception:
         counts["failed_count"] += 1
         return {"success": False, "counts": counts, "sweep_completed": False,
                 "status": "ceo_work_unknown_no_replay", "reconciliation_required": True,
                 "retry_permitted": False, "model_calls": 0, "business_completion_claim": False}
+
+
+
+def _ceo_save_portfolio(store, lease, policy_contract, snapshot, portfolio, db):
+    with _ceo_connection(db) as connection:
+        with connection.cursor() as cursor:
+            _ceo_fence(cursor, store, lease, policy_contract)
+            _ceo_thread(cursor, snapshot, lease)
+            cursor.execute("select open_context_json from public.charlie_conversation_threads where thread_id=%(thread)s and binding_id=%(binding)s for update", {"thread": snapshot["thread_id"], "binding": lease["binding_id"]})
+            row = cursor.fetchone()
+            if not row or not isinstance(row[0], dict) or row[0].get("commitments", []) != snapshot["commitments"]:
+                raise ValueError("ceo_commitment_source_changed")
+            cursor.execute("""select goal_id,title,status,priority,objective,business_area,success_metrics_json,constraints_json
+                from public.charlie_executive_goals where goal_id=any(%(goals)s) and status='active'
+                order by priority desc,goal_id limit 101 for share""", {"goals": policy_contract["scope"]["allowed_goal_ids"]})
+            if _ceo_digest(cursor.fetchall()) != snapshot["goal_source_sha256"]:
+                raise ValueError("ceo_goal_charter_source_changed")
+            current = dict(row[0])
+            current["ceo_portfolio_v1"] = {key: value for key, value in portfolio.items() if key != "commitments"}
+            current["commitments"] = portfolio["commitments"]
+            cursor.execute("""update public.charlie_conversation_threads set open_context_json=%(context)s::jsonb,updated_at=clock_timestamp()
+                where thread_id=%(thread)s and binding_id=%(binding)s
+                and exists (select 1 from app_private.charlie_executive_worker_state s
+                    join public.charlie_delegation_policies p on p.policy_id=s.policy_id
+                    join public.charlie_owner_bindings b on b.binding_id=s.binding_id
+                    where s.binding_id=%(binding)s and s.lease_id=%(lease)s::uuid and s.generation=%(generation)s
+                    and s.owner_instance_id=%(instance)s and s.owner_process_nonce=%(nonce)s::uuid
+                    and s.enabled and p.enabled and b.status='active'
+                    and s.cycle_deadline_at>clock_timestamp() and s.lease_until>clock_timestamp()
+                    and (p.expires_at is null or p.expires_at>clock_timestamp())) returning thread_id""",
+                {"context": json.dumps(current, allow_nan=False, default=_ceo_json_default), "thread": snapshot["thread_id"], "binding": lease["binding_id"],
+                 "lease": lease["lease_id"], "generation": lease["generation"], "instance": lease["instance_id"], "nonce": lease["process_nonce"]})
+            if not cursor.fetchone():
+                raise ValueError("ceo_portfolio_fence_lost")
+
+
+def _ceo_reconcile_portfolio(store, lease, policy_contract, snapshot, guard, db):
+    from modules.charlie.executive_runtime import reconcile_ceo_delegated_work
+    if not guard() or guard.remaining_seconds() < 30:
+        return None, {"success": True, "counts": {"deferred_count": 1}, "scope_complete": False, "continuation": "cycle_window_held"}
+    hints = [{key: item[key] for key in ("type", "goal_id", "work_item_id", "mission_id", "source_message_id", "source_version", "status", "next_check") if key in item}
+        for item in snapshot["commitments"] if isinstance(item, dict)]
+    previous = snapshot.get("portfolio") if isinstance(snapshot.get("portfolio"), dict) else {}
+    same_source = (previous.get("policy_id") == policy_contract.get("policy_id")
+        and previous.get("scope_sha256") == policy_contract.get("scope_sha256")
+        and previous.get("goal_source_sha256") == snapshot["goal_source_sha256"]
+        and previous.get("scope_complete") is False)
+    continuation = previous.get("delegation_continuation") if same_source else None
+    delegated = reconcile_ceo_delegated_work(lease, policy_contract, guard=guard,
+        database_url=db.get("database_url"), connect_factory=db.get("connect_factory"), candidates=hints,
+        continuation=continuation)
+    if (not isinstance(delegated, dict) or delegated.get("reconciliation_required") is True
+            or type(delegated.get("scope_complete")) is not bool or not isinstance(delegated.get("work"), list)):
+        raise ValueError("ceo_delegated_reconciliation_unknown")
+    if any(not isinstance(item, dict) or item.get("reconciliation_required") is True for item in delegated["work"]):
+        raise ValueError("ceo_delegated_outcome_unknown")
+    if not guard():
+        raise ValueError("ceo_portfolio_guard_lost")
+    invalidated = delegated.get("source_changed") is True or delegated.get("continuation_invalidated") is True
+    old = previous.get("work") or [] if same_source and not invalidated else []
+    if not isinstance(old, list):
+        raise ValueError("ceo_previous_work_shape_changed")
+    def identity(item):
+        return (item.get("goal_id"), "awi", item["work_item_id"]) if item.get("work_item_id") else ((item.get("goal_id"), "mission", item["mission_id"]) if item.get("mission_id") else (item.get("goal_id"), item.get("source_type")))
+    work = list(delegated["work"])
+    current_ids = {identity(item) for item in work}
+    work = [dict(item) for item in old if isinstance(item, dict) and identity(item) not in current_ids] + work
+    ordered_goals = sorted(snapshot["goals"], key=lambda value: (-int(value.get("priority") or 0), value["goal_id"]))
+    goal_after = previous.get("goal_after_id") if same_source and not invalidated else None
+    ids = [goal["goal_id"] for goal in ordered_goals]
+    if goal_after is not None and goal_after not in ids:
+        raise ValueError("ceo_goal_cursor_source_changed")
+    start = ids.index(goal_after) + 1 if goal_after is not None else 0
+    used = 0
+    # Current cadence owns its slot; ordinary goal evidence continues next tick.
+    source_limit = 0 if _ceo_cadence_slot(snapshot["observed_at"], policy_contract["activated_at"]) else 2
+    for goal in ordered_goals[start:]:
+        capability = _CEO_GOAL_READS.get(str(goal.get("business_area") or "").lower())
+        qualified = (capability in policy_contract["scope"].get("allowed_capabilities", [])
+            and _ceo_read_resource(lease, capability) in policy_contract["scope"].get("allowed_resource_ids", []))
+        if qualified and used >= source_limit:
+            break
+        observation, count = _ceo_goal_observation(store, lease, policy_contract, snapshot, goal, guard, db)
+        if observation is None:
+            break
+        work = [row for row in work if not (row.get("source_type") == "goal_domain_read" and row.get("goal_id") == goal["goal_id"])] + [observation]
+        used += count
+        goal_after = goal["goal_id"]
+    goals_complete = not ids or goal_after == ids[-1]
+    coverage_held = [row for row in work if row.get("source_type") == "goal_domain_read" and row.get("status") in {"held", "source_unavailable"}]
+    if goals_complete and coverage_held:
+        goal_after = None  # Natural next-cycle read pass; old observations remain retained.
+    scope_complete = delegated["scope_complete"] and goals_complete and not invalidated and not coverage_held
+    portfolio = reconcile_ceo_portfolio(snapshot["goals"], snapshot["commitments"], work,
+        observed_at=snapshot["observed_at"].isoformat(), scope_complete=scope_complete,
+        continuation={"delegation": delegated.get("continuation"), "goal_after_id": goal_after} if not scope_complete else None)
+    portfolio.update({"work": work, "delegation_continuation": delegated.get("continuation"), "goal_after_id": goal_after,
+        "policy_id": policy_contract.get("policy_id"), "scope_sha256": policy_contract.get("scope_sha256"),
+        "goal_source_sha256": snapshot["goal_source_sha256"]})
+    delegated = dict(delegated)
+    delegated["counts"] = dict(delegated.get("counts") or {})
+    delegated["private_read_count"] = used
+    if coverage_held:
+        delegated["counts"]["blocked_count"] = delegated["counts"].get("blocked_count", 0) + len(coverage_held)
+    if not scope_complete:
+        delegated["counts"]["deferred_count"] = delegated["counts"].get("deferred_count", 0) + 1
+    _ceo_save_portfolio(store, lease, policy_contract, snapshot, portfolio, db)
+    snapshot["portfolio"] = portfolio
+    return portfolio, delegated
+
+
+
+_CEO_GOAL_READS = {"engineering": "read_core_status", "core": "read_core_status", "governance": "read_decisions",
+    "orders": "read_orders_status", "farm": "read_farm_status", "sales": "read_sam_status", "sam": "read_sam_status",
+    "marketing": "read_beacon_status", "beacon": "read_beacon_status", "improvement": "read_analyst",
+    "workforce": "read_workforce", "business": "read_business_status", "private_email": "read_email_admin",
+    "email": "read_email_admin", "administration": "read_admin_work_items", "admin": "read_admin_work_items", "executive": "read_admin_work_items",
+    "owner": "read_admin_work_items", "operations": "read_business_status"}
+
+
+def _ceo_goal_observation(store, lease, policy_contract, snapshot, goal, guard, db):
+    capability = _CEO_GOAL_READS.get(str(goal.get("business_area") or "").lower())
+    resource = _ceo_read_resource(lease, capability) if capability else None
+    scope = policy_contract["scope"]
+    base = {"goal_id": goal["goal_id"], "source_type": "goal_domain_read", "resource_id": resource,
+        "verified_outcome": False, "observed_at": snapshot["observed_at"].isoformat()}
+    if not capability or capability not in scope["allowed_capabilities"] or resource not in scope["allowed_resource_ids"]:
+        return {**base, "status": "held", "waiting_reason": "domain_read_scope_unavailable:" + str(capability or goal.get("business_area") or "unspecified")}, 0
+    if not guard() or guard.remaining_seconds() < 30:
+        return None, 0
+    plan = build_schedulable_read("Assess current evidence for the approved goal", {"type": capability, "args": {}, "risk_flags": []}, {}, binding_id=lease["binding_id"])["plan"]
+    subject_sha = _ceo_digest({"goal_id": goal["goal_id"], "goal_source_sha256": snapshot["goal_source_sha256"],
+        "capability": capability, "resource_id": resource, "observed_at": snapshot["observed_at"].isoformat()})
+    with _ceo_connection(db) as connection:
+        with connection.cursor() as cursor:
+            _ceo_fence(cursor, store, lease, policy_contract)
+            reserved = _ceo_reserve(cursor, store, lease, capability, resource, goal["goal_id"], subject_sha)
+    if reserved.get("created") is not True:
+        raise ValueError("ceo_goal_read_prior_attempt_requires_reconciliation")
+    evidence, text = _ceo_read(store, lease, plan, reserved["command_id"], capability, resource, subject_sha, guard, db, policy_contract=policy_contract)
+    if not guard():
+        raise ValueError("ceo_goal_read_guard_lost")
+    with _ceo_connection(db) as connection:
+        with connection.cursor() as cursor:
+            _ceo_fence(cursor, store, lease, policy_contract)
+            verified = store.verify_ceo_private_read(cursor, lease, reserved["command_id"], expected_capability=capability,
+                expected_resource_id=resource, expected_subject_sha256=subject_sha)
+            if verified.get("allowed") is not True:
+                raise ValueError("ceo_goal_read_not_current")
+            _ceo_complete_read(cursor, lease, reserved["command_id"], evidence)
+    succeeded = bool(evidence) and all(item.get("success") is True for item in evidence)
+    return {**base, "command_id": reserved["command_id"], "status": "observed" if succeeded else "source_unavailable",
+        "waiting_reason": "success_metrics_require_canonical_outcome_evidence" if succeeded else "authoritative_source_unavailable",
+        "current_evidence": [{"capability": item.get("intent_type"), "source_of_truth": item.get("source_of_truth"),
+            "observed_at": item.get("observed_at"), "freshness_seconds": item.get("freshness_seconds"),
+            "result_sha256": _ceo_digest(item.get("result") or {}), "success": item.get("success"), "status": item.get("status"),
+            "summary": str((item.get("result") or {}).get("summary") or "")[:1200]} for item in evidence]}, 1
+
+
+
+def _ceo_json_default(value):
+    """Canonical existing read values only; never stringify arbitrary objects."""
+    from datetime import date
+    from decimal import Decimal
+    from uuid import UUID
+    if isinstance(value, (datetime, date)):
+        return value.isoformat()
+    if isinstance(value, Decimal) and value.is_finite():
+        return str(value)
+    if isinstance(value, UUID):
+        return str(value)
+    raise TypeError("ceo_read_evidence_not_json_serializable")

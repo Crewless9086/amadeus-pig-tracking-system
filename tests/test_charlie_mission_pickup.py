@@ -371,6 +371,13 @@ class CharlieMissionPickupTests(unittest.TestCase):
             self._base_branch_guard_patcher.start()
             self.addCleanup(self._base_branch_guard_patcher.stop)
 
+        # Ordinary-mission fixtures explicitly observe an empty typed family.
+        # The real fair-selector function still runs; unknown is not absence.
+        typed = patch("modules.charlie.mission_store.list_ceo_core_pickup_candidates",
+                      return_value=({"success": True, "missions": []}, 200))
+        self.typed_candidate_read = typed.start()
+        self.addCleanup(typed.stop)
+
     def test_restore_mission_branch_for_resume_fetches_exact_remote_revision(self):
         mission = {
             "metadata": {

@@ -200,6 +200,17 @@ class OwnedAdminEntryTests(unittest.TestCase):
         self.claimed = {"task": row()[11]["admin_task"], "command_id": "CMD-fixture", "run_claim": "CLAIM-fixture"}
         self.factory = lambda value: None
 
+        def read_current(binding, work_item_id, **kwargs):
+            self.events.append("READ_CURRENT")
+            self.assertEqual((binding, work_item_id), (BINDING, row()[0]))
+            self.assertEqual(kwargs["database_url"], "synthetic")
+            self.assertIs(kwargs["connect_factory"], self.factory)
+            self.assertIs(kwargs["read_bounded"], True)
+            return {"success": True, "work_item": admin._item(row())}, 200
+        current_read = patch.object(private_tools, "get_work_item", side_effect=read_current)
+        self.current_read = current_read.start()
+        self.addCleanup(current_read.stop)
+
     def invoke(self, **overrides):
         values = {"worker_lease": LEASE, "expected_version": "A" * 12, "guard": self.guard,
                   "database_url": "synthetic", "connect_factory": self.factory}
@@ -215,6 +226,8 @@ class OwnedAdminEntryTests(unittest.TestCase):
                 result, code = self.invoke(**values)
                 self.assertEqual(code, 403); self.assertFalse(result["success"])
                 claim.assert_not_called(); delegate.assert_not_called()
+
+        self.current_read.assert_not_called()
 
     def test_positive_claim_guard_delegate_result_forward_same_database(self):
         def claim(*args, **kwargs):
@@ -233,7 +246,9 @@ class OwnedAdminEntryTests(unittest.TestCase):
              patch.object(private_tools, "record_typed_worker_result", side_effect=save):
             result, code = self.invoke()
         self.assertEqual(code, 200); self.assertFalse(result["business_completed"])
-        self.assertEqual(self.events, ["GUARD", "CLAIM", "GUARD", "DELEGATE", "SAVE"])
+        self.assertEqual(self.events, ["GUARD", "READ_CURRENT", "CLAIM", "GUARD", "DELEGATE", "SAVE"])
+
+        self.current_read.assert_called_once()
 
     def test_lost_or_short_postclaim_guard_holds_exact_claim_without_delegate_or_retry(self):
         for after in (False, "short"):

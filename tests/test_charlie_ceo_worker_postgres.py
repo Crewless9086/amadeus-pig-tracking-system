@@ -33,20 +33,32 @@ MIGRATIONS = (
 )
 RUNTIME_SOURCE_PINS = {
     "app.py": "b29baf6fb0eef1266e2e50415a6b156312b528eba99bd9c72758619a58b6f7cf",
-    "scripts/charlie_mission_pickup.py": "1090e494c72ad1b5c6ca65bd409525d2aba073120ebf589a0a4b6ecd3ca97a57",
+    "modules/agents/charlie_release_auditor.py": "5fb7817372e4d30b78ba6a85f8b9765a12cef0472b9d101c57fb29d5c9dfddaf",
+    "modules/beacon/media_library.py": "c279e3659d1ef48fd41600a03273f83a2309bb91dcb307d23f657c1586663e9b",
+    "modules/beacon/workforce.py": "24094195587bfb226eb7624e25a6a369de637f897fb8e3781dc31182a0656cc4",
+    "modules/charlie/admin_work.py": "a30b233d311552f9611fb2f8ba9c49abe2b196dc7d06fc137d1b862fa80044b4",
+    "modules/charlie/anthropic_provider.py": "5e17160b15e6af3f01bfed5ea46e06721f574908b893d390134b8c45fbb2a509",
+    "modules/charlie/delegated_governance.py": "3c0b89814a92816ad9b40525804467f7c6110ace43eea3739448ac95d04b8373",
+    "modules/charlie/email_runtime.py": "b7ca1905cea487ad9c236359f8c6abfc237686e12629fece50a41441ef34f473",
+    "modules/charlie/email_store.py": "60d324154519343ac0411d7b5d95734b97307293b1ceaf1afff5c25afad3deb6",
+    "modules/charlie/execution_bridge.py": "ebecdd934fc6180cbe46cbf4fd5c125f700769be9087d1faf9cab39d1577cfac",
+    "modules/charlie/executive_runtime.py": "b932ce2687368397b8676a9ff4327fff0521ef67758daec914edf4c2850827c6",
+    "modules/charlie/executive_store.py": "c1126f7a61d60ed5c47e77538636300a8b73e2e450fe9d145552fbb5ba026a42",
+    "modules/charlie/mission_store.py": "6ce9a7c90b48dc23df0c772a5a96689e9257509b8cbf8e760838075bfbc5882a",
+    "modules/charlie/private_briefing.py": "f8c6064f105535c13458182de6f1989cd051e9b8262c1d0327f15bfa63e4e26b",
+    "modules/charlie/private_executive.py": "754cfe1631a87254355db7202db67ac0bc41b420ef11847d306a9a08578fa8da",
+    "modules/charlie/private_planner.py": "ea1bd921503c7e3e504610f5d31ac919b45a2cc238a938b77266f8374b2a70f5",
+    "modules/charlie/private_runtime.py": "bd789fc85b48df67ecd526c00a56ddb8884c294ea243c9af968288a4d6c87a5d",
+    "modules/charlie/private_store.py": "95876cc795b69599aaa99b28b7bcc3bde39b7cea8a018b911c2ec9f023cd83ee",
+    "modules/charlie/private_tools.py": "9a1bf5eb5027bae7dbda9a31786c7407f98abb7af961df0beaf2354d1079020e",
+    "modules/oom_sakkie/model_budget.py": "5c4516df634dd307a8fb991fbb8b21ab183e43f86dfb2801c5f75da2370b074b",
+    "modules/orders/order_supabase_read.py": "5b234dc6758c0fd5cb7ea9b7766e64f034d33fbbf934a8523ed7db1050bbda6d",
+    "modules/pig_weights/farm_supabase_read_service.py": "d6343cfb1f6cc85bcfe1b163ce693374b52c8a61a5599fa92f67e582a069bfb1",
+    "modules/sales/beacon_campaign.py": "6a503c932cb5fe3761671b0b5ab47e888551591508d7a01dd05f8df7fde42d56",
+    "modules/sales/conversation_learning.py": "79328a2a28ffa92b72a17f34373ad1a2526d1cf55fa6f2d2f0874fae79f1805a",
     "scripts/charlie_ceo_worker_contract.py": "57c884258249b526c4ae9e7479e56db108a7a98aee0a7974604bc800b50243b6",
-    "scripts/run_render_production_migrations.py": "97f2f1d15a6a1e29080e8edfa306ceaaf57a237c9741a0a07e0d2f02f64b1ca3",
-    "modules/charlie/executive_runtime.py": "be537ad2c6bf3bdb70b0347e45cfc7c8c0c684b8328a3b76ed7bf459f1b68a19",
-    "modules/charlie/executive_store.py": "fdf53b94511aedde3801a13c4878b7a0a7a1156f7bd5a7acf4d2c2df2ef8111e",
-    "modules/charlie/admin_work.py": "edb9a866a6890c3c99527e45ebfe640c8473e08a1a41268deb3627ced494e2ef",
-    "modules/charlie/email_store.py": "9e050f4f1694eb3b63a09dc530432ad3e5dd3bbd1b8353d16c0729e53983f760",
-    "modules/charlie/private_briefing.py": "70bd4479cd2626ef00302d6d875268f746c84a7e60eaeef4d75b4d16e7729982",
-    "modules/charlie/private_executive.py": "87fd51becb0324d21f41b6e9817de43d680090f068445547fd93df95ef289ce1",
-    "modules/charlie/private_planner.py": "9cb78a6521f0a628f70662496f5f01516f922effce6101f193ef5d395bc135a5",
-    "modules/charlie/private_runtime.py": "f27e3c3857ad04e6dfd91090cd34bd0652372bd6b292a5cc9201ed4aedfe5177",
-    "modules/charlie/private_store.py": "5f7375ca1c519e0ece9d6fd7323e0c5fc73a24f21372b07b3b96181be64ea29a",
-    "modules/charlie/private_tools.py": "5e39dcb4383a3355af9900d1da64dc59ebbf81e4a3c2f38851ed6a2e067044e8",
-    "modules/agents/charlie_release_auditor.py": "5fb7817372e4d30b78ba6a85f8b9765a12cef0472b9d101c57fb29d5c9dfddaf"
+    "scripts/charlie_mission_pickup.py": "2a49315a147d818ffc7703f3702cc407ef455e484c2ea28bf252da7e49e34df7",
+    "scripts/run_render_production_migrations.py": "97f2f1d15a6a1e29080e8edfa306ceaaf57a237c9741a0a07e0d2f02f64b1ca3"
 }
 RESOURCE = "github_repository:Crewless9086/amadeus-pig-tracking-system"
 COUNTS = {name: 0 for name in ("processed_count", "deferred_count", "failed_count",
@@ -65,7 +77,7 @@ def _validated_target(candidate):
                 or target.fragment or not target.username or any(len(value) != 1 for value in query.values())
                 or not set(query) <= {"sslmode", "sslrootcert", "connect_timeout", "hostaddr", "application_name"}
                 or query.get("sslmode") != ["verify-full"] or query.get("connect_timeout") != ["3"]
-                or query.get("hostaddr", ["127.0.0.1"]) != ["127.0.0.1"]
+                or query.get("hostaddr") != ["127.0.0.1"]
                 or not query.get("sslrootcert", [""])[0]):
             raise ValueError("target mismatch")
     except (ValueError, KeyError):
@@ -93,7 +105,7 @@ def _pinned_schema():
 
 class TargetGuardTests(unittest.TestCase):
     def test_default_and_foreign_targets_refuse_without_sql(self):
-        for value in (None, "", "postgresql://x@remote:55502/charlie_phase_two_test",
+        for value in (None, "", "postgresql://postgres@localhost:55502/charlie_phase_two_test?sslmode=verify-full&sslrootcert=synthetic&connect_timeout=3", "postgresql://x@remote:55502/charlie_phase_two_test",
                       "postgresql://x@localhost:5432/charlie_phase_two_test",
                       "postgresql://x@localhost:55502/postgres",
                       "postgresql://x@127.0.0.1:55502/charlie_phase_two_test"):
@@ -219,14 +231,11 @@ class CharlieCeoWorkerPostgresTests(unittest.TestCase):
 
     @contextmanager
     def fixture(self, *, read_only=False):
-        # Test fixture SQL has the same short minima. Product connections stay
-        # untouched until their actual qualified bootstrap runs its first SQL.
-        with self.connect(URL) as connection:
-            connection.execute("SET TRANSACTION " + ("READ ONLY" if read_only else "READ WRITE"))
-            connection.execute("SET LOCAL statement_timeout='3000ms'")
-            connection.execute("SET LOCAL lock_timeout='1000ms'")
-            connection.execute("SET LOCAL idle_in_transaction_session_timeout='10000ms'")
-            yield connection
+        # Reuse the qualified first-SQL client bootstrap and effective minima.
+        # The exact local TLS allowlist remains owned by connect().
+        with self.email.transaction(database_url=URL, connect_factory=self.connect,
+                read_only=read_only, repeatable_read=read_only) as cursor:
+            yield cursor.connection
 
     def scalar(self, query, params=()):
         with self.fixture(read_only=True) as connection:

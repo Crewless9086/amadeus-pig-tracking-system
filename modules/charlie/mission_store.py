@@ -858,6 +858,13 @@ def update_mission_status(
     if approval_level and approval_level not in APPROVAL_LEVELS:
         return {"success": False, "status": "invalid_approval_level", "allowed_approval_levels": sorted(APPROVAL_LEVELS)}, 400
 
+    if status == "approved":
+        loaded,code=get_mission(mission_id,database_url=database_url,connect_factory=connect_factory)
+        if code>=400:
+            return {"success":False,"status":"ceo_core_ordinary_approval_authority_unknown"},503
+        current=loaded.get("mission") or {}
+        if "ceo_delegation" in (current.get("metadata") or {}):
+            return {"success":False,"status":"ceo_core_ordinary_approval_forbidden"},423
     database_url = _database_url(database_url)
     if not database_url and connect_factory is None:
         return {"success": False, "configured": False, "status": "not_configured"}, 503
@@ -875,6 +882,8 @@ def update_mission_status(
     expected_clause = "and status = %(expected_status)s" if expected_status else ""
     hold_clause = f"and {_not_execution_held_sql()}"
     portfolio_clause = "and metadata_json->'portfolio_classification' is null"
+    if status == "approved":
+        portfolio_clause += " and metadata_json->'ceo_delegation' is null"
     try:
         with _connect(database_url, connect_factory) as connection:
             with connection.cursor() as cursor:
@@ -1111,6 +1120,8 @@ def record_mission_outcome_handover(mission_id, handover, *, authenticated_princ
                               "CORE evaluated a structured mission outcome handover.", evaluation)
     except Exception as exc:
         return {"success": False, "status": "outcome_handover_write_failed", "error_type": exc.__class__.__name__}, 503
+    if evaluation["handover_status"] == "VALID_HANDOVER":
+        _ceo_core_postcommit_wake(metadata)
     code = 200 if evaluation["handover_status"] == "VALID_HANDOVER" else 422
     return {"success": code == 200, "status": evaluation["handover_status"], "mission_id": mission_id,
             "technical_status": technical_status, "mission_lifecycle": evaluation}, code
@@ -1222,76 +1233,77 @@ def finalize_owner_review_transaction(
     if not database_url and connect_factory is None:
         return {"success": False, "configured": False, "status": "not_configured"}, 503
     try:
-        with _connect(database_url, connect_factory) as connection:
-            with connection.cursor() as cursor:
-                cursor.execute(
-                    """
-                    select status, coalesce(metadata_json, '{}'::jsonb)
-                    from public.charlie_missions
-                    where mission_id = %(mission_id)s
-                    for update
-                    """,
-                    {"mission_id": mission_id},
-                )
-                row = cursor.fetchone()
-                if not row:
-                    return {"success": False, "status": "not_found"}, 404
-                current_status, metadata = row[0], row[1] or {}
-                if "portfolio_classification" in metadata or "manager_dependency_intake" in metadata:
-                    return {"success": False, "status": "portfolio_classified_mission_ineligible"}, 409
-                if current_status != expected_status:
-                    return {
-                        "success": False,
-                        "status": "status_claim_lost",
-                        "expected_status": expected_status,
-                        "current_status": current_status,
-                    }, 409
-                workflow = metadata.get("agent_workflow") if isinstance(metadata.get("agent_workflow"), list) else []
-                incomplete = [
-                    str(item.get("agent") or "") for item in workflow
-                    if isinstance(item, dict) and str(item.get("status") or "").strip().lower() != "complete"
-                ]
-                if not workflow or incomplete:
-                    return {"success": False, "status": "finalization_workflow_not_complete", "agents": incomplete}, 409
-                # This is a durable review-generation identity, not a timestamp.  A
-                # mission can legitimately return to owner review at the same PR head;
-                # its new execution still needs one fresh owner brief.
-                review_packet = dict(review_packet)
-                review_packet["review_generation"] = f"{execution_id}:{candidate_revision}"
-                cursor.execute(
-                    """
-                    update public.charlie_missions
-                    set status = 'pr_ready',
-                        owner_decision = 'CORE atomically finalised owner review.',
-                        metadata_json = (coalesce(metadata_json, '{}'::jsonb) - 'execution_lease')
-                            || jsonb_build_object(
-                                'review_packet', %(review_packet)s::jsonb,
-                                'outcome_closure_tracking', jsonb_build_object(
-                                    'version', 'charlie-operational-outcome-v1',
-                                    'enabled', true
-                                )
-                            ),
-                        updated_at = now()
-                    where mission_id = %(mission_id)s and status = %(expected_status)s
-                    returning mission_id
-                    """,
-                    {
-                        "mission_id": mission_id,
-                        "expected_status": expected_status,
-                        "review_packet": json.dumps(review_packet),
-                    },
-                )
-                if not cursor.fetchall():
-                    return {"success": False, "status": "status_claim_lost"}, 409
-                _insert_event(cursor, mission_id, "status_changed", "CORE atomically finalised owner review.", {
-                    "status": "pr_ready",
-                    "review_status": "ready_for_owner_review",
-                    "atomic_finalisation": True,
-                    "execution_id": execution_id,
-                    "candidate_revision": candidate_revision,
-                })
+        with _ceo_core_review_cursor(mission_id, database_url, connect_factory) as cursor:
+            _verify_ceo_core_review_cursor(cursor, mission_id)
+            cursor.execute(
+                """
+                select status, coalesce(metadata_json, '{}'::jsonb)
+                from public.charlie_missions
+                where mission_id = %(mission_id)s
+                for update
+                """,
+                {"mission_id": mission_id},
+            )
+            row = cursor.fetchone()
+            if not row:
+                return {"success": False, "status": "not_found"}, 404
+            current_status, metadata = row[0], row[1] or {}
+            if "portfolio_classification" in metadata or "manager_dependency_intake" in metadata:
+                return {"success": False, "status": "portfolio_classified_mission_ineligible"}, 409
+            if current_status != expected_status:
+                return {
+                    "success": False,
+                    "status": "status_claim_lost",
+                    "expected_status": expected_status,
+                    "current_status": current_status,
+                }, 409
+            workflow = metadata.get("agent_workflow") if isinstance(metadata.get("agent_workflow"), list) else []
+            incomplete = [
+                str(item.get("agent") or "") for item in workflow
+                if isinstance(item, dict) and str(item.get("status") or "").strip().lower() != "complete"
+            ]
+            if not workflow or incomplete:
+                return {"success": False, "status": "finalization_workflow_not_complete", "agents": incomplete}, 409
+            # This is a durable review-generation identity, not a timestamp.  A
+            # mission can legitimately return to owner review at the same PR head;
+            # its new execution still needs one fresh owner brief.
+            review_packet = dict(review_packet)
+            review_packet["review_generation"] = f"{execution_id}:{candidate_revision}"
+            cursor.execute(
+                """
+                update public.charlie_missions
+                set status = 'pr_ready',
+                    owner_decision = 'CORE atomically finalised owner review.',
+                    metadata_json = (coalesce(metadata_json, '{}'::jsonb) - 'execution_lease')
+                        || jsonb_build_object(
+                            'review_packet', %(review_packet)s::jsonb,
+                            'outcome_closure_tracking', jsonb_build_object(
+                                'version', 'charlie-operational-outcome-v1',
+                                'enabled', true
+                            )
+                        ),
+                    updated_at = now()
+                where mission_id = %(mission_id)s and status = %(expected_status)s
+                returning mission_id
+                """,
+                {
+                    "mission_id": mission_id,
+                    "expected_status": expected_status,
+                    "review_packet": json.dumps(review_packet),
+                },
+            )
+            if not cursor.fetchall():
+                return {"success": False, "status": "status_claim_lost"}, 409
+            _insert_event(cursor, mission_id, "status_changed", "CORE atomically finalised owner review.", {
+                "status": "pr_ready",
+                "review_status": "ready_for_owner_review",
+                "atomic_finalisation": True,
+                "execution_id": execution_id,
+                "candidate_revision": candidate_revision,
+            })
     except Exception as exc:
         return {"success": False, "status": "owner_review_finalization_failed", "error_type": exc.__class__.__name__}, 503
+    _ceo_core_postcommit_wake(metadata)
     return {
         "success": True,
         "status": "owner_review_finalized",
@@ -3716,6 +3728,10 @@ def update_mission_vault(
     if expected_status and expected_status not in MISSION_STATUSES:
         return {"success": False, "status": "invalid_expected_mission_status", "allowed_statuses": sorted(MISSION_STATUSES)}, 400
 
+    if status == "in_progress" and "ceo_delegation" in vault_metadata:
+        return _claim_ceo_core_mission_vault(mission_id, vault_metadata,
+            owner_decision=owner_decision, notes=notes, expected_status=expected_status,
+            database_url=database_url, connect_factory=connect_factory)
     database_url = _database_url(database_url)
     if not database_url and connect_factory is None:
         return {"success": False, "configured": False, "status": "not_configured"}, 503
@@ -3732,6 +3748,9 @@ def update_mission_vault(
     if expected_status:
         where += " and status = %(expected_status)s"
         params["expected_status"] = expected_status
+    if status == "in_progress":
+        # A typed family cannot bypass its same-cursor claim by omitting the marker.
+        where += " and metadata_json->'ceo_delegation' is null"
     if status:
         set_lines.insert(0, "status = %(status)s")
         params["status"] = status
@@ -3778,6 +3797,8 @@ def update_mission_vault(
                     "expected_status": expected_status,
                     "owner_decision": _clean_text(owner_decision, 1000),
                     "vault_keys": sorted(vault_metadata.keys()),
+                    **({"pickup_claim":_ceo_core_pickup_claim_event(mission_id,vault_metadata,expected_status)}
+                       if status == "in_progress" and expected_status == "approved" else {}),
                 })
     except Exception as exc:
         return {
@@ -3872,125 +3893,126 @@ def consume_final_agent_artifact(
     if tested_revision:
         artifact["tested_revision"] = tested_revision
     try:
-        with _connect(database_url, connect_factory) as connection:
-            with connection.cursor() as cursor:
-                cursor.execute(
-                    """select metadata_json from public.charlie_missions
-                       where mission_id = %(mission_id)s for update""",
-                    {"mission_id": mission_id},
-                )
-                rows = cursor.fetchall()
-                if not rows:
-                    return {"success": False, "status": "not_found", "mission_id": mission_id}, 404
-                if any(key in dict(rows[0][0] or {}) for key in ("portfolio_classification", "manager_dependency_intake")):
-                    return {"success": False, "status": "portfolio_classified_mission_ineligible"}, 409
-                metadata = dict(rows[0][0] or {})
-                ingestion = dict(metadata.get("final_artifact_ingestion") or {})
-                claims = list(ingestion.get("claims") or [])
-                existing = next((item for item in claims if isinstance(item, dict) and item.get("identity") == identity), None)
-                if existing:
-                    return {
-                        "success": True,
-                        "status": "final_artifact_already_consumed",
-                        "mission_id": mission_id,
-                        "agent": agent,
-                        "claim": existing,
-                    }, 200
-                workflow = list(metadata.get("agent_workflow") or [])
-                first_incomplete = next(
-                    (str(item.get("agent") or "").lower() for item in workflow
-                     if isinstance(item, dict) and str(item.get("status") or "").lower() != "complete"),
-                    "",
-                )
-                artifact_stage = next(
-                    (item for item in workflow if isinstance(item, dict) and str(item.get("agent") or "").lower() == agent),
-                    {},
-                )
-                artifact_stage_status = str(artifact_stage.get("status") or "").lower()
-                stage_already_complete = artifact_stage_status == "complete"
-                stage_is_active = artifact_stage_status == "active"
-                if first_incomplete != agent and not stage_already_complete and not stage_is_active:
-                    return {
-                        "success": False,
-                        "status": "final_artifact_stage_mismatch",
-                        "expected_agent": first_incomplete,
-                        "artifact_agent": agent,
-                    }, 409
-                next_agent = ""
-                seen = False
-                updated_workflow = []
-                target_seen = False
-                for item in workflow:
-                    current = dict(item) if isinstance(item, dict) else item
-                    if not isinstance(current, dict):
-                        updated_workflow.append(current)
-                        continue
-                    current_agent = str(current.get("agent") or "").lower()
-                    if transition_target:
-                        if current_agent == transition_target:
-                            current.update({"status": "active", "completed_at": None})
-                            next_agent = transition_target
-                            target_seen = True
-                        elif target_seen:
-                            current.update({"status": "pending", "completed_at": None})
-                    elif current_agent == agent:
-                        current.update({"status": transition_status, "findings": _clean_text(artifact.get("summary"), 1200), "completed_at": consumed_at})
-                        seen = True
-                    else:
-                        if str(current.get("status") or "").lower() == "active": current["status"] = "pending"
-                    if (not transition_target and transition_status == "complete" and current_agent != agent and seen and not next_agent and str(current.get("status") or "").lower() != "complete"):
-                        current["status"] = "active"
-                        next_agent = current_agent
-                    updated_workflow.append(current)
-                claim = {
-                    "identity": identity,
-                    "execution_id": execution_id,
+        with _ceo_core_review_cursor(mission_id,database_url,connect_factory) as cursor:
+            _verify_ceo_core_review_cursor(cursor,mission_id,phase="effect")
+            cursor.execute(
+                """select metadata_json from public.charlie_missions
+                   where mission_id = %(mission_id)s for update""",
+                {"mission_id": mission_id},
+            )
+            rows = cursor.fetchall()
+            if not rows:
+                return {"success": False, "status": "not_found", "mission_id": mission_id}, 404
+            if any(key in dict(rows[0][0] or {}) for key in ("portfolio_classification", "manager_dependency_intake")):
+                return {"success": False, "status": "portfolio_classified_mission_ineligible"}, 409
+            metadata = dict(rows[0][0] or {})
+            ingestion = dict(metadata.get("final_artifact_ingestion") or {})
+            claims = list(ingestion.get("claims") or [])
+            existing = next((item for item in claims if isinstance(item, dict) and item.get("identity") == identity), None)
+            if existing:
+                return {
+                    "success": True,
+                    "status": "final_artifact_already_consumed",
+                    "mission_id": mission_id,
                     "agent": agent,
-                    "attempt": int(attempt or 1),
-                    "sha256": artifact_sha256,
-                    "candidate_revision": candidate_revision,
-                    "candidate_fingerprint": candidate_fingerprint,
-                    "parent_artifact_id": parent_artifact_id,
-                    "input_artifact_ids": input_artifact_ids,
-                    "consumed_at": consumed_at,
-                    "next_agent": next_agent,
-                    "transition_status": transition_status,
-                    "transition_target": transition_target,
-                    "reconciled_after_advance": stage_already_complete,
-                }
-                claims.append(claim)
-                ingestion.update({"version": "charlie_final_artifact_ingestion_v1", "claims": claims[-100:], "last_claim": claim})
-                review_packet = dict(metadata.get("review_packet") or {})
-                agent_artifacts = dict(review_packet.get("agent_artifacts") or {})
-                artifact_history = list(review_packet.get("agent_artifact_history") or [])
-                agent_artifacts[agent] = artifact
-                review_packet["agent_artifacts"] = agent_artifacts
-                artifact_history.append(artifact)
-                review_packet["agent_artifact_history"] = artifact_history[-120:]
-                vault = dict(metadata.get("mission_vault") or {})
-                handoffs = list(vault.get("handoff_notes") or [])
-                handoffs.append({"agent": agent, "status": "complete", "findings": _clean_text(artifact.get("summary"), 1200), "artifact_identity": identity})
-                vault["handoff_notes"] = handoffs[-20:]
-                memory = dict(metadata.get("mission_memory") or {})
-                notes = list(memory.get("latest_agent_notes") or [])
-                notes.append({"agent": agent, "type": "agent_complete", "attempt": int(attempt or 1), "summary": _clean_text(artifact.get("summary"), 1200), "quality_gate": artifact.get("quality_gate") or {}, "artifact_identity": identity})
-                memory.update({"version": memory.get("version") or "charlie_mission_memory_v1", "status": "active", "updated_at": consumed_at, "latest_agent_notes": notes[-20:]})
-                updated_metadata = {
-                    **metadata,
-                    "agent_workflow": updated_workflow,
-                    "review_packet": review_packet,
-                    "mission_vault": vault,
-                    "mission_memory": memory,
-                    "final_artifact_ingestion": ingestion,
-                }
-                cursor.execute(
-                    """update public.charlie_missions set metadata_json = %(metadata_json)s::jsonb,
-                       updated_at = now() where mission_id = %(mission_id)s""",
-                    {"mission_id": mission_id, "metadata_json": json.dumps(updated_metadata)},
-                )
-                _insert_event(cursor, mission_id, "workflow_updated", f"Consumed {agent} final artifact and activated {next_agent or 'workflow completion'}.", claim)
+                    "claim": existing,
+                }, 200
+            workflow = list(metadata.get("agent_workflow") or [])
+            first_incomplete = next(
+                (str(item.get("agent") or "").lower() for item in workflow
+                 if isinstance(item, dict) and str(item.get("status") or "").lower() != "complete"),
+                "",
+            )
+            artifact_stage = next(
+                (item for item in workflow if isinstance(item, dict) and str(item.get("agent") or "").lower() == agent),
+                {},
+            )
+            artifact_stage_status = str(artifact_stage.get("status") or "").lower()
+            stage_already_complete = artifact_stage_status == "complete"
+            stage_is_active = artifact_stage_status == "active"
+            if first_incomplete != agent and not stage_already_complete and not stage_is_active:
+                return {
+                    "success": False,
+                    "status": "final_artifact_stage_mismatch",
+                    "expected_agent": first_incomplete,
+                    "artifact_agent": agent,
+                }, 409
+            next_agent = ""
+            seen = False
+            updated_workflow = []
+            target_seen = False
+            for item in workflow:
+                current = dict(item) if isinstance(item, dict) else item
+                if not isinstance(current, dict):
+                    updated_workflow.append(current)
+                    continue
+                current_agent = str(current.get("agent") or "").lower()
+                if transition_target:
+                    if current_agent == transition_target:
+                        current.update({"status": "active", "completed_at": None})
+                        next_agent = transition_target
+                        target_seen = True
+                    elif target_seen:
+                        current.update({"status": "pending", "completed_at": None})
+                elif current_agent == agent:
+                    current.update({"status": transition_status, "findings": _clean_text(artifact.get("summary"), 1200), "completed_at": consumed_at})
+                    seen = True
+                else:
+                    if str(current.get("status") or "").lower() == "active": current["status"] = "pending"
+                if (not transition_target and transition_status == "complete" and current_agent != agent and seen and not next_agent and str(current.get("status") or "").lower() != "complete"):
+                    current["status"] = "active"
+                    next_agent = current_agent
+                updated_workflow.append(current)
+            claim = {
+                "identity": identity,
+                "execution_id": execution_id,
+                "agent": agent,
+                "attempt": int(attempt or 1),
+                "sha256": artifact_sha256,
+                "candidate_revision": candidate_revision,
+                "candidate_fingerprint": candidate_fingerprint,
+                "parent_artifact_id": parent_artifact_id,
+                "input_artifact_ids": input_artifact_ids,
+                "consumed_at": consumed_at,
+                "next_agent": next_agent,
+                "transition_status": transition_status,
+                "transition_target": transition_target,
+                "reconciled_after_advance": stage_already_complete,
+            }
+            claims.append(claim)
+            ingestion.update({"version": "charlie_final_artifact_ingestion_v1", "claims": claims[-100:], "last_claim": claim})
+            review_packet = dict(metadata.get("review_packet") or {})
+            agent_artifacts = dict(review_packet.get("agent_artifacts") or {})
+            artifact_history = list(review_packet.get("agent_artifact_history") or [])
+            agent_artifacts[agent] = artifact
+            review_packet["agent_artifacts"] = agent_artifacts
+            artifact_history.append(artifact)
+            review_packet["agent_artifact_history"] = artifact_history[-120:]
+            vault = dict(metadata.get("mission_vault") or {})
+            handoffs = list(vault.get("handoff_notes") or [])
+            handoffs.append({"agent": agent, "status": "complete", "findings": _clean_text(artifact.get("summary"), 1200), "artifact_identity": identity})
+            vault["handoff_notes"] = handoffs[-20:]
+            memory = dict(metadata.get("mission_memory") or {})
+            notes = list(memory.get("latest_agent_notes") or [])
+            notes.append({"agent": agent, "type": "agent_complete", "attempt": int(attempt or 1), "summary": _clean_text(artifact.get("summary"), 1200), "quality_gate": artifact.get("quality_gate") or {}, "artifact_identity": identity})
+            memory.update({"version": memory.get("version") or "charlie_mission_memory_v1", "status": "active", "updated_at": consumed_at, "latest_agent_notes": notes[-20:]})
+            updated_metadata = {
+                **metadata,
+                "agent_workflow": updated_workflow,
+                "review_packet": review_packet,
+                "mission_vault": vault,
+                "mission_memory": memory,
+                "final_artifact_ingestion": ingestion,
+            }
+            cursor.execute(
+                """update public.charlie_missions set metadata_json = %(metadata_json)s::jsonb,
+                   updated_at = now() where mission_id = %(mission_id)s""",
+                {"mission_id": mission_id, "metadata_json": json.dumps(updated_metadata)},
+            )
+            _insert_event(cursor, mission_id, "workflow_updated", f"Consumed {agent} final artifact and activated {next_agent or 'workflow completion'}.", claim)
     except Exception as exc:
         return {"success": False, "status": "final_artifact_ingestion_failed", "error_type": exc.__class__.__name__}, 503
+    _ceo_core_postcommit_wake(updated_metadata)
     return {
         "success": True,
         "status": "final_artifact_reconciled_after_advance" if claim.get("reconciled_after_advance") else "final_artifact_consumed",
@@ -6191,3 +6213,305 @@ def _clean_text(value, max_len):
 
 def _iso(value):
     return value.isoformat() if hasattr(value, "isoformat") else str(value or "")
+
+
+
+def _claim_ceo_core_mission_vault(mission_id, metadata, *, owner_decision, notes,
+        expected_status, database_url=None, connect_factory=None):
+    """The typed claim shares canonical authority and the owner-hold lock."""
+    if set(metadata) != {"ceo_delegation", "execution_lease"} or expected_status != "new":
+        return {"success":False,"status":"ceo_core_claim_shape_invalid"}, 409
+    marker = metadata["ceo_delegation"]
+    if not isinstance(marker,dict) or marker.get("version") != "charlie_ceo_core_delegation_v1":
+        return {"success":False,"status":"ceo_core_family_invalid"}, 409
+    try:
+        from modules.charlie.email_store import transaction
+        from modules.charlie.executive_store import verify_ceo_core_command_cursor
+        from modules.charlie.execution_bridge import _ceo_core_runner_current, _ceo_core_model_configuration
+        from scripts.charlie_mission_pickup import _ceo_core_pickup_identity
+        identity=_ceo_core_pickup_identity()
+        if identity.get("allowed") is not True:raise ValueError("ceo_core_claim_generation_unavailable")
+        with transaction(database_url=database_url,connect_factory=connect_factory) as cursor:
+            checked = verify_ceo_core_command_cursor(cursor,mission_id,marker.get("command_id"),phase="claim")
+            if checked.get("allowed") is not True:
+                return {"success":False,**checked}, 423
+            cursor.execute("select status,coalesce(metadata_json,'{}'::jsonb),clock_timestamp(),owner_decision "
+                "from public.charlie_missions where mission_id=%s for update",(mission_id,))
+            row=cursor.fetchone()
+            if (not row or row[0] != expected_status or row[1].get("ceo_delegation") != marker
+                    or "portfolio_classification" in row[1]
+                    or "manager_dependency_intake" in row[1]):
+                return {"success":False,"status":"ceo_core_claim_lost"},409
+            held,code=owner_execution_hold_status(mission_id,cursor=cursor)
+            if code>=400 or held.get("active"):
+                return {"success":False,"status":"owner_execution_hold_active"},423
+            candidate={"mission_id":mission_id,"status":"in_progress","metadata":{**row[1],**metadata}}
+            current=_ceo_core_runner_current(candidate,db_now=row[2])
+            priced=_ceo_core_model_configuration(candidate)
+            if current.get("allowed") is not True or priced.get("allowed") is not True:
+                return {"success":False,**(current if not current.get("allowed") else priced)},423
+            cursor.execute("select status,started_at from public.charlie_control_commands where command_id=%s for update",(marker["command_id"],))
+            prior_command=cursor.fetchone()
+            if not prior_command or prior_command[0] not in {"authorized","running"}:
+                raise ValueError("ceo_core_command_claim_lost")
+            if _ceo_core_pickup_identity()!=identity:raise ValueError("ceo_core_claim_generation_changed")
+            prior_metadata=json.loads(json.dumps(row[1]))
+            claimed_metadata={**prior_metadata,**metadata}
+            cursor.execute("""update public.charlie_missions set status='in_progress',
+                owner_decision=%s,metadata_json=coalesce(metadata_json,'{}'::jsonb)||%s::jsonb,
+                updated_at=clock_timestamp() where mission_id=%s and status='new'
+                returning mission_id""",(_clean_text(owner_decision,1000),json.dumps(metadata),mission_id))
+            if not cursor.fetchone():
+                return {"success":False,"status":"ceo_core_claim_lost"},409
+            cursor.execute("update public.charlie_control_commands set status='running',"
+                "started_at=coalesce(started_at,clock_timestamp()) where command_id=%s "
+                "and status in ('authorized','running') returning command_id,status,started_at",(marker["command_id"],))
+            claimed_command=cursor.fetchone()
+            if not claimed_command:
+                raise ValueError("ceo_core_command_claim_lost")
+            receipt={"version":"charlie_ceo_core_claim_rollback_v1","mission_id":mission_id,"marker":marker,
+                "prior_status":"new","prior_metadata":prior_metadata,"claimed_metadata":claimed_metadata,
+                "prior_owner_decision":row[3],"claimed_owner_decision":_clean_text(owner_decision,1000),
+                "core_identity":identity["identity"],"lease_id":metadata["execution_lease"]["lease_id"],
+                "command_id":marker["command_id"],"prior_command_status":prior_command[0],
+                "prior_command_started_at":_iso(prior_command[1]) or None,
+                "claimed_command_status":claimed_command[1],"claimed_command_started_at":_iso(claimed_command[2]) or None}
+            receipt_sha=hashlib.sha256(json.dumps(receipt,sort_keys=True,separators=(",",":"),allow_nan=False).encode()).hexdigest()
+            proof=_ceo_core_pickup_claim_event(mission_id,metadata,expected_status)
+            if not proof:raise ValueError("ceo_core_claim_producer_unavailable")
+            _insert_event(cursor,mission_id,"status_changed",notes,{"status":"in_progress",
+                "expected_status":expected_status,"ceo_core_command_id":marker["command_id"],
+                "pickup_claim":proof,"ceo_claim_rollback":receipt})
+            cursor.execute("""select metadata_json->'ceo_claim_rollback' from public.charlie_mission_events
+                where mission_id=%s and event_type='status_changed'
+                  and metadata_json->'ceo_claim_rollback'->>'lease_id'=%s
+                  and metadata_json->'pickup_claim'->>'producer'='charlie_pickup_claim_v1'
+                order by created_at,event_id limit 2""",(mission_id,metadata["execution_lease"]["lease_id"]))
+            if cursor.fetchall()!=[(receipt,)]:raise ValueError("ceo_core_claim_receipt_not_persisted")
+        return {"success":True,"configured":True,"status":"ok","mission_id":mission_id,
+            "mission_status":"in_progress","vault_keys":sorted(metadata),"normalized_vault_writes":[],
+            "claim_rollback_receipt_sha256":receipt_sha},200
+    except Exception as exc:
+        return {"success":False,"status":"ceo_core_claim_unknown","error_type":type(exc).__name__},503
+
+
+def _ceo_core_review_cursor(mission_id,database_url,connect_factory):
+    from contextlib import contextmanager
+    @contextmanager
+    def owned():
+        from modules.charlie.email_store import transaction
+        with transaction(read_only=True,repeatable_read=True,database_url=database_url,connect_factory=connect_factory) as snapshot:
+            snapshot.execute("select coalesce(metadata_json,'{}'::jsonb) from public.charlie_missions where mission_id=%s",(mission_id,))
+            row=snapshot.fetchone()
+            if not row or not isinstance(row[0],dict):
+                raise ValueError("ceo_core_finalization_classification_unknown")
+            metadata=row[0]
+        if "ceo_delegation" in metadata:
+            with transaction(database_url=database_url,connect_factory=connect_factory) as cursor:
+                yield cursor
+        else:
+            with _connect(database_url,connect_factory) as connection:
+                with connection.cursor() as cursor:
+                    yield cursor
+    return owned()
+
+
+def _verify_ceo_core_review_cursor(cursor,mission_id,*,phase="finalize"):
+    cursor.execute("select metadata_json from public.charlie_missions where mission_id=%s",(mission_id,))
+    row=cursor.fetchone()
+    metadata=row[0] if row and isinstance(row[0],dict) else {}
+    if "ceo_delegation" not in metadata:
+        return
+    marker=metadata["ceo_delegation"]
+    if not isinstance(marker,dict) or marker.get("version")!="charlie_ceo_core_delegation_v1":
+        raise ValueError("ceo_core_family_invalid")
+    from modules.charlie.executive_store import verify_ceo_core_command_cursor
+    from modules.charlie.execution_bridge import _ceo_core_runner_current
+    checked=verify_ceo_core_command_cursor(cursor,mission_id,marker.get("command_id"),phase=phase)
+    if checked.get("allowed") is not True:
+        raise ValueError("ceo_core_finalization_authority_unavailable")
+    cursor.execute("select status,metadata_json,clock_timestamp() from public.charlie_missions "
+        "where mission_id=%s for update",(mission_id,))
+    row=cursor.fetchone()
+    if not row or _ceo_core_runner_current({"mission_id":mission_id,"status":row[0],
+            "metadata":row[1]},db_now=row[2]).get("allowed") is not True:
+        raise ValueError("ceo_core_execution_lease_unavailable")
+
+
+
+def _ceo_core_pickup_claim_event(mission_id,metadata,expected_status):
+    """Fixed producer-bound fairness evidence, never authority from note text."""
+    try:
+        import socket
+        from scripts.charlie_mission_pickup import _runtime_pickup_authorized
+        lease=metadata["execution_lease"]
+        allowed,_=_runtime_pickup_authorized()
+        revision=str(os.getenv("CHARLIE_INTENDED_EXECUTION_REVISION") or "")
+        if (not allowed or not isinstance(lease,dict) or lease.get("mission_id")!=mission_id
+                or lease.get("source")!="scripts/charlie_mission_pickup.py"
+                or lease.get("holder")!=socket.gethostname()+":"+str(os.getpid())
+                or not re.fullmatch(r"charlie-lease-[a-f0-9]{16}",str(lease.get("lease_id","")))
+                or not re.fullmatch(r"[a-f0-9]{40}",revision)):
+            return None
+        marker=metadata.get("ceo_delegation")
+        typed=isinstance(marker,dict) and marker.get("version")=="charlie_ceo_core_delegation_v1"
+        if expected_status != ("new" if typed else "approved"):
+            return None
+        return {"producer":"charlie_pickup_claim_v1","pickup_class":"ceo_core" if typed else "ordinary",
+            "mission_id":mission_id,"lease_id":lease["lease_id"],"source_revision":revision,
+            "command_id":marker["command_id"] if typed else None}
+    except Exception:
+        return None
+
+
+
+def _ceo_core_postcommit_wake(metadata):
+    """Coalesced best effort after material commit; never a heartbeat authority."""
+    marker=metadata.get("ceo_delegation") if isinstance(metadata,dict) else None
+    if (not isinstance(marker,dict) or marker.get("version")!="charlie_ceo_core_delegation_v1"
+            or marker.get("source_kind") not in {"admin_work_item","executive_goal"}
+            or not isinstance(marker.get("binding_id"),str)
+            or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}",marker["binding_id"])):
+        return
+    try:
+        from modules.charlie.executive_store import request_ceo_wake
+        request_ceo_wake(marker["binding_id"],reason="source_changed")
+    except Exception:
+        # Durable lifecycle/artifact truth survives; normal scheduled sweep is fallback.
+        pass
+
+
+def rollback_ceo_core_pickup_claim(mission_id, *, lease_id, receipt_sha256, reason, database_url=None, connect_factory=None):
+    """Restore only the exact source-owned NEW claim, never a caller preimage."""
+    try:
+        if not re.fullmatch(r"[a-f0-9]{64}",str(receipt_sha256)):
+            raise ValueError("ceo_core_rollback_receipt_required")
+        from modules.charlie.email_store import transaction
+        from modules.charlie.executive_store import verify_ceo_core_command_cursor
+        from modules.charlie.execution_bridge import _ceo_core_runner_current
+        from scripts.charlie_mission_pickup import _ceo_core_pickup_identity
+        identity=_ceo_core_pickup_identity()
+        if identity.get("allowed") is not True:raise ValueError("ceo_core_rollback_generation_unavailable")
+        with transaction(database_url=database_url,connect_factory=connect_factory) as cursor:
+            cursor.execute("""select metadata_json->'ceo_claim_rollback' from public.charlie_mission_events
+                where mission_id=%s and event_type='status_changed'
+                  and metadata_json->'ceo_claim_rollback'->>'lease_id'=%s
+                  and metadata_json->'pickup_claim'->>'producer'='charlie_pickup_claim_v1'
+                order by created_at,event_id limit 2""",(mission_id,lease_id))
+            records=cursor.fetchall()
+            if len(records)!=1 or not isinstance(records[0][0],dict):raise ValueError("ceo_core_rollback_receipt_unknown")
+            receipt=records[0][0]
+            actual_sha=hashlib.sha256(json.dumps(receipt,sort_keys=True,separators=(",",":"),allow_nan=False).encode()).hexdigest()
+            if (actual_sha!=receipt_sha256 or receipt.get("version")!="charlie_ceo_core_claim_rollback_v1"
+                    or receipt.get("mission_id")!=mission_id or receipt.get("prior_status")!="new"
+                    or receipt.get("lease_id")!=lease_id or receipt.get("core_identity")!=identity["identity"]):
+                raise ValueError("ceo_core_rollback_identity_changed")
+            checked=verify_ceo_core_command_cursor(cursor,mission_id,receipt["command_id"],phase="effect")
+            if checked.get("allowed") is not True:
+                return {"success":False,**checked,"status":checked.get("status","ceo_core_rollback_authority_unknown")},503 if checked.get("reconciliation_required") else 423
+            cursor.execute("select status,metadata_json,owner_decision,clock_timestamp() from public.charlie_missions where mission_id=%s for update",(mission_id,))
+            current=cursor.fetchone()
+            if (not current or current[0]!="in_progress" or current[1]!=receipt["claimed_metadata"]
+                    or current[2]!=receipt["claimed_owner_decision"]
+                    or current[1].get("ceo_delegation")!=receipt["marker"]
+                    or current[1].get("execution_lease",{}).get("lease_id")!=lease_id):
+                raise ValueError("ceo_core_rollback_preimage_changed")
+            if _ceo_core_runner_current({"mission_id":mission_id,"status":current[0],"metadata":current[1]},db_now=current[3]).get("allowed") is not True:
+                raise ValueError("ceo_core_rollback_execution_lease_unavailable")
+            held,code=owner_execution_hold_status(mission_id,cursor=cursor)
+            if code>=400 or held.get("active"):raise ValueError("ceo_core_rollback_hold_active")
+            cursor.execute("select status,started_at from public.charlie_control_commands where command_id=%s for update",(receipt["command_id"],))
+            command=cursor.fetchone()
+            if (not command or command[0]!=receipt["claimed_command_status"]
+                    or (_iso(command[1]) or None)!=receipt["claimed_command_started_at"]
+                    or _ceo_core_pickup_identity()!=identity):
+                raise ValueError("ceo_core_rollback_command_or_generation_changed")
+            cursor.execute("""update public.charlie_missions set status='new',metadata_json=%s::jsonb,
+                owner_decision=%s,updated_at=clock_timestamp() where mission_id=%s and status='in_progress'
+                and metadata_json=%s::jsonb and owner_decision is not distinct from %s returning mission_id""",
+                (json.dumps(receipt["prior_metadata"]),receipt["prior_owner_decision"],mission_id,
+                 json.dumps(receipt["claimed_metadata"]),receipt["claimed_owner_decision"]))
+            if not cursor.fetchone():raise ValueError("ceo_core_rollback_claim_lost")
+            cursor.execute("""update public.charlie_control_commands set status=%s,started_at=%s::timestamptz
+                where command_id=%s and status=%s and started_at is not distinct from %s::timestamptz returning command_id""",
+                (receipt["prior_command_status"],receipt["prior_command_started_at"],receipt["command_id"],
+                 receipt["claimed_command_status"],receipt["claimed_command_started_at"]))
+            if not cursor.fetchone():raise ValueError("ceo_core_rollback_command_lost")
+            _insert_event(cursor,mission_id,"queue_updated","Exact owned typed pickup returned to NEW before execution.",
+                {"producer":"charlie_ceo_core_claim_rollback_v1","lease_id":lease_id,"receipt_sha256":actual_sha,
+                 "status":"new","reason":_clean_text(reason,160)})
+        return {"success":True,"status":"ceo_core_claim_restored_new","mission_id":mission_id,"mission_status":"new"},200
+    except Exception as exc:
+        return {"success":False,"status":"ceo_core_claim_rollback_reconciliation_required","error_type":type(exc).__name__,
+            "reconciliation_required":True,"retry_permitted":False},503
+
+
+def list_ceo_core_pickup_candidates(*, limit=50, database_url=None, connect_factory=None):
+    """Bound the exact family before LIMIT; old known-denied sources rotate last.
+
+    This is observation ordering only. Every returned row still needs the fresh
+    current canonical authority and supervisor checks before a claim.
+    """
+    try:
+        from modules.charlie.email_store import transaction
+        from scripts.charlie_mission_pickup import _ceo_core_pickup_identity
+        identity=_ceo_core_pickup_identity()
+        if identity.get("allowed") is not True:raise ValueError("ceo_core_candidate_generation_unavailable")
+        cap=max(1,min(50,int(limit)))
+        priority="""greatest(0,least(150,
+            case upper(coalesce(nullif(urgency,''),'P2')) when 'P0' then 100 when 'P1' then 75 when 'P2' then 50 when 'P3' then 25 else 40 end
+            +least(20,case when coalesce(metadata_json->'queue'->>'business_value','0') ~ '^-?[0-9]+$'
+                then coalesce(metadata_json->'queue'->>'business_value','0')::numeric else 0 end)
+            +least(15,case when coalesce(metadata_json->'queue'->>'revenue_impact','0') ~ '^-?[0-9]+$'
+                then coalesce(metadata_json->'queue'->>'revenue_impact','0')::numeric else 0 end)
+            -case when coalesce(metadata_json->'mission_family'->'dependency','null'::jsonb)
+                not in ('null'::jsonb,'false'::jsonb,'0'::jsonb,'""'::jsonb,'[]'::jsonb,'{}'::jsonb) then 20 else 0 end))"""
+        with transaction(read_only=True,repeatable_read=True,database_url=database_url,connect_factory=connect_factory) as cursor:
+            cursor.execute("""select mission_id,status,source,telegram_user_id,telegram_chat_id,
+                raw_text,title,urgency,mission_type,approval_level,selected_next_step,owner_decision,
+                codex_chat_write_status,metadata_json,created_at,updated_at
+                from public.charlie_missions
+                left join lateral (select max(e.created_at) as last_observed_at from public.charlie_mission_events e
+                    where e.mission_id=public.charlie_missions.mission_id and e.event_type='queue_updated'
+                      and e.metadata_json->>'producer'='charlie_ceo_core_pickup_observation_v1'
+                      and e.metadata_json->>'disposition'='conclusive_not_eligible'
+                      and e.metadata_json->>'source_revision'=%(revision)s
+                      and e.metadata_json->'marker'=public.charlie_missions.metadata_json->'ceo_delegation') scan on true
+                where status='new' and jsonb_typeof(metadata_json->'ceo_delegation')='object'
+                  and metadata_json->'ceo_delegation'->>'version'='charlie_ceo_core_delegation_v1'
+                  and metadata_json->'portfolio_classification' is null
+                  and metadata_json->'manager_dependency_intake' is null and """+_not_execution_held_sql()+"""
+                order by scan.last_observed_at asc nulls first,"""+priority+""" desc,created_at,mission_id limit %(limit)s""",
+                {"revision":identity["identity"]["revision"],"limit":cap})
+            rows=cursor.fetchall()
+        return {"success":True,"status":"ceo_core_candidates_observed","missions":[_mission_row(row) for row in rows]},200
+    except Exception as exc:
+        return {"success":False,"status":"ceo_core_candidate_observation_unknown","error_type":type(exc).__name__,
+            "reconciliation_required":True,"missions":[]},503
+
+
+def record_ceo_core_pickup_observation(candidate, *, reason, database_url=None, connect_factory=None):
+    """Record one checked technical observation, without task or authority edits."""
+    try:
+        from modules.charlie.email_store import transaction
+        from scripts.charlie_mission_pickup import _ceo_core_pickup_identity
+        if not re.fullmatch(r"[a-z][a-z0-9_]{0,159}",str(reason)):
+            raise ValueError("ceo_core_candidate_reason_invalid")
+        identity=_ceo_core_pickup_identity()
+        if identity.get("allowed") is not True:raise ValueError("ceo_core_candidate_generation_unavailable")
+        marker=(candidate.get("metadata") or {}).get("ceo_delegation")
+        if not isinstance(marker,dict) or marker.get("version")!="charlie_ceo_core_delegation_v1":
+            raise ValueError("ceo_core_candidate_family_invalid")
+        with transaction(database_url=database_url,connect_factory=connect_factory) as cursor:
+            cursor.execute("select status,metadata_json,clock_timestamp() from public.charlie_missions where mission_id=%s for update",(candidate["mission_id"],))
+            row=cursor.fetchone()
+            if not row or row[0]!="new" or row[1]!=candidate.get("metadata") or _ceo_core_pickup_identity()!=identity:
+                raise ValueError("ceo_core_candidate_source_changed")
+            _insert_event(cursor,candidate["mission_id"],"queue_updated","Technical scoped-pickup observation only; no task or authority change.",
+                {"producer":"charlie_ceo_core_pickup_observation_v1","mission_id":candidate["mission_id"],
+                 "marker":marker,"source_revision":identity["identity"]["revision"],"core_identity":identity["identity"],
+                 "observed_at":_iso(row[2]),"disposition":"conclusive_not_eligible","reason":reason})
+        return {"success":True,"status":"ceo_core_candidate_observation_recorded"},200
+    except Exception as exc:
+        return {"success":False,"status":"ceo_core_candidate_observation_unknown","error_type":type(exc).__name__,
+            "reconciliation_required":True,"retry_permitted":False},503

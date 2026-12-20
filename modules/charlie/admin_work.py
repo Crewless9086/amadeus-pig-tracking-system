@@ -41,6 +41,16 @@ def validate_admin_task(value, binding_id):
             "resource_id", "effect", "arguments"}
     if not isinstance(value, dict) or set(value) != keys:
         raise ValueError("admin_task_shape_invalid")
+    if value.get("type") == "core_engineering_task":
+        from modules.charlie.executive_store import _ceo_core_arguments, _CEO_CORE_RESOURCE
+        if (value["version"] != "charlie_admin_task_v1" or value["capability"] != "core_engineering_task"
+                or value["binding_id"] != binding_id or value["resource_id"] != _CEO_CORE_RESOURCE
+                or value["effect"] != "engineering_prepare"
+                or any(not isinstance(value[k], str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", value[k])
+                       for k in ("binding_id", "policy_id", "goal_id"))):
+            raise ValueError("core_task_scope_invalid")
+        _ceo_core_arguments(value["arguments"])
+        return json.loads(json.dumps(value, sort_keys=True, allow_nan=False))
     if (value["version"] != "charlie_admin_task_v1"
             or value["type"] != ADMIN_TASK_CAPABILITY
             or value["capability"] != ADMIN_TASK_CAPABILITY
@@ -79,7 +89,14 @@ def create_work_item(binding_id, source_message_id, title, *, details="", assign
             task = validate_admin_task(task_descriptor, binding_id)
         except ValueError as exc:
             return {"success": False, "status": str(exc)}, 400
-        assigned_agent = ADMIN_TASK_AGENT
+        assigned_agent = "core" if task["type"] == "core_engineering_task" else ADMIN_TASK_AGENT
+        if assigned_agent == "core":
+            from modules.charlie.executive_store import prepare_ceo_core_task_descriptor
+            qualified = prepare_ceo_core_task_descriptor(binding_id, source_message_id,
+                arguments=task["arguments"], goal_id=task["goal_id"], database_url=database_url,
+                connect_factory=connect_factory)
+            if qualified.get("allowed") is not True or qualified.get("task_descriptor") != task:
+                return {"success": False, "status": "core_task_source_and_policy_required"}, 403
         evidence = {"admin_task": task, "admin_task_sha256": admin_task_sha256(task),
                     "business_completed": False, "write_authority": False}
     work_item_id = stable_id("AWI", source_message_id)
@@ -119,15 +136,26 @@ def create_work_item(binding_id, source_message_id, title, *, details="", assign
     if task_descriptor is not None and (item.get("evidence") or {}).get("admin_task") != task:
         return {"success": False, "status": "work_item_task_replay_conflict"}, 409
     item["created"] = created
+    if created and task_descriptor is not None:
+        try:
+            from modules.charlie.executive_store import request_ceo_wake
+            request_ceo_wake(binding_id, reason="source_changed", database_url=database_url,
+                             connect_factory=connect_factory)
+        except Exception:
+            pass  # The committed canonical task remains; the 15-minute sweep recovers.
     return {"success": True, "status": "work_item_created" if created else "work_item_already_recorded",
             "work_item": item}, 201 if created else 200
 
 
 @contextmanager
-def _work_read_cursor(database_url, connect_factory, read_bounded):
+def _work_read_cursor(database_url, connect_factory, read_bounded, transaction_managed=False, managed_scope=None):
+    if (type(transaction_managed) is not bool or (transaction_managed and not read_bounded)
+            or (not transaction_managed and managed_scope is not None)):
+        raise ValueError("admin_managed_read_scope_invalid")
     if read_bounded:
         from modules.charlie.email_store import transaction
-        with transaction(database_url=database_url, connect_factory=connect_factory, read_only=True) as cursor:
+        with transaction(database_url=database_url, connect_factory=connect_factory, read_only=True,
+                         transaction_managed=transaction_managed, managed_scope=managed_scope) as cursor:
             yield cursor
     else:
         with _connect(_database_url(database_url), connect_factory) as connection:
@@ -136,7 +164,7 @@ def _work_read_cursor(database_url, connect_factory, read_bounded):
 
 
 def list_work_items(binding_id, *, include_closed=False, limit=20, database_url=None, connect_factory=None,
-                    read_bounded=False):
+                    read_bounded=False, transaction_managed=False, managed_scope=None):
     binding_id = str(binding_id or "").strip()
     if not binding_id:
         return {"success": False, "status": "owner_binding_required", "items": []}, 400
@@ -144,7 +172,7 @@ def list_work_items(binding_id, *, include_closed=False, limit=20, database_url=
         return {"success": False, "status": "admin_read_bounds_invalid", "items": []}, 400
     limit = max(1, min(int(limit or 20), 100))
     try:
-        with _work_read_cursor(database_url, connect_factory, read_bounded) as cursor:
+        with _work_read_cursor(database_url, connect_factory, read_bounded, transaction_managed, managed_scope) as cursor:
                 cursor.execute("""
                     select work_item_id,binding_id,title,details,status,assigned_agent,next_action,due_at,created_at,updated_at,worker_result,evidence,worker_run_id
                     from public.charlie_admin_work_items
@@ -252,13 +280,14 @@ def record_worker_result(binding_id, work_item_id, *, agent_id, result, verified
             "work_item": item}, 200
 
 
-def get_work_item(binding_id, work_item_id, *, database_url=None, connect_factory=None, read_bounded=False):
+def get_work_item(binding_id, work_item_id, *, database_url=None, connect_factory=None, read_bounded=False,
+                  transaction_managed=False, managed_scope=None):
     if not binding_id or not WORK_ID.fullmatch(str(work_item_id or "")):
         return {"success": False, "status": "exact_work_item_id_required"}, 400
     if type(read_bounded) is not bool:
         return {"success": False, "status": "admin_read_bounds_invalid"}, 400
     try:
-        with _work_read_cursor(database_url, connect_factory, read_bounded) as cursor:
+        with _work_read_cursor(database_url, connect_factory, read_bounded, transaction_managed, managed_scope) as cursor:
                 cursor.execute(f"select {ITEM_COLUMNS} from public.charlie_admin_work_items "
                                "where binding_id=%(binding)s and work_item_id=%(id)s",
                                {"binding": binding_id, "id": work_item_id})
@@ -597,3 +626,159 @@ def _summary(items, *, include_closed=False):
         return "You have no CHARLIE work items recorded." if include_closed else "You have no open CHARLIE work items recorded."
     lines = [f"{item['work_item_id']} | {item['status']} | {item['title']}" for item in items[:20]]
     return ("Retained CHARLIE work:\n" if include_closed else "Open CHARLIE work:\n") + "\n".join(lines)
+
+
+
+def claim_core_worker_run(binding_id, work_item_id, *, worker_lease=None, expected_version="",
+        database_url=None, connect_factory=None):
+    from modules.charlie.executive_store import (_ceo_lease, _ceo_command_guard,
+        authorize_and_record_ceo_core_command)
+    from modules.charlie.email_store import transaction
+    if not _ceo_lease(worker_lease) or worker_lease["binding_id"] != binding_id:
+        return {"success":False,"status":"core_task_current_lease_required"},403
+    try:
+        with transaction(database_url=database_url,connect_factory=connect_factory,read_only=False) as cursor:
+            admitted=authorize_and_record_ceo_core_command(cursor,worker_lease,
+                work_item_id=work_item_id,expected_version=expected_version)
+            if admitted.get("allowed") is not True:
+                unknown = admitted.get("reconciliation_required") is True
+                return {"success":False,"status":admitted.get("status","core_task_denied"),
+                    "reconciliation_required":unknown,"retry_permitted":False,
+                    **({"error_type":admitted["error_type"]} if admitted.get("error_type") else {})},503 if unknown else 403
+            if admitted.get("created") is not True:
+                return {"success":False,"status":"core_task_already_reserved","reconciliation_required":True},409
+            cursor.execute("""update public.charlie_admin_work_items set status='in_progress',
+                worker_run_id=%(command)s,evidence=evidence||%(evidence)s::jsonb,updated_at=clock_timestamp()
+                where binding_id=%(binding)s and work_item_id=%(work)s and status='open'
+                returning work_item_id""",{"binding":binding_id,"work":work_item_id,"command":admitted["command_id"],
+                "evidence":json.dumps({"ceo_core_command_id":admitted["command_id"],
+                    "ceo_core_mission_id":admitted["mission_id"],"ceo_core_mission_binding":admitted["mission_binding"],
+                    "business_completed":False})})
+            if cursor.fetchone()!=(work_item_id,):raise ValueError("core_task_claim_unproven")
+            _ceo_command_guard(cursor,worker_lease)
+        return {"success":True,"status":"core_task_reserved_not_executed",**admitted},200
+    except Exception as exc:
+        return {"success":False,"status":"core_task_claim_unknown","reconciliation_required":True,
+            "retry_permitted":False,"error_type":type(exc).__name__},503
+
+
+def bind_core_worker_mission(binding_id, work_item_id, mission_id, *, worker_lease,
+        command_id, database_url=None, connect_factory=None):
+    from modules.charlie.executive_store import _ceo_command_guard,_ceo_core_task_locked
+    from modules.charlie.email_store import transaction
+    try:
+        with transaction(database_url=database_url,connect_factory=connect_factory,read_only=False) as cursor:
+            _ceo_command_guard(cursor,worker_lease)
+            row,task,digest=_ceo_core_task_locked(cursor,binding_id,work_item_id)
+            evidence=row[11]
+            marker=evidence.get("ceo_core_mission_binding")
+            if (row[12]!=command_id or evidence.get("ceo_core_command_id")!=command_id
+                    or evidence.get("ceo_core_mission_id")!=mission_id or not isinstance(marker,dict)):
+                raise ValueError("core_task_claim_changed")
+            cursor.execute("select payload_json from public.charlie_control_commands where command_id=%(id)s and status='authorized' for update",{"id":command_id})
+            saved=cursor.fetchone()
+            if not saved or not isinstance(saved[0],dict) or saved[0].get("mission_binding")!=marker:
+                raise ValueError("core_task_command_binding_changed")
+            cursor.execute("select pg_advisory_xact_lock(hashtextextended(%(mission_id)s,0))",{"mission_id":mission_id})
+            cursor.execute("select metadata_json from public.charlie_missions where mission_id=%(id)s for update",{"id":mission_id})
+            current=cursor.fetchone()
+            if not current or not isinstance(current[0],dict) or current[0].get("ceo_delegation")!=marker:
+                raise ValueError("core_task_mission_binding_changed")
+            cursor.execute("""update public.charlie_control_commands set mission_id=%(mission)s
+                where command_id=%(command)s and status='authorized'
+                and (mission_id is null or mission_id=%(mission)s)
+                and payload_json->'mission_binding'=%(marker)s::jsonb returning command_id""",
+                {"mission":mission_id,"command":command_id,"marker":json.dumps(marker,allow_nan=False)})
+            if cursor.fetchone()!=(command_id,):raise ValueError("core_task_mission_link_unproven")
+            _ceo_command_guard(cursor,worker_lease)
+        return {"success":True,"status":"core_task_canonical_mission_linked","mission_id":mission_id,"command_id":command_id},200
+    except Exception as exc:
+        return {"success":False,"status":"core_task_binding_unknown","reconciliation_required":True,
+                "retry_permitted":False,"error_type":type(exc).__name__},503
+
+
+def reconcile_core_worker_result(binding_id, work_item_id, *, worker_lease, database_url=None,connect_factory=None):
+    """Consume only existing producer-bound canonical lifecycle evidence."""
+    from modules.charlie.executive_store import (_ceo_command_guard,_ceo_core_task_locked,
+        verify_ceo_core_command_cursor,_ceo_core_retained_progress)
+    from modules.charlie.email_store import transaction
+    try:
+        with transaction(database_url=database_url,connect_factory=connect_factory,read_only=False) as cursor:
+            _ceo_command_guard(cursor,worker_lease)
+            row,task,digest=_ceo_core_task_locked(cursor,binding_id,work_item_id)
+            evidence=row[11];command_id=evidence.get("ceo_core_command_id");mission_id=evidence.get("ceo_core_mission_id")
+            current=verify_ceo_core_command_cursor(cursor,mission_id,command_id,phase="reconcile")
+            if current.get("allowed") is not True:
+                if current.get("reconciliation_required") is True:
+                    return {"success":False,"status":"core_current_authority_unknown","verified_outcome":False,
+                        "reconciliation_required":True,"retry_permitted":False,"mission_id":mission_id,"command_id":command_id},503
+                return {"success":True,"status":"waiting_authority","verified_outcome":False,
+                    "next_action":current.get("status","current_authority_unavailable"),"mission_id":mission_id,
+                    "command_id":command_id},200
+            cursor.execute("select status,metadata_json from public.charlie_missions where mission_id=%(id)s",{"id":mission_id})
+            mission=cursor.fetchone(); metadata=mission[1] if mission and isinstance(mission[1],dict) else {}
+            lifecycle=metadata.get("mission_lifecycle") if isinstance(metadata.get("mission_lifecycle"),dict) else {}
+            complete=(lifecycle.get("handover_status")=="VALID_HANDOVER"
+                and lifecycle.get("lifecycle_state")=="BUSINESS_COMPLETE" and lifecycle.get("business_complete") is True
+                and lifecycle.get("mission_id")==mission_id and lifecycle.get("remaining_acceptance_rows")==[]
+                and lifecycle.get("terminal_can_close_business") is False)
+            if complete:
+                cursor.execute("""select event_id,metadata_json from public.charlie_mission_events
+                    where mission_id=%(mission)s and event_type='outcome_handover_recorded'
+                    and metadata_json->>'handover_id'=%(handover)s order by created_at asc limit 2""",
+                    {"mission":mission_id,"handover":lifecycle.get("handover_id")})
+                proof=cursor.fetchall()
+                if len(proof)!=1 or proof[0][1]!=lifecycle:
+                    return {"success":True,"status":"waiting_canonical_outcome","verified_outcome":False,
+                        "next_action":"producer_bound_outcome_handover_unproven","mission_id":mission_id,"command_id":command_id},200
+                result={"status":"business_complete","mission_id":mission_id,"outcome_evidence_id":proof[0][0],
+                        "handover_digest":lifecycle["handover_digest"]}
+                cursor.execute("""update public.charlie_admin_work_items set status='done',worker_result=%(result)s::jsonb,
+                    evidence=evidence||%(evidence)s::jsonb,next_action='Verified canonical domain outcome closed.',updated_at=clock_timestamp()
+                    where binding_id=%(binding)s and work_item_id=%(work)s and worker_run_id=%(command)s returning work_item_id""",
+                    {"binding":binding_id,"work":work_item_id,"command":command_id,"result":json.dumps(result),
+                     "evidence":json.dumps({"business_completed":True,"outcome_evidence_id":proof[0][0]})})
+                if cursor.fetchone()!=(work_item_id,):raise ValueError("core_outcome_work_commit_unproven")
+                cursor.execute("""update public.charlie_control_commands set status='succeeded',result_json=%(result)s::jsonb,
+                    completed_at=clock_timestamp() where command_id=%(id)s and status in ('authorized','running','succeeded')
+                    returning command_id""",{"id":command_id,"result":json.dumps(result)})
+                if cursor.fetchone()!=(command_id,):raise ValueError("core_outcome_command_commit_unproven")
+                _ceo_command_guard(cursor,worker_lease)
+                return {"success":True,"status":"business_complete","verified_outcome":True,
+                    "mission_id":mission_id,"command_id":command_id,"outcome_evidence_id":proof[0][0],"next_action":""},200
+            hold=lifecycle.get("hold") if isinstance(lifecycle.get("hold"),dict) else {}
+            progress=_ceo_core_retained_progress(metadata,mission_id,command_id) or {}
+            next_action=hold.get("next_safe_action") or progress.get("next_action") or lifecycle.get("next_safe_stage") or "Await governed CORE execution and producer-bound domain verification."
+            cursor.execute("""update public.charlie_admin_work_items set status='waiting_external',
+                next_action=%(next)s,updated_at=clock_timestamp()
+                where binding_id=%(binding)s and work_item_id=%(work)s and worker_run_id=%(command)s
+                and status<>'done' returning work_item_id""", {"binding":binding_id,"work":work_item_id,
+                "command":command_id,"next":str(next_action)[:1000]})
+            if row[4]!="done" and cursor.fetchone()!=(work_item_id,):raise ValueError("core_accountable_wait_commit_unproven")
+            _ceo_command_guard(cursor,worker_lease)
+            return {**progress,"success":True,"status":progress.get("status","waiting_domain_outcome"),"verified_outcome":False,
+                "mission_id":mission_id,"command_id":command_id,"technical_status":mission[0] if mission else "unknown",
+                "next_action":str(next_action)[:1000]},200
+    except Exception as exc:
+        return {"success":False,"status":"core_result_reconciliation_unknown","reconciliation_required":True,
+            "retry_permitted":False,"error_type":type(exc).__name__},503
+
+
+
+def mark_core_worker_queued(binding_id, work_item_id, mission_id, *, worker_lease, command_id,
+        database_url=None, connect_factory=None):
+    from modules.charlie.email_store import transaction
+    from modules.charlie.executive_store import _ceo_command_guard,verify_ceo_core_command_cursor
+    with transaction(database_url=database_url,connect_factory=connect_factory,read_only=False) as cursor:
+        _ceo_command_guard(cursor,worker_lease)
+        verified=verify_ceo_core_command_cursor(cursor,mission_id,command_id,phase="dispatch")
+        if verified.get("allowed") is not True:raise ValueError("core_queue_authority_unproven")
+        cursor.execute("select status from public.charlie_missions where mission_id=%(id)s",{"id":mission_id})
+        if cursor.fetchone() not in (("new",),("in_progress",),("pr_ready",),("release_approved",),("merged",),("deployed",),("done",)):
+            raise ValueError("core_queue_transition_unproven")
+        cursor.execute("""update public.charlie_admin_work_items
+            set evidence=evidence||'{"ceo_core_dispatch_linked":true}'::jsonb,updated_at=clock_timestamp()
+            where binding_id=%(binding)s and work_item_id=%(work)s and worker_run_id=%(command)s
+            returning work_item_id""",{"binding":binding_id,"work":work_item_id,"command":command_id})
+        if cursor.fetchone()!=(work_item_id,):raise ValueError("core_queue_link_commit_unproven")
+        _ceo_command_guard(cursor,worker_lease)

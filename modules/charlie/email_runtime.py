@@ -92,6 +92,22 @@ def reconcile_email(*, environ=None, http_open=None, db=None):
                 store.hold_thread(binding, lease, thread_id, exc.code, **db)
                 held.append({"thread_id": thread_id, "reason": exc.code})
         final_coverage = store.finish_cycle(binding, lease, **db)
+        # The cycle and its source/coverage changes have committed. A wake is
+        # coordination only; failure never replays mail or changes its result.
+        if source.get("CHARLIE_CEO_WORKER_ENABLED") == "1":
+            wake_unconfirmed = False
+            try:
+                from modules.charlie.executive_store import request_ceo_wake
+                wake, wake_status = request_ceo_wake(binding, reason="source_changed", **db)
+                wake_unconfirmed = wake_status >= 400 or wake.get("success") is not True
+            except Exception:
+                wake_unconfirmed = True
+            if wake_unconfirmed:
+                try:
+                    logging.getLogger(__name__).warning("charlie_ceo_email_wake_unconfirmed")
+                except Exception:
+                    # Even a failed optional log handler cannot undo known mail custody.
+                    pass
         return {"success": True, "status": "email_cycle_retained", "assessed": assessed,
             "held": held, "coverage": final_coverage, "mailbox_write_count": 0}
     except Exception as exc:

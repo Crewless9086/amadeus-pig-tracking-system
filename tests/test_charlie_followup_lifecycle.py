@@ -104,6 +104,7 @@ class RuntimeStore:
         self.messages = []
         self.intents = []
         self.tools = []
+        self.qualifications = []
     def record_message(self, thread, role, content, **kwargs):
         message = {"message_id": "MSG-" + str(len(self.messages)), "role": role, "content": content}
         self.messages.append(message)
@@ -116,6 +117,12 @@ class RuntimeStore:
     def record_tool_execution(self, *args, **kwargs):
         self.tools.append((args, kwargs))
         return {"success": True}, 201
+    def qualify_private_scheduled_read(self, binding, descriptor, source_message_id, *, goal_id=None):
+        self.qualifications.append((binding, copy.deepcopy(descriptor), source_message_id, goal_id))
+        allowed = (binding == self.db.binding == "OWNER" and descriptor["binding_id"] == binding
+            and descriptor["capability"] == "read_mission" and descriptor["resource_id"] == "core_mission:MISSION-A"
+            and any(row["message_id"] == source_message_id and row["role"] == "owner" for row in self.messages))
+        return {"allowed": allowed, "binding_id": binding, "goal_id": "GOAL-A", "policy_id": "POLICY-A", "scope_hash": "a"*64}, 200 if allowed else 403
     def update_thread_context(self, *args, **kwargs):
         with patch.object(store, "_connect", self.db.connect):
             return store.update_thread_context(*args, database_url="synthetic-only", **kwargs)
@@ -123,11 +130,11 @@ class RuntimeStore:
 class FollowupLifecycleTests(unittest.TestCase):
     def sender(self, chat, text, **kwargs):
         return {"success": True, "status": "synthetic_sent"}, 200
-    def handle(self, text, fixture, intents, tool=None):
+    def handle(self, text, fixture, intents, tool=None, *, environ=None):
         def classify(value, context, **kwargs):
             return copy.deepcopy(intents[value])
         with patch.object(runtime, "plan_owner_intent", classify), patch.object(executive, "execute_private_tool", tool or (lambda *a, **k: ({"success": True, "summary": "Synthetic read"}, 200))):
-            return runtime._handle_message({"update_id": "UPDATE-A", "message": {"text": text}}, BINDING, fixture, self.sender, {})
+            return runtime._handle_message({"update_id": "UPDATE-A", "message": {"text": text}}, BINDING, fixture, self.sender, {} if environ is None else environ)
     def due(self, db, tool=None):
         def read(kind, args, context=None):
             self.assertEqual(db.open, 0, "No DB transaction during source/model read")
@@ -164,9 +171,13 @@ class FollowupLifecycleTests(unittest.TestCase):
         self.handle("Check A in 20 minutes", fixture, {
             "Check A in 20 minutes": {"type": "schedule_follow_up", "confidence": .99, "args": {"request": "Check A", "delay_minutes": 20}, "explicit_owner_command": True},
             "Check A": {"type": "read_mission", "confidence": .99, "args": {"mission_id": "MISSION-A"}},
-        })
+        }, environ={"CHARLIE_CEO_WORKER_ENABLED": "1"})
         item = db.context["scheduled_reads_v1"][0]
         self.assertEqual(item["binding_id"], "OWNER")
+        self.assertEqual(item["goal_id"], "GOAL-A")
+        self.assertEqual(item["source_message_id"], "MSG-0")
+        self.assertEqual(item["qualified_policy_id"], "POLICY-A")
+        self.assertEqual(len(fixture.qualifications), 1)
         self.assertEqual(item["read_spec"], {"intent_type": "read_mission", "args": {"mission_id": "MISSION-A"}, "subject": {"type": "mission", "mission_id": "MISSION-A"}})
     def test_capacity_refusal_never_promises_or_drops_existing(self):
         items = [scheduled("FOLLOWUP-" + str(i)) for i in range(20)]
@@ -174,7 +185,7 @@ class FollowupLifecycleTests(unittest.TestCase):
         result, _ = self.handle("Check A in 20 minutes", RuntimeStore(db), {
             "Check A in 20 minutes": {"type": "schedule_follow_up", "confidence": .99, "args": {"request": "Check A", "delay_minutes": 20}, "explicit_owner_command": True},
             "Check A": {"type": "read_mission", "confidence": .99, "args": {"mission_id": "MISSION-A"}},
-        })
+        }, environ={"CHARLIE_CEO_WORKER_ENABLED": "1"})
         self.assertNotIn("I will check", result["reply"])
         self.assertEqual(result["action_status_code"], 409)
         self.assertEqual(db.context["scheduled_reads_v1"], items)

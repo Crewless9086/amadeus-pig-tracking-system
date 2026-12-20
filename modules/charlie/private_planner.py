@@ -329,6 +329,8 @@ def _validated_initial_admin_semantics(text, result):
     args = result.get("args") if isinstance(result.get("args"), dict) else {}
     if args.get("worker_type") == "github_pr_scope_read":
         return _validated_typed_pr_semantics(text, result)
+    if args.get("worker_type") == "core_engineering_task":
+        return _validated_typed_core_semantics(text, result)
     if kind == "read_admin_work_items":
         closed = args.get("include_closed", False)
         return _intent(kind, confidence, {"include_closed": closed}) if type(closed) is bool else _admin_clarification()
@@ -426,6 +428,9 @@ def _llm_plan(text, context, policy, *, environ=None, http_open=None):
         "owner_text": text[:3000], "recent_context": recent, "allowed_intents": sorted(ALLOWED_INTENTS),
         "admin_target": _admin_subject(text, context),
         "administrative_output_contract": ADMINISTRATIVE_OUTPUT_CONTRACT,
+        "typed_engineering_contract": {"worker_type": "core_engineering_task", "source": "Natural affirmative owner engineering request; copy exact owner instructions. Backend reloads current canonical goal constraints for paths, acceptance and cost; never invent those facts. An explicit source JSON task remains optional.",
+            "args": {"worker_type": "core_engineering_task", "instructions": "Copy exact owner_text. Backend derives qualified paths/criteria/cost from the current canonical goal. Optional exact source JSON may instead supply arguments with its six typed fields."},
+            "limits": "Engineering preparation only; no merge/deploy/protected authority. Missing source details require a retained commitment or clarification."},
         "email_output_contract": {"intent": "read_email_admin", "args": {},
             "scope": "Read retained Admin findings/coverage/urgent or waiting threads for charlnieuwendyk@gmail.com. Use this for an email brief or inbox status, not generic investigate or PR review.",
             "limits": "No arbitrary mailbox/query, no other account, no send/draft/mark read/archive/delete/labels. Those requests require clarification; do not substitute a read for a requested write."},
@@ -516,3 +521,35 @@ def _farm_domain_question(lower):
     if words & {"sales", "orders", "customer", "marketing", "profit", "revenue"}:
         return False
     return bool(words & farm_terms) and bool(words & question_terms)
+
+
+
+def _validated_typed_core_semantics(text, result):
+    """Natural request semantics plus exact source fields; backend grants no authority here."""
+    args = result.get("args") if isinstance(result.get("args"), dict) else {}
+    confidence = result.get("confidence")
+    if (result.get("type") != "create_admin_work_item" or type(confidence) not in (int, float)
+            or not math.isfinite(confidence) or not .96 <= confidence <= 1 or result.get("risk_flags")
+            or result.get("explicit_owner_command") is not True
+            or result.get("administrative_meaning") != {"speech_act": "request", "polarity": "affirmative", "conditional": False, "desired_state": "create"}
+            or args.get("worker_type") != "core_engineering_task"
+            or not ((set(args) == {"worker_type", "instructions"} and isinstance(args.get("instructions"), str))
+                or (set(args) == {"worker_type", "arguments"} and isinstance(args.get("arguments"), dict)))
+            or _protected_action(text) or _admin_ambiguous(text.rstrip("? "))):
+        return _admin_clarification()
+    if args.get("instructions") == text:
+        direct = re.match(r"^(?:(?:please|asseblief)\s+)?(?:(?:can you|could you|would you|kan jy|sal jy)\s+(?:(?:please|asseblief)\s+)?)?(?:implement|build|create|prepare|run|do|fix|repair|investigate|work|get|maak|bou|herstel|ontwikkel)\b", text.strip(), re.I)
+        if not direct:
+            return _admin_clarification()
+        return _intent("create_admin_work_item", confidence, {"worker_type": "core_engineering_task", "instructions": text, "title": text[:500], "details": text[:4000]}, explicit=True)
+    if "arguments" not in args:
+        return _admin_clarification()
+    try:
+        from modules.charlie.executive_store import _ceo_source_core_arguments
+        source = _ceo_source_core_arguments(text)
+        if source != args["arguments"]:
+            raise ValueError("core_source_fields_required")
+    except (ValueError, KeyError, TypeError):
+        return _admin_clarification()
+    return _intent("create_admin_work_item", confidence, {"worker_type": "core_engineering_task", "arguments": source,
+        "title": str(source.get("title") or "")[:500], "details": text[:4000]}, explicit=True)

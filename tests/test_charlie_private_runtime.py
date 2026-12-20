@@ -28,6 +28,7 @@ class FakeStore:
         self.context = {}
         self.completions = []
         self.claim_lock = Lock()
+        self.qualifications = []
 
     def claim_update(self, update, callback=""):
         with self.claim_lock:
@@ -53,6 +54,15 @@ class FakeStore:
         return {"bundle_id": "BUNDLE-1"}, 201
     def decide_bundle(self, bundle, decision): return {"success": True, "status": decision, "bundle_id": bundle}, 200
     def remember_preference(self, key, value, message, approved=False): return {"success": True, "status": "approved"}, 200
+    def qualify_private_scheduled_read(self, binding, descriptor, source_message_id, *, goal_id=None):
+        # Explicit current-owner qualification fixture, not a production grant.
+        self.qualifications.append((binding, copy.deepcopy(descriptor), source_message_id, goal_id))
+        allowed = (binding == "OWNER" and descriptor["binding_id"] == binding
+            and descriptor["capability"] == "read_core_status"
+            and descriptor["resource_id"] == "core_repository:Crewless9086/amadeus-pig-tracking-system"
+            and any(row["message_id"] == source_message_id and row["role"] == "owner" for row in self.messages))
+        return {"allowed": allowed, "binding_id": binding, "goal_id": "GOAL-A", "policy_id": "POLICY-A", "scope_hash": "a"*64}, 200 if allowed else 403
+
     def update_thread_context(self, thread, context, summary="", append_scheduled_read=None):
         scheduled = copy.deepcopy(self.context.get("scheduled_reads_v1") or [])
         if append_scheduled_read is not None:
@@ -88,7 +98,13 @@ class CharliePrivateRuntimeTests(unittest.TestCase):
         with ThreadPoolExecutor(max_workers=2) as pool:
             results = list(pool.map(lambda _index: handle_private_telegram_webhook(acceptance, HEADERS, environ=ENV, sender=self.sender, store=self.store), range(2)))
         self.assertEqual(sorted(result[0]["status"] for result in results), ["duplicate_update_ignored", "private_charlie_replied"])
-        tool.assert_called_once_with("read_mission", {"mission_id": mission_id})
+        tool.assert_called_once()
+        self.assertEqual(tool.call_args.args[:2], ("read_mission", {"mission_id": mission_id}))
+        context = tool.call_args.args[2]
+        self.assertEqual(context["binding_id"], "OWNER")
+        self.assertEqual(context["source_message_id"], "MSG-0")
+        self.assertEqual(context["intent_id"], "INTENT-1")
+        self.assertEqual(context["subject"], {"type": "mission", "mission_id": mission_id})
         self.assertEqual(len(self.sent), 1)
         self.assertEqual(len(self.store.intents), 1)
 
@@ -192,7 +208,7 @@ class CharliePrivateRuntimeTests(unittest.TestCase):
 
     @patch("modules.charlie.private_executive.execute_private_tool")
     def test_core_question_runs_evidence_plan_and_persists_goal(self, execute):
-        execute.side_effect = lambda intent_type, _args: {
+        execute.side_effect = lambda intent_type, _args, context=None: {
             "read_core_status": ({"success": True, "summary": "CORE has one active mission.", "active_missions": [{"mission_id": "M-12345678", "title": "Runtime v2"}]}, 200),
             "read_blocked": ({"success": True, "missions": []}, 200),
             "read_decisions": ({"success": True, "items": []}, 200),
@@ -201,16 +217,30 @@ class CharliePrivateRuntimeTests(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertIn("one active mission", result["reply"])
         self.assertEqual(execute.call_count, 2)
+        for call in execute.call_args_list:
+            self.assertEqual(call.args[2]["binding_id"], "OWNER")
+            self.assertEqual(call.args[2]["source_message_id"], "MSG-0")
         self.assertEqual(self.store.context["active_subject"]["mission_id"], "M-12345678")
 
     def test_follow_up_is_persisted_without_business_action(self):
-        result, code = handle_private_telegram_webhook(payload("8", "Check CORE status in 20 minutes"), HEADERS, environ=ENV, sender=self.sender, store=self.store)
+        disabled = FakeStore()
+        refused, _ = handle_private_telegram_webhook(payload("8-off", "Check CORE status in 20 minutes"), HEADERS, environ=ENV, sender=self.sender, store=disabled)
+        self.assertNotIn("I will check", refused["reply"])
+        self.assertEqual(disabled.qualifications, [])
+        self.assertNotIn("scheduled_reads_v1", disabled.context)
+        result, code = handle_private_telegram_webhook(payload("8", "Check CORE status in 20 minutes"), HEADERS,
+            environ={**ENV, "CHARLIE_CEO_WORKER_ENABLED": "1"}, sender=self.sender, store=self.store)
         self.assertEqual(code, 200)
         self.assertIn("20 minute", result["reply"])
         self.assertEqual(self.store.context["stage"], "monitoring")
         self.assertEqual(self.store.context["scheduled_reads_v1"][0]["status"], "pending")
         self.assertEqual(self.store.context["scheduled_reads_v1"][0]["read_spec"]["intent_type"], "read_core_status")
         self.assertEqual(self.store.context["scheduled_reads_v1"][0]["binding_id"], "OWNER")
+        scheduled = self.store.context["scheduled_reads_v1"][0]
+        self.assertEqual(scheduled["goal_id"], "GOAL-A")
+        self.assertEqual(scheduled["source_message_id"], "MSG-0")
+        self.assertEqual(scheduled["qualified_policy_id"], "POLICY-A")
+        self.assertEqual(len(self.store.qualifications), 1)
 
 
 if __name__ == "__main__":

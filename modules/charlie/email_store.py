@@ -34,13 +34,56 @@ def _connection_target(database_url):
 
 
 @contextmanager
-def transaction(*, database_url=None, connect_factory=None, read_only=False, repeatable_read=False):
+def transaction(*, database_url=None, connect_factory=None, read_only=False, repeatable_read=False,
+                transaction_managed=False, managed_scope=None):
     """Client-bounded first SQL, then effective transaction-local minima.
 
     Supabase's transaction pooler can ignore startup options. Every connection
     establishes and verifies these bounds inside its own transaction instead.
     No session-wide/default configuration changes, no network work under locks.
     """
+    if type(transaction_managed) is not bool or (not transaction_managed and managed_scope is not None):
+        raise GmailError("gmail_managed_scope_invalid")
+    if transaction_managed:
+        # Explicit source-owned borrowing. This branch performs no acquisition,
+        # SET, timer or finalization; the existing outer utility owns all of it.
+        keys = {"connection", "cursor", "backend_pid", "target", "effective_caps_ms", "guard"}
+        if (read_only is not True or type(repeatable_read) is not bool
+                or not isinstance(managed_scope, dict) or set(managed_scope) != keys
+                or not callable(connect_factory) or not callable(managed_scope.get("guard"))):
+            raise GmailError("gmail_managed_scope_invalid")
+        connection, cursor = managed_scope["connection"], managed_scope["cursor"]
+        target, caps, pid = managed_scope["target"], managed_scope["effective_caps_ms"], managed_scope["backend_pid"]
+        if (connection is None or cursor is None or getattr(cursor, "connection", None) is not connection
+                or getattr(connect_factory, "owned_connection", None) is not connection
+                or getattr(connect_factory, "nonfinalizing", None) is not True
+                or type(pid) is not int or pid < 1
+                or not isinstance(target, dict) or set(target) != {"host", "dbname", "port", "user"}
+                or any(not isinstance(target.get(key), str) or not target[key] for key in ("host", "dbname", "user"))
+                or type(target.get("port")) is not int or not 1 <= target["port"] <= 65535
+                or not isinstance(caps, (tuple, list)) or len(caps) != 3
+                or any(type(value) not in (int, float) or not 0 < value <= maximum for value, maximum in zip(caps, (3000, 1000, 10000)))):
+            raise GmailError("gmail_managed_scope_invalid")
+        if (getattr(connection, "autocommit", None) is not False or getattr(connection, "closed", True)
+                or connection.info.host != target["host"] or connection.info.dbname != target["dbname"]
+                or connection.info.port != target["port"] or connection.info.user != target["user"]):
+            raise GmailError("gmail_managed_connection_mismatch")
+        params = connection.info.get_parameters()
+        if (not connection.pgconn.ssl_in_use or params.get("sslmode") != "verify-full"
+                or params.get("sslrootcert") != str(DATABASE_CA) or managed_scope["guard"]() is not True):
+            raise GmailError("gmail_managed_connection_mismatch")
+        cursor.execute("""select pg_backend_pid(),current_setting('transaction_read_only'),
+            current_setting('transaction_isolation'),
+            extract(epoch from current_setting('statement_timeout')::interval)*1000,
+            extract(epoch from current_setting('lock_timeout')::interval)*1000,
+            extract(epoch from current_setting('idle_in_transaction_session_timeout')::interval)*1000""")
+        actual = cursor.fetchone()
+        if (not isinstance(actual, (tuple, list)) or len(actual) != 6 or actual[0] != pid
+                or actual[1:3] != ("on", "repeatable read") and list(actual[1:3]) != ["on", "repeatable read"]
+                or any(type(value) is bool or not 0 < float(value) <= maximum for value, maximum in zip(actual[3:], caps))):
+            raise GmailError("gmail_managed_bounds_mismatch")
+        yield cursor
+        return
     if type(repeatable_read) is not bool:
         raise GmailError("gmail_database_repeatable_read_invalid")
     target, fields, disposable = _connection_target(database_url)

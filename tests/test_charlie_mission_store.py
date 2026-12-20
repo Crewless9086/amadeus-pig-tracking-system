@@ -1,5 +1,6 @@
 import json
 import unittest
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
@@ -32,6 +33,25 @@ from modules.charlie.mission_store import (
 from modules.charlie import vault_store
 
 
+def _canonical_mission_read_row(metadata, status="new"):
+    if not isinstance(metadata, dict):
+        raise ValueError("explicit_fixture_metadata_required")
+    now = datetime(2026, 12, 20, tzinfo=timezone.utc)
+    return ("MISSION-1", status, "telegram", "12345", "67890", "Fixture mission", "Fixture mission",
+        "P1", "feature build", "LEVEL 3", "", "", "not_written", metadata, now, now)
+
+
+@contextmanager
+def _classification_transaction(*, read_only=False, repeatable_read=False, database_url=None, connect_factory=None):
+    # Model only the explicit RO/RR utility boundary. Production classification
+    # and same-cursor verification stay real; typed RW authority is not faked.
+    if read_only is not True or repeatable_read is not True or not callable(connect_factory):
+        raise AssertionError("unexpected_typed_or_unbounded_fixture_transaction")
+    with connect_factory(database_url) as connection:
+        with connection.cursor() as cursor:
+            yield cursor
+
+
 class FakeConnection:
     def __init__(self, rows=None):
         self.cursor_instance = FakeCursor(rows or [])
@@ -51,6 +71,7 @@ class FakeCursor:
         self.rows = rows
         self.executed = []
         self.inserted_metadata = None
+        self.classification_metadata = rows[0][0] if len(rows) == 1 and len(rows[0]) == 1 and isinstance(rows[0][0], dict) else None
 
     def __enter__(self):
         return self
@@ -75,7 +96,16 @@ class FakeCursor:
             return [(self.inserted_metadata,)]
         return list(self.rows)
 
+    def _classification_query(self):
+        query = " ".join(self.executed[-1][0].split()).lower() if self.executed else ""
+        return query in {
+            "select coalesce(metadata_json,'{}'::jsonb) from public.charlie_missions where mission_id=%s",
+            "select metadata_json from public.charlie_missions where mission_id=%s",
+        }
+
     def fetchone(self):
+        if self._classification_query():
+            return (self.classification_metadata,) if isinstance(self.classification_metadata, dict) else None
         return self.rows[0] if self.rows else ("inserted",)
 
 
@@ -121,8 +151,11 @@ class FinalizationCursor(FakeCursor):
     def __init__(self, metadata):
         super().__init__([])
         self.metadata = metadata
+        self.classification_metadata = metadata
 
     def fetchone(self):
+        if self._classification_query():
+            return super().fetchone()
         return ("in_progress", self.metadata)
 
     def fetchall(self):
@@ -149,6 +182,11 @@ def _bound_artifact(agent, summary="pass", revision=None, fingerprint="candidate
 
 
 class CharlieMissionStoreTests(unittest.TestCase):
+    def setUp(self):
+        classification = patch("modules.charlie.email_store.transaction", _classification_transaction)
+        classification.start()
+        self.addCleanup(classification.stop)
+
     def test_mission_control_snapshot_uses_canonical_current_portfolio_projection(self):
         connection = FakeConnection([])
 
@@ -239,9 +277,11 @@ class CharlieMissionStoreTests(unittest.TestCase):
 
         self.assertEqual(status_code, 200)
         self.assertEqual(result["mission_status"], "pr_ready")
-        update_sql = cursor.executed[1][0]
+        update_sql, update_values = next((sql, values) for sql, values in cursor.executed if "set status = 'pr_ready'" in sql)
         self.assertIn("set status = 'pr_ready'", update_sql)
-        self.assertEqual(cursor.executed[1][1]["review_packet"].find('"review_generation": "EXEC-1:abc123"') >= 0, True)
+        self.assertEqual(update_values["review_packet"].find('"review_generation": "EXEC-1:abc123"') >= 0, True)
+        self.assertIn("coalesce(metadata_json,'{}'::jsonb)", cursor.executed[0][0])
+        self.assertIn("select metadata_json", cursor.executed[1][0])
         self.assertTrue(any("atomic_finalisation" in str(params) for _, params in cursor.executed))
 
     def test_atomic_finalizer_refuses_failing_evidence_before_db_write(self):
@@ -373,7 +413,10 @@ class CharlieMissionStoreTests(unittest.TestCase):
         )
         self.assertEqual(status_code, 200)
         self.assertEqual(result["status"], "final_artifact_already_consumed")
-        self.assertEqual(len(connection.cursor_instance.executed), 1)
+        statements = connection.cursor_instance.executed
+        self.assertEqual(len(statements), 3)  # Two classification reads, then the original locked read.
+        self.assertTrue(all(sql.lstrip().lower().startswith("select") for sql, _ in statements))
+        self.assertIn("coalesce(metadata_json,'{}'::jsonb)", statements[0][0])
 
     def test_final_artifact_reconciles_when_stage_already_advanced(self):
         metadata = {
@@ -561,6 +604,19 @@ class CharlieMissionStoreTests(unittest.TestCase):
         r2, _ = consume_final_agent_artifact("MISSION-1", "builder", "EXEC-4", 3, a2, "3" * 64, database_url="postgres://unit-test", connect_factory=lambda _: second)
         self.assertNotEqual(r1["claim"]["identity"], r2["claim"]["identity"])
         self.assertIn("2" * 40, r2["claim"]["identity"])
+
+    def test_unknown_or_typed_classification_is_never_assumed_legacy(self):
+        for metadata in (None, {"ceo_delegation": None}):
+            with self.subTest(metadata=metadata):
+                connection = FakeConnection()
+                connection.cursor_instance.classification_metadata = metadata
+                result, status_code = consume_final_agent_artifact(
+                    "MISSION-1", "builder", "EXEC-CLASSIFY", 1, _bound_artifact("builder"), "5" * 64,
+                    database_url="postgres://unit-test", connect_factory=lambda _: connection)
+                self.assertEqual(status_code, 503)
+                self.assertFalse(result["success"])
+                self.assertFalse(any("update public.charlie_missions" in sql.lower() or "insert into" in sql.lower()
+                    for sql, _ in connection.cursor_instance.executed))
 
     def test_database_failure_cannot_transition_workflow(self):
         def broken_connect(_):
@@ -1239,6 +1295,8 @@ class CharlieMissionStoreTests(unittest.TestCase):
 
     def test_update_mission_status_records_event(self):
         connection = FakeConnection([("MISSION-1",)])
+        read_connection = FakeConnection([_canonical_mission_read_row({})])
+        connections = iter((read_connection, connection))
 
         result, status_code = update_mission_status(
             "MISSION-1",
@@ -1246,10 +1304,12 @@ class CharlieMissionStoreTests(unittest.TestCase):
             owner_decision="Owner approved.",
             event_type="approval_decision",
             database_url="postgres://unit-test",
-            connect_factory=lambda _: connection,
+            connect_factory=lambda _: next(connections),
         )
 
         self.assertEqual(status_code, 200)
+        self.assertEqual(len(read_connection.cursor_instance.executed), 1)
+        self.assertIn("select mission_id, status, source", read_connection.cursor_instance.executed[0][0])
         self.assertTrue(result["success"])
         self.assertEqual(result["mission_status"], "approved")
         self.assertEqual(len(connection.cursor_instance.executed), 2)
@@ -1280,6 +1340,8 @@ class CharlieMissionStoreTests(unittest.TestCase):
 
     def test_update_mission_status_can_update_approval_level(self):
         connection = FakeConnection([("MISSION-1",)])
+        read_connection = FakeConnection([_canonical_mission_read_row({})])
+        connections = iter((read_connection, connection))
 
         result, status_code = update_mission_status(
             "MISSION-1",
@@ -1288,10 +1350,12 @@ class CharlieMissionStoreTests(unittest.TestCase):
             approval_level="level3",
             event_type="approval_decision",
             database_url="postgres://unit-test",
-            connect_factory=lambda _: connection,
+            connect_factory=lambda _: next(connections),
         )
 
         self.assertEqual(status_code, 200)
+        self.assertEqual(len(read_connection.cursor_instance.executed), 1)
+        self.assertIn("select mission_id, status, source", read_connection.cursor_instance.executed[0][0])
         self.assertTrue(result["success"])
         self.assertEqual(result["approval_level"], "LEVEL 3")
         update_sql, update_params = connection.cursor_instance.executed[0]

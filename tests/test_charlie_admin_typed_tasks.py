@@ -164,17 +164,20 @@ class TypedAdminTests(unittest.TestCase):
             result = synthetic_result()
             self.assertEqual(request["known_context"], result["review_target"])
             return result, 200
-        with patch.object(executive_store, "authorize_and_record_ceo_admin_command", self.authorize, create=True), \
+        with patch.object(tools, "get_work_item", return_value=({"success": True, "work_item": work._item(self.cursor.row)}, 200)) as current_read, \
+             patch.object(executive_store, "authorize_and_record_ceo_admin_command", self.authorize, create=True), \
              patch.object(executive_store, "verify_ceo_admin_command", return_value={"allowed": True}, create=True), \
              patch.object(tools, "claim_typed_worker_run", claim), \
              patch.object(tools, "record_typed_worker_result", finish), \
              patch.object(tools, "delegate_to_agent", side_effect=delegate) as agent:
             result, code = tools.execute_admin_task(BINDING, AWI,
-                worker_lease=LEASE, expected_version=version, guard=SyntheticGuard())
+                worker_lease=LEASE, expected_version=version, guard=SyntheticGuard(), **self.db)
         self.assertEqual(code, 200)
         self.assertEqual(result["work_item"]["status"], "done")
         self.assertFalse(result["business_completed"])
         agent.assert_called_once()
+
+        current_read.assert_called_once_with(BINDING, AWI, read_bounded=True, **self.db)
 
     def test_denial_duplicate_version_and_descriptor_mutation_do_not_claim(self):
         for gate in ({"allowed": False}, {"allowed": True, "created": False}):

@@ -11,17 +11,24 @@ from modules.sales.beacon_campaign import (
 )
 
 
-def beacon_workforce_scorecard(limit=500):
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        media_future = pool.submit(list_beacon_media_assets, limit=limit)
-        manual_future = pool.submit(list_beacon_manual_post_evidence, limit=limit)
-        performance_future = pool.submit(list_beacon_campaign_performance_events, limit=limit)
-        execution_future = pool.submit(list_beacon_facebook_post_execution_events, limit=limit)
-        media_result, media_status = media_future.result()
-        manual_result, manual_status = manual_future.result()
-        performance_result, performance_status = performance_future.result()
-        execution_result, execution_status = execution_future.result()
-
+def beacon_workforce_scorecard(limit=500, database_url=None, connect_factory=None):
+    if connect_factory is not None:
+        # One parent-owned transaction/cursor at a time; no borrowed fan-out.
+        options = {"limit": limit, "database_url": database_url, "connect_factory": connect_factory}
+        media_result, media_status = list_beacon_media_assets(**options)
+        manual_result, manual_status = list_beacon_manual_post_evidence(**options)
+        performance_result, performance_status = list_beacon_campaign_performance_events(**options)
+        execution_result, execution_status = list_beacon_facebook_post_execution_events(**options)
+    else:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            media_future = pool.submit(list_beacon_media_assets, limit=limit)
+            manual_future = pool.submit(list_beacon_manual_post_evidence, limit=limit)
+            performance_future = pool.submit(list_beacon_campaign_performance_events, limit=limit)
+            execution_future = pool.submit(list_beacon_facebook_post_execution_events, limit=limit)
+            media_result, media_status = media_future.result()
+            manual_result, manual_status = manual_future.result()
+            performance_result, performance_status = performance_future.result()
+            execution_result, execution_status = execution_future.result()
     assets = media_result.get("assets", []) if media_status < 400 else []
     manual_posts = manual_result.get("manual_post_events", []) if manual_status < 400 else []
     performance = performance_result.get("performance_events", []) if performance_status < 400 else []

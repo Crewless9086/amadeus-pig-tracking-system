@@ -60,6 +60,9 @@ TOOL_FOR_INTENT = {
 
 
 def execute_private_tool(intent_type, args, runtime_context=None):
+    if (isinstance(runtime_context, dict) and "ceo_worker_lease" in runtime_context
+            and str(intent_type).startswith("read_")):
+        return _execute_ceo_bounded_read(intent_type, args or {}, runtime_context)
     tool = TOOL_FOR_INTENT.get(intent_type)
     if not tool:
         return {"success": False, "status": "tool_not_available", "summary": "That action is not available through CHARLIE yet."}, 400
@@ -113,6 +116,19 @@ def _admin_work(tool, args, runtime_context=None):
             or not context["ceo_worker_lease"].get("lease_id")):
         return {"success": False, "status": "admin_read_current_owner_guard_required"}, 403
     if tool == "admin_work_create":
+        if str(args.get("worker_type") or "") == "core_engineering_task":
+            from modules.charlie.executive_store import prepare_ceo_core_task_descriptor
+            prepared = prepare_ceo_core_task_descriptor(binding_id, context.get("source_message_id"),
+                arguments=args.get("arguments"),title=args.get("title"),instructions=args.get("instructions"))
+            if prepared.get("allowed") is not True:
+                return {"success": False, "status": prepared.get("status", "core_task_policy_required"),
+                    "summary": "The exact retained engineering specification and current policy must be qualified."}, 403
+            result, status = create_work_item(binding_id, context.get("source_message_id"),
+                prepared["task_descriptor"]["arguments"]["title"], details=args.get("details"), task_descriptor=prepared["task_descriptor"],
+                next_action="Await policy-bound governed CORE preparation and verified domain outcome.")
+            if result.get("success"):
+                result["summary"] = "The typed CORE engineering responsibility is retained; execution and its domain outcome remain unverified."
+            return result, status
         if args.get("worker_type") == ADMIN_TASK_CAPABILITY:
             try:
                 from modules.charlie.executive_store import prepare_ceo_admin_task_descriptor
@@ -243,6 +259,77 @@ def execute_admin_task(binding_id, work_item_id, *, worker_lease=None, expected_
             return {"success": False, "status": "admin_task_current_guard_required"}, 403
     except Exception:
         return {"success": False, "status": "admin_task_current_guard_required"}, 403
+    current, loaded_status = get_work_item(binding_id, work_item_id, database_url=database_url,
+                                         connect_factory=connect_factory, read_bounded=True)
+    if loaded_status >= 400:
+        return current, loaded_status
+    item = current.get("work_item") or {}
+    descriptor = (item.get("evidence") or {}).get("admin_task")
+    if isinstance(descriptor, dict) and descriptor.get("type") == "core_engineering_task":
+        from modules.charlie.admin_work import claim_core_worker_run, bind_core_worker_mission
+        from modules.charlie.executive_store import verify_ceo_core_mission, ceo_core_mission_operation
+        if (item.get("evidence") or {}).get("ceo_core_command_id"):
+            try:
+                from modules.charlie.email_store import transaction
+                from modules.charlie.executive_store import resume_ceo_core_dispatch
+                with transaction(database_url=database_url, connect_factory=connect_factory, read_only=False) as cursor:
+                    claimed = resume_ceo_core_dispatch(cursor, worker_lease, work_item_id)
+                claim_status = 200
+            except Exception as exc:
+                return {"success": False, "status": "core_saved_dispatch_reconciliation_unknown",
+                    "reconciliation_required": True, "retry_permitted": False, "error_type": type(exc).__name__}, 503
+        else:
+            claimed, claim_status = claim_core_worker_run(binding_id, work_item_id,
+                worker_lease=worker_lease, expected_version=expected_version,
+                database_url=database_url, connect_factory=connect_factory)
+        if claim_status >= 400:
+            return claimed, claim_status
+        try:
+            if guard() is not True or guard.remaining_seconds() < 30:
+                raise ValueError("core_dispatch_deadline_reconciliation_required")
+            args = claimed["task"]["arguments"]
+            mission = {"mission_id": claimed["mission_id"], "status": "new", "title": args["title"],
+                "raw_text": args["instructions"], "mission_type": "engineering preparation", "approval_level": "LEVEL 3",
+                "metadata": {"ceo_delegation": claimed["mission_binding"], "owner_work": True,
+                    "created_from": "charlie_ceo_typed_delegation", "execution_scope": {
+                        "repository": args["repository"], "allowed_paths": args["requested_paths"],
+                        "forbidden_actions": ["merge", "deploy", "production_write", "permission_change", "payment"]},
+                    "acceptance_criteria": args["acceptance_criteria"], "model_cost_limit": args["model_cost_limit"]}}
+            stored, store_status = ceo_core_mission_operation(worker_lease,operation="record",mission=mission,
+                database_url=database_url,connect_factory=connect_factory)
+            if store_status >= 400:
+                return {"success": False, "status": "core_mission_intake_held", "next_action": stored.get("status"),
+                    "mission_id": claimed["mission_id"], "command_id": claimed["command_id"],
+                    "reconciliation_required": store_status >= 500, "retry_permitted": False}, store_status
+            bound, bind_status = bind_core_worker_mission(binding_id, work_item_id, claimed["mission_id"],
+                worker_lease=worker_lease, command_id=claimed["command_id"],
+                database_url=database_url, connect_factory=connect_factory)
+            if bind_status >= 400:
+                return bound, bind_status
+            loaded, code = ceo_core_mission_operation(worker_lease,operation="get",mission_id=claimed["mission_id"],
+                database_url=database_url,connect_factory=connect_factory)
+            canonical = loaded.get("mission") if isinstance(loaded, dict) else None
+            if code >= 400 or not isinstance(canonical, dict):
+                raise ValueError("core_canonical_mission_reload_unknown")
+            current_authority = verify_ceo_core_mission(canonical, phase="dispatch",database_url=database_url,
+                                                       connect_factory=connect_factory)
+            if current_authority.get("allowed") is not True:
+                unknown=current_authority.get("reconciliation_required") is True
+                return {"success": False, "status": "core_mission_authority_unknown" if unknown else "core_mission_waiting_authority",
+                    "mission_id": claimed["mission_id"],"next_action": current_authority.get("status"),
+                    "command_id": claimed["command_id"],"reconciliation_required":unknown,"retry_permitted":False},503 if unknown else 403
+            if guard() is not True:
+                raise RuntimeError("core_dispatch_guard_unknown")
+            from modules.charlie.admin_work import mark_core_worker_queued
+            mark_core_worker_queued(binding_id, work_item_id, claimed["mission_id"],worker_lease=worker_lease,
+                command_id=claimed["command_id"],database_url=database_url,connect_factory=connect_factory)
+            return {"success": True, "status": "core_mission_ready_for_scoped_pickup", "mission_id": claimed["mission_id"],
+                "command_id": claimed["command_id"], "business_completed": False,
+                "next_action": "Await source-qualified scoped-new CORE pickup, priced model reservation and canonical domain outcome."}, 200
+        except Exception as exc:
+            return {"success": False, "status": "core_dispatch_unknown", "reconciliation_required": True,
+                "retry_permitted": False, "mission_id": claimed["mission_id"], "command_id": claimed["command_id"],
+                "error_type": type(exc).__name__}, 503
     claimed, status = claim_typed_worker_run(binding_id, work_item_id,
         worker_lease=worker_lease, expected_version=expected_version,
         database_url=database_url, connect_factory=connect_factory)
@@ -730,3 +817,264 @@ def _send_back_mission(args):
         "target_stage": stage,
         "verified": verified,
     }, final_code
+
+
+
+
+
+
+def _ceo_read_settings(cursor):
+    cursor.execute("""select pg_backend_pid(),current_setting('transaction_read_only'),current_setting('transaction_isolation'),
+        extract(epoch from current_setting('statement_timeout')::interval)*1000,
+        extract(epoch from current_setting('lock_timeout')::interval)*1000,
+        extract(epoch from current_setting('idle_in_transaction_session_timeout')::interval)*1000""")
+    row = cursor.fetchone()
+    if (not isinstance(row, (tuple, list)) or len(row) != 6 or type(row[0]) is not int or row[0] < 1
+            or list(row[1:3]) != ["on", "repeatable read"]
+            or any(type(value) is bool or not 0 < float(value) <= maximum for value, maximum in zip(row[3:], (3000, 1000, 10000)))):
+        raise ValueError("ceo_read_actual_bounds_required")
+    return (row[0], row[1], row[2], *(float(value) for value in row[3:]))
+
+
+def _execute_ceo_bounded_read(intent_type, args, context):
+    """One fixed read on the existing strict utility; caller owns its deadline and disposal."""
+    from contextlib import contextmanager
+    from threading import Event, Timer
+    import math
+    import json
+    import hashlib
+    from modules.charlie.private_executive import build_schedulable_read
+    lease, guard = context.get("ceo_worker_lease"), context.get("ceo_read_guard")
+    db = context.get("ceo_read_db")
+    scope = context.get("ceo_read_scope")
+    if (context.get("model_calls_forbidden") is not True or not isinstance(lease, dict)
+            or lease.get("binding_id") != context.get("binding_id") or not lease.get("lease_id")
+            or context.get("ceo_read_capability") != intent_type
+            or not callable(guard) or not callable(getattr(guard, "remaining_seconds", None))
+            or not isinstance(db, dict) or set(db) - {"database_url", "connect_factory"}
+            or not isinstance(scope, dict)
+            or not isinstance(context.get("ceo_read_command_id"), str)
+            or not isinstance(context.get("ceo_read_subject_sha256"), str)):
+        return {"success": False, "status": "ceo_read_current_scope_required"}, 403
+    try:
+        descriptor = build_schedulable_read(context.get("owner_question") or "Read the exact retained source",
+            {"type": intent_type, "args": args, "risk_flags": []},
+            {"open_context": {"active_subject": context.get("subject") or {}}}, binding_id=context["binding_id"])
+        scope_hash = hashlib.sha256(json.dumps(scope, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode()).hexdigest()
+        if (descriptor["resource_id"] != context.get("ceo_read_resource") or scope_hash != lease.get("policy_scope_sha256")
+                or intent_type not in scope.get("allowed_capabilities", []) or descriptor["resource_id"] not in scope.get("allowed_resource_ids", [])):
+            raise ValueError("ceo_read_resource_changed")
+        if intent_type == "read_business_status":
+            for child in ("read_core_status", "read_sam_status", "read_beacon_status", "read_orders_status", "read_farm_status"):
+                required = build_schedulable_read("Read the approved canonical source", {"type": child, "args": {}, "risk_flags": []}, {}, binding_id=context["binding_id"])
+                if child not in scope.get("allowed_capabilities", []) or required["resource_id"] not in scope.get("allowed_resource_ids", []):
+                    raise ValueError("ceo_business_domain_scope_unavailable")
+        remaining = guard.remaining_seconds()
+        if type(remaining) not in (int, float) or not math.isfinite(remaining) or remaining < 12 or guard() is not True:
+            raise ValueError("ceo_read_guard_denied")
+        seconds = min(20.0, max(1.0, guard.remaining_seconds() - 10.0))
+    except (ValueError, KeyError, TypeError):
+        return {"success": False, "status": "ceo_read_scope_or_freshness_not_qualified"}, 403
+    expired = Event()
+    holder = {"connection": None, "overflow": False}
+    def cancel():
+        expired.set()
+        connection = holder["connection"]
+        if connection is not None:
+            try:
+                connection.cancel_safe(timeout=1)
+            except Exception:
+                pass
+            finally:
+                connection.close()
+    timer = Timer(seconds, cancel)
+    timer.daemon = True
+    timer.start()  # Covers acquisition/bootstrap too; that utility retains its own3s limits.
+    result, status, failure, before = None, 503, None, None
+    try:
+        from modules.charlie.email_store import transaction
+        from modules.charlie.mission_store import _connect as canonical_connect
+        from modules.oom_sakkie.bounded_postgres_read import connect_bounded_postgres
+        import psycopg
+        def acquire_exact(approved_uri):
+            # Keep the canonical native acquisition unchanged, including stricter
+            # role/default settings; the existing utility contributes wall time.
+            def native(target, **_unused_startup_options):
+                return canonical_connect(target, db.get("connect_factory"))
+            value = connect_bounded_postgres(database_url=approved_uri, connect=native,
+                connect_deadline_seconds=3)
+            if type(value) is not psycopg.Connection:
+                value.close()
+                raise ValueError("ceo_read_acquisition_context_unqualified")
+            return value
+        with transaction(database_url=db.get("database_url"), connect_factory=acquire_exact,
+                         read_only=True, repeatable_read=True) as cursor:
+            connection = cursor.connection
+            holder["connection"] = connection
+            if expired.is_set() or guard() is not True:
+                raise TimeoutError("ceo_read_owned_deadline_expired")
+            before = _ceo_read_settings(cursor)
+            counter = [0]
+            def active():
+                return (not expired.is_set() and not holder["overflow"] and not connection.closed and guard() is True)
+            @contextmanager
+            def borrowed(_unused):
+                if not active():
+                    raise ValueError("ceo_read_borrowed_scope_lost")
+                yield connection  # Never enter/finalize the parent connection.
+            def cursor_name():
+                counter[0] += 1
+                return "ceo_read_" + str(before[0]) + "_" + str(counter[0])
+            borrowed.transaction_managed = True
+            borrowed.owned_connection = connection
+            borrowed.nonfinalizing = True
+            borrowed.ceo_max_rows = 1000
+            borrowed.ceo_cursor_name = cursor_name
+            borrowed.ceo_overflow = lambda: holder.update(overflow=True)
+            borrowed.ceo_overflowed = lambda: holder["overflow"]
+            target = {"host": connection.info.host, "dbname": connection.info.dbname,
+                "port": connection.info.port, "user": connection.info.user}
+            managed = {"connection": connection, "cursor": cursor, "backend_pid": before[0],
+                "target": target, "effective_caps_ms": before[3:], "guard": active}
+            result, status = _ceo_canonical_read(intent_type, args, context, cursor, borrowed, managed)
+            if holder["overflow"]:
+                raise ValueError("ceo_read_row_scope_exceeded")
+            if expired.is_set() or guard() is not True:
+                raise TimeoutError("ceo_read_owned_deadline_expired")
+            if (not isinstance(result, dict) or status >= 400 or result.get("success") is not True
+                    or result.get("reconciliation_required") is True):
+                raise ValueError("ceo_read_canonical_source_unavailable")
+            after = _ceo_read_settings(cursor)
+            if before[:3] != after[:3] or any(value > original for value, original in zip(after[3:], before[3:])):
+                raise ValueError("ceo_read_effective_bounds_changed")
+    except Exception as exc:
+        failure = exc
+    finally:
+        timer.cancel()
+        timer.join(timeout=2)
+        connection = holder["connection"]
+        try:
+            if connection is not None and not connection.closed:
+                connection.close()
+            if connection is not None and not connection.closed:
+                raise RuntimeError("ceo_read_connection_cleanup_unproven")
+        except Exception as exc:
+            failure = exc
+        if timer.is_alive():
+            failure = RuntimeError("ceo_read_cleanup_uncertain")
+    if failure is not None or expired.is_set():
+        known_coverage_hold = (isinstance(failure, ValueError) and str(failure) == "ceo_read_row_scope_exceeded"
+            and not expired.is_set() and not timer.is_alive())
+        return {"success": False, "status": "ceo_read_coverage_held" if known_coverage_hold else "ceo_read_transport_unknown",
+            "summary": "The declared source scope exceeds this bounded read." if known_coverage_hold else "I could not verify this source safely in the current bounded cycle.",
+            "coverage_complete": False, "reconciliation_required": not known_coverage_hold,
+            "retry_permitted": False, "error_type": type(failure).__name__ if failure else "TimeoutError",
+            "acquisition_custody": "existing_bounded_utility_owns_late_connections", "acquisition_worker_reaped": None}, 409 if known_coverage_hold else 503
+    return {**result, "model_calls": 0, "ceo_read_transport": {"readonly": True, "isolation": "repeatable read",
+        "backend_pid": before[0], "effective_caps_ms": list(before[3:]), "owned_deadline_seconds": seconds,
+        "connection_closed": True, "timer_joined": True, "acquisition_custody": "existing_bounded_utility",
+        "acquisition_worker_reaped": None, "native_verified_by_this_result": False}}, status
+
+
+def _ceo_canonical_read(intent, args, context, cursor, borrowed, managed):
+    """Closed existing-source dispatch. No model, Sheets, local runner or provider history."""
+    options = {"database_url": "ceo-existing-owned-read", "connect_factory": borrowed}
+    if intent == "read_email_admin":
+        from modules.charlie.email_store import email_brief
+        value = email_brief(context["binding_id"], transaction_managed=True, managed_scope=managed, **options)
+        return value, 200 if value.get("success") else 503
+    if intent == "read_admin_work_items":
+        value, code = list_work_items(context["binding_id"], include_closed=args.get("include_closed", False),
+            read_bounded=True, transaction_managed=True, managed_scope=managed, **options)
+        return value, code
+    if intent == "read_admin_work_item":
+        return get_work_item(context["binding_id"], args["work_item_id"], read_bounded=True,
+            transaction_managed=True, managed_scope=managed, **options)
+    if intent == "read_mission":
+        value, code = get_mission(args["mission_id"], **options)
+        mission = value.get("mission") or {}
+        return {**value, "summary": str(mission.get("title") or args["mission_id"]) + ": " + str(mission.get("status") or "unavailable")}, code
+    if intent in {"read_queue", "read_blocked"}:
+        value, code = list_missions(status="blocked" if intent == "read_blocked" else "owner_queue", limit=20, compact=False, **options)
+        return {**value, "summary": "Canonical " + ("blocked work" if intent == "read_blocked" else "owner queue") + ": " + str(len(value.get("missions") or [])) + " retained mission(s)."}, code
+    if intent in {"read_core_status", "read_workforce"}:
+        value, code = mission_status_summary(**options)
+        counts = value.get("counts") or {}
+        return {**value, "summary": "CORE canonical state: " + ", ".join(str(key) + " " + str(number) for key, number in sorted(counts.items())) + ". Local runner heartbeat is not observed from this hosted read.",
+            "runner_observed": False}, code
+    if intent == "read_analyst":
+        value, code = analyst_scorecard(limit=25, **options)
+        card = value.get("scorecard") or {}
+        complete = card.get("observation_source_status") == "ok"
+        return {**value, "success": value.get("success") is True and complete,
+            "summary": "ANALYST recent canonical proposals: " + str(card.get("proposals_total", 0)) + "; observation coverage " + str(card.get("observation_source_status", "unknown")) + "."}, code if complete else 503
+    if intent == "read_decisions":
+        value, code = list_owner_approval_inbox(limit_per_status=10, **options)
+        sources = value.get("source_statuses") or {}
+        complete = value.get("configured") is True and bool(sources) and all(type(status) is int and status < 400 for status in sources.values())
+        return {**value, "success": value.get("success") is True and complete,
+            "summary": "Owner decisions: " + str(value.get("pending_count", 0)) + " in the verified retained source scope." if complete else "Owner-decision source coverage is incomplete; no clear-work claim is made."}, code if complete else 503
+    if intent == "read_trust":
+        value, code = list_capability_trust(limit=100, **options)
+        return {**value, "summary": "Canonical capability trust: " + str(len(value.get("capabilities") or [])) + " retained capability record(s)."}, code
+    if intent == "read_sam_status":
+        value, code = live_stock_learning_scorecard(limit=500, **options)
+        return {**value, "summary": "SAM canonical learning review (latest bounded event window).", "coverage_window": "latest500_retained_events"}, code
+    if intent == "read_beacon_status":
+        value = beacon_workforce_scorecard(limit=100, **options)
+        code = 200 if value.get("success") is True else 503
+        return {**value, "summary": "Beacon canonical readiness: " + str((value.get("scorecard") or {}).get("progress_percent", 0)) + "% across the bounded retained evidence window."}, code
+    if intent in {"read_orders_status", "read_order"}:
+        from modules.orders import order_supabase_read
+        if intent == "read_orders_status":
+            rows = order_supabase_read.list_orders(connect_factory=borrowed)
+            return {"success": True, "status": "canonical_orders_ready", "orders": rows,
+                "summary": "Orders: " + str(len(rows)) + " canonical order(s); no order action taken."}, 200
+        detail = order_supabase_read.get_order_detail(args["order_id"], connect_factory=borrowed)
+        if not detail:
+            return {"success": False, "status": "order_not_found"}, 404
+        return {"success": True, "status": "canonical_order_ready", "order_id": args["order_id"], "detail": detail,
+            "summary": "Order " + args["order_id"] + ": " + str((detail.get("order") or {}).get("order_status") or "state unavailable") + "; no order action taken."}, 200
+    if intent in {"read_farm_status", "read_pig"}:
+        from modules.pig_weights import farm_supabase_read_service
+        if intent == "read_pig":
+            detail = farm_supabase_read_service.get_pig_detail(args["pig_id"], connect_factory=borrowed)
+            return {"success": bool(detail), "status": "canonical_pig_ready" if detail else "pig_not_found", "detail": detail,
+                "summary": "Pig " + args["pig_id"] + ": " + ("canonical profile verified; no farm action taken." if detail else "no matching retained canonical profile.")}, 200 if detail else 404
+        from modules.pig_weights.pig_weights_service import get_pig_allocation_readiness
+        inputs = farm_supabase_read_service._get_allocation_input_rows_queries(connect_factory=borrowed)
+        if getattr(borrowed, "ceo_overflowed", lambda: False)():
+            raise ValueError("ceo_read_row_scope_exceeded")
+        readiness = get_pig_allocation_readiness(canonical_inputs=inputs, allow_sheet_fallback=False)
+        return {"success": readiness.get("success") is True, "status": "canonical_farm_read_ready", "readiness": readiness,
+            "summary": "Farm canonical allocation review: " + str((readiness.get("summary") or {}).get("total", 0)) + " pig(s); no farm or sale action taken."}, 200 if readiness.get("success") is True else 503
+    if intent == "read_sam_conversation":
+        cursor.execute("""select review_event_id,chatwoot_conversation_id,chatwoot_message_id,
+            customer_message_excerpt,sam_reply_excerpt,recommended_action,created_at
+            from public.current_actionable_sam_live_stock_review_events
+            where chatwoot_conversation_id::text=%(conversation)s
+              and exists(select 1 from public.charlie_owner_bindings b where b.binding_id=%(binding)s and b.status='active')
+            order by created_at desc,review_event_id desc limit 13""",
+            {"conversation": args["conversation_id"], "binding": context["binding_id"]})
+        rows = cursor.fetchall()
+        if (len(rows) > 13 or any(not isinstance(row, (tuple, list)) or len(row) != 7
+                or str(row[1]) != args["conversation_id"] for row in rows)):
+            raise ValueError("ceo_retained_conversation_scope_mismatch")
+        more = len(rows) > 12
+        rows = rows[:12]
+        observed = max((row[6] for row in rows if row[6] is not None), default=None)
+        return {"success": True, "status": "sam_retained_conversation_observations", "conversation_id": args["conversation_id"],
+            "source": "canonical_actionable_review_events", "provider_freshness": "UNOBSERVED", "coverage_complete": False,
+            "as_of": observed.isoformat() if hasattr(observed, "isoformat") else str(observed) if observed else None,
+            "more_retained_rows": more, "events": [{"event_id": row[0], "conversation_id": str(row[1]), "provider_message_id": str(row[2]),
+                "customer_excerpt": row[3], "sam_excerpt": row[4], "next_action": row[5], "observed_at": row[6].isoformat() if hasattr(row[6], "isoformat") else str(row[6])} for row in rows],
+            "summary": "SAM conversation " + args["conversation_id"] + ": " + str(len(rows)) + " retained canonical review observation(s), as of " + (observed.isoformat() if hasattr(observed, "isoformat") else str(observed) if observed else "unobserved") + ". Provider freshness is unverified; this is incomplete retained coverage, not a refreshed Chatwoot history."}, 200
+    if intent == "read_business_status":
+        sections = {}
+        for name, child in (("core", "read_core_status"), ("sam", "read_sam_status"), ("beacon", "read_beacon_status"), ("orders", "read_orders_status"), ("farm", "read_farm_status")):
+            sections[name], code = _ceo_canonical_read(child, {}, context, cursor, borrowed, managed)
+            if code >= 400 or sections[name].get("success") is not True:
+                return {"success": False, "status": "business_source_coverage_incomplete", "summary": "A required canonical business source could not be verified."}, 503
+        return {"success": True, "status": "business_canonical_reads_ready", "sections": sections,
+            "summary": "Business canonical sources\n" + "\n".join(name.upper() + ": " + str(value.get("summary") or "unavailable") for name, value in sections.items())}, 200
+    return {"success": False, "status": "ceo_read_capability_not_closed"}, 403

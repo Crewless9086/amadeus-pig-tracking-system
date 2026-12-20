@@ -36,7 +36,7 @@ class Database:
             "scope": {"version": "charlie_ceo_scope_v1", "binding_id": "OWNER",
                       "allowed_capabilities": CAPS[:], "allowed_resource_ids": RESOURCES[:], "allowed_goal_ids": ["GOAL-A"]}}
         self.context = {"scheduled_reads_v1": copy.deepcopy(items or []), "pending_follow_ups": [], "unrelated": "preserve"}
-        self.goals = [("GOAL-A", "Approved goal", "active", 100)]
+        self.goals = [("GOAL-A", "Approved goal", "active", 100, "Verify a retained read", "administration", ["Retained source was assessed"], ["Read only"])]
         self.commands, self.keys, self.outbox = {}, {}, {}
         self.open = self.locks = 0
         self.queries = []
@@ -46,6 +46,7 @@ class Database:
         self.expire_on_enqueue = False
         self.enqueues = 0
         self.source_calls = []
+        self.source_contexts = []
     def connect(self, *args, **kwargs): return Connection(self)
     def current(self): return not self.revoked and self.now < self.deadline and self.now < self.lease_until
 
@@ -73,7 +74,7 @@ class Cursor:
         values = values or {}; query = " ".join(query.split()).lower(); self.db.queries.append(query)
         if query.startswith("select t.thread_id,b.telegram_chat_id"):
             assert values["binding"] == "OWNER" and "limit 2" in query
-            self.rows = [("THREAD", "10", copy.deepcopy(self.db.context["scheduled_reads_v1"]), copy.deepcopy(self.db.context["pending_follow_ups"]), self.db.now)]
+            self.rows = [("THREAD", "10", copy.deepcopy(self.db.context["scheduled_reads_v1"]), copy.deepcopy(self.db.context["pending_follow_ups"]), self.db.now, copy.deepcopy(self.db.context))]
         elif query.startswith("select goal_id,title,status,priority"):
             assert "goal_id=any" in query and "limit 101" in query
             self.rows = [row for row in self.db.goals if row[0] in values["goals"] and row[2] == "active"]
@@ -167,10 +168,29 @@ class HostedWorkTests(unittest.TestCase):
             self.assertEqual((db.open, db.locks), (0, 0), "No transaction/lock across source work")
             self.assertEqual(context["binding_id"], "OWNER")
             db.source_calls.append((kind, copy.deepcopy(args)))
+            db.source_contexts.append(dict(context))
             if on_tool: on_tool(kind, args, db)
             return {"success": True, "summary": "Fresh retained read-only findings; coverage remains incomplete."}, 200
-        with patch.object(package, "executive_store", store, create=True), patch.object(work, "_ceo_connection", lambda _db: db.connect()), patch.object(executive, "execute_private_tool", tool), patch.object(executive, "budgeted_urlopen", side_effect=AssertionError("No hosted model calls")), patch.object(executive, "private_policy", side_effect=AssertionError("No autonomous model/env policy lookup")):
-            return work.run_ceo_work(db.lease, copy.deepcopy(db.contract if contract is None else contract), guard=guard, sweep_due=sweep_due, db={"database_url": "synthetic-only"})
+        def portfolio_fixture(_store, lease, policy, snapshot, current_guard, db_args):
+            # This file owns followup/cadence transactions. Portfolio dispatch is
+            # independently exercised by test_charlie_ceo_executive_loop.
+            # Its bounded fixture reports incomplete coverage, never a business outcome.
+            portfolio = executive.reconcile_ceo_portfolio(snapshot["goals"], snapshot["commitments"], [],
+                observed_at=snapshot["observed_at"].isoformat(), scope_complete=False)
+            portfolio.update(policy_id=policy["policy_id"], scope_sha256=policy["scope_sha256"],
+                goal_source_sha256=snapshot["goal_source_sha256"])
+            snapshot["portfolio"] = portfolio
+            return portfolio, {"success": True, "counts": {}, "private_read_count": 0}
+        with patch.object(package, "executive_store", store, create=True), patch.object(work, "_ceo_connection", lambda _db: db.connect()), patch.object(work, "_ceo_reconcile_portfolio", portfolio_fixture), patch.object(executive, "execute_private_tool", tool), patch.object(executive, "budgeted_urlopen", side_effect=AssertionError("No hosted model calls")), patch.object(executive, "private_policy", side_effect=AssertionError("No autonomous model/env policy lookup")):
+            result = work.run_ceo_work(db.lease, copy.deepcopy(db.contract if contract is None else contract), guard=guard, sweep_due=sweep_due, db={"database_url": "synthetic-only"})
+        # Check required ownership outside product exception handling.
+        for context in db.source_contexts:
+            self.assertEqual(context["binding_id"], "OWNER")
+            self.assertEqual(context["ceo_worker_lease"], db.lease)
+            self.assertEqual(context["ceo_read_scope"], db.contract["scope"])
+            self.assertTrue(context["model_calls_forbidden"])
+            self.assertIn(context["ceo_read_command_id"], db.commands)
+        return result
     def test_default_activation_refuses_before_connection(self):
         db = Database(); contract = copy.deepcopy(db.contract); contract["activated_at"] = None
         result = self.run_work(db, contract=contract)
@@ -202,7 +222,7 @@ class HostedWorkTests(unittest.TestCase):
         db=Database(items=[item()]); self.run_work(db); self.run_work(db)
         self.assertEqual(len(db.source_calls),1); self.assertEqual(len(db.outbox),1)
     def test_multi_goal_without_explicit_target_is_held(self):
-        db=Database(items=[item()]); db.contract["scope"]["allowed_goal_ids"].append("GOAL-B"); db.goals.append(("GOAL-B","Other","active",1))
+        db=Database(items=[item()]); db.contract["scope"]["allowed_goal_ids"].append("GOAL-B"); db.goals.append(("GOAL-B","Other","active",1,"Other approved objective","administration",["Other verified result"],[]))
         self.run_work(db); self.assertEqual(db.context["scheduled_reads_v1"][0]["status"],"held"); self.assertEqual(db.source_calls,[])
     def test_explicit_goal_must_be_current_scoped(self):
         db=Database(items=[item(goal="UNAPPROVED")]); self.run_work(db)

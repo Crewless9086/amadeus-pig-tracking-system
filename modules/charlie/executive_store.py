@@ -48,6 +48,10 @@ def upsert_executive_goal(goal, database_url=None, connect_factory=None):
                 row = cursor.fetchone()
     except Exception as exc:
         return {"success": False, "status": "executive_goal_write_failed", "error_type": exc.__class__.__name__}, 503
+    try:
+        _wake_ceo_goal_owners(goal["goal_id"],database_url=database_url,connect_factory=connect_factory)
+    except Exception:
+        pass  # The committed owner goal survives; the fallback sweep recovers.
     return {"success": bool(row), "status": "executive_goal_recorded", "goal_id": row[0] if row else str(goal["goal_id"])}, 200
 
 
@@ -569,7 +573,7 @@ _CEO_WORKER_KEY = "charlie-ceo-v1"
 _CEO_POLICY_CAPABILITY = "charlie.ceo.worker"
 # Closed source types only. Resource/goal ownership comes from the current
 # reviewed owner-bound policy plus canonical records, never source installation.
-_CEO_SUPPORTED_CAPABILITIES = frozenset(("charlie.ceo.worker", "github_pr_scope_read", "read_email_admin", "read_admin_work_items", "read_admin_work_item", "private_ceo_notify"))
+_CEO_SUPPORTED_CAPABILITIES = frozenset(('charlie.ceo.worker', 'github_pr_scope_read', 'core_engineering_task', 'read_email_admin', 'read_admin_work_items', 'read_admin_work_item', 'read_mission', 'read_order', 'read_pig', 'read_sam_conversation', 'read_core_status', 'read_queue', 'read_blocked', 'read_workforce', 'read_analyst', 'read_decisions', 'read_trust', 'read_business_status', 'read_sam_status', 'read_beacon_status', 'read_orders_status', 'read_farm_status', 'private_ceo_notify'))
 _CEO_GITHUB_RESOURCE = "github_repository:Crewless9086/amadeus-pig-tracking-system"
 _CEO_SCOPE_KEYS = frozenset(("version", "binding_id", "allowed_capabilities",
                              "allowed_resource_ids", "allowed_goal_ids"))
@@ -1243,7 +1247,7 @@ def verify_ceo_admin_command(cursor, lease, command_id):
                 "command_id": command_id, "error_type": type(exc).__name__}
 
 
-_CEO_PRIVATE_CAPABILITIES = frozenset(("read_email_admin", "read_admin_work_items", "read_admin_work_item", "private_ceo_notify"))
+_CEO_PRIVATE_CAPABILITIES = frozenset(('read_email_admin', 'read_admin_work_items', 'read_admin_work_item', 'read_mission', 'read_order', 'read_pig', 'read_sam_conversation', 'read_core_status', 'read_queue', 'read_blocked', 'read_workforce', 'read_analyst', 'read_decisions', 'read_trust', 'read_business_status', 'read_sam_status', 'read_beacon_status', 'read_orders_status', 'read_farm_status', 'private_ceo_notify'))
 
 
 def _ceo_private_read_key(lease, capability, resource_id, goal_id, subject_sha256):
@@ -1256,11 +1260,7 @@ def _ceo_private_read_key(lease, capability, resource_id, goal_id, subject_sha25
 def _ceo_private_context(cursor, lease, contract, capability, resource_id, goal_id):
     if capability not in _CEO_PRIVATE_CAPABILITIES or not _ceo_identifier(goal_id):
         raise ValueError("ceo_private_capability_denied")
-    if capability == "read_email_admin":
-        expected = "gmail_mailbox:charlnieuwendyk@gmail.com"
-    elif capability in ("read_admin_work_items", "read_admin_work_item"):
-        expected = "charlie_owner:" + lease["binding_id"]
-    else:
+    if capability == "private_ceo_notify":
         cursor.execute("""select telegram_chat_id from public.charlie_owner_bindings
             where binding_id=%(binding_id)s and status='active' and channel='telegram' for update""",
             {"binding_id": lease["binding_id"]})
@@ -1270,6 +1270,10 @@ def _ceo_private_context(cursor, lease, contract, capability, resource_id, goal_
         if not re.fullmatch(r"-?[1-9][0-9]{0,19}", chat):
             raise ValueError("ceo_private_channel_denied")
         expected = "telegram_private:" + chat
+    elif _ceo_read_resource_matches(capability, resource_id, lease["binding_id"]):
+        expected = resource_id
+    else:
+        raise ValueError("ceo_private_scope_denied")
     scope = contract["scope"]
     if (resource_id != expected or capability not in scope["allowed_capabilities"]
             or resource_id not in scope["allowed_resource_ids"] or goal_id not in scope["allowed_goal_ids"]):
@@ -2098,3 +2102,706 @@ def _private_outbox_known_not_sent(payload,attempt):
         and outcome.get('known_not_sent') is True and outcome.get('uncertain') is False
         and outcome.get('claim_id')==claim['claim_id']
         and type(outcome.get('attempt')) is int and outcome['attempt']==attempt)
+
+# Fixed typed CEO qualification/delegation. Qualification never reserves a command.
+_CEO_CORE_CAPABILITY = "core_engineering_task"
+_CEO_CORE_REPOSITORY = "Crewless9086/amadeus-pig-tracking-system"
+_CEO_CORE_RESOURCE = "core_repository:" + _CEO_CORE_REPOSITORY
+_CEO_CORE_VERSION = "charlie_ceo_core_delegation_v1"
+
+
+def _ceo_read_resource_matches(capability, resource_id, binding_id):
+    import re
+    exact = {
+        "read_email_admin": "gmail_mailbox:charlnieuwendyk@gmail.com",
+        "read_admin_work_items": "charlie_owner:" + str(binding_id),
+        "read_admin_work_item": "charlie_owner:" + str(binding_id),
+        "read_business_status": "business_portfolio:amadeus",
+        "read_sam_status": "sam:live_stock", "read_beacon_status": "beacon:workforce",
+        "read_orders_status": "orders:portfolio", "read_farm_status": "farm:amadeus",
+    }
+    core = {"read_core_status", "read_queue", "read_blocked", "read_workforce",
+            "read_analyst", "read_decisions", "read_trust"}
+    if capability in core:
+        return resource_id == _CEO_CORE_RESOURCE
+    if capability in exact:
+        return resource_id == exact[capability]
+    prefixes = {"read_mission": "core_mission:", "read_order": "order:",
+                "read_pig": "pig:", "read_sam_conversation": "sam_conversation:"}
+    prefix = prefixes.get(capability)
+    return bool(prefix and isinstance(resource_id, str) and resource_id.startswith(prefix)
+        and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:@/-]{0,119}", resource_id[len(prefix):]))
+
+
+def _ceo_core_arguments(arguments):
+    """An exact finite preparation task, never an arbitrary command or grant."""
+    from decimal import Decimal, InvalidOperation
+    from pathlib import PurePosixPath
+    from modules.charlie.delegated_governance import PROTECTED_PATH_MARKERS, PROTECTED_TERMS
+    fields = {"repository", "title", "instructions", "acceptance_criteria", "requested_paths", "model_cost_limit"}
+    if not isinstance(arguments, dict) or set(arguments) != fields or arguments["repository"] != _CEO_CORE_REPOSITORY:
+        raise ValueError("ceo_core_arguments_required")
+    if any(not isinstance(arguments[k], str) or not arguments[k].strip() or len(arguments[k]) > cap
+           for k, cap in (("title", 160), ("instructions", 2500))):
+        raise ValueError("ceo_core_instructions_required")
+    if any(arguments[key] != arguments[key].strip() for key in ("title", "instructions")):
+        raise ValueError("ceo_core_canonical_text_required")
+    for key, cap, length in (("acceptance_criteria", 20, 500), ("requested_paths", 20, 240)):
+        values = arguments[key]
+        if (not isinstance(values, list) or not 1 <= len(values) <= cap
+                or any(not isinstance(v, str) or not v.strip() or len(v) > length for v in values)
+                or len(set(values)) != len(values)):
+            raise ValueError("ceo_core_finite_scope_required")
+    for value in arguments["requested_paths"]:
+        path = PurePosixPath(value)
+        if ("\\" in value or path.is_absolute() or ":" in value or ".." in path.parts
+                or str(path) != value or value in (".", "")
+                or any(marker in value.lower() for marker in PROTECTED_PATH_MARKERS)):
+            raise ValueError("ceo_core_protected_path_requires_owner")
+    text = (arguments["title"] + " " + arguments["instructions"]).lower()
+    if any(term in text for term in PROTECTED_TERMS):
+        raise ValueError("ceo_core_protected_effect_requires_owner")
+    try:
+        limit = Decimal(arguments["model_cost_limit"])
+        if (not isinstance(arguments["model_cost_limit"], str) or not limit.is_finite()
+                or limit < 0 or limit.as_tuple().exponent < -6):
+            raise ValueError("ceo_core_model_cost_required")
+    except (InvalidOperation, TypeError):
+        raise ValueError("ceo_core_model_cost_required") from None
+    return json.loads(json.dumps(arguments, ensure_ascii=False, sort_keys=True, allow_nan=False))
+
+
+def _ceo_source_core_arguments(content):
+    """Only a literal retained owner specification, not planner-produced scope."""
+    if not isinstance(content, str):
+        raise ValueError("ceo_core_exact_owner_spec_required")
+    text = content.strip()
+    if "```" in text:
+        import re
+        fences=list(re.finditer(r"```(?:json)?\s*([\s\S]*?)```",text,re.I))
+        if len(fences)!=1 or text[fences[0].end():].strip():
+            raise ValueError("ceo_core_exact_owner_spec_required")
+        prefix=text[:fences[0].start()].strip().lower()
+        if prefix and (not re.match(r"^(?:(?:please|asseblief)\s+)?(?:(?:can you|could you|would you|kan jy|sal jy)\s+(?:(?:please|asseblief)\s+)?)?(?:implement|build|create|prepare|run|do|fix|repair|investigate|work|get|maak|bou|herstel|ontwikkel)\b",prefix)
+                or re.search(r"\b(not|nie|moenie|cancel|stop|don't)\b|\?",prefix)):
+            raise ValueError("ceo_core_affirmative_owner_spec_required")
+        text=fences[0].group(1).strip()
+    try:
+        value = json.loads(text)
+    except (ValueError, TypeError):
+        raise ValueError("ceo_core_exact_owner_spec_required") from None
+    if not isinstance(value, dict) or set(value) != {"core_engineering_task"}:
+        raise ValueError("ceo_core_exact_owner_spec_required")
+    return _ceo_core_arguments(value["core_engineering_task"])
+
+
+def _ceo_qualification(cursor, binding_id, source_message_id, capability, resource_id, goal_id=None):
+    import re
+    if (not _ceo_identifier(binding_id) or not isinstance(source_message_id, str)
+            or not re.fullmatch(r"MSG-[0-9A-F]{20}", source_message_id)):
+        raise ValueError("ceo_qualification_source_required")
+    cursor.execute("""select m.message_id,m.content from public.charlie_conversation_messages m
+        join public.charlie_conversation_threads t on t.thread_id=m.thread_id
+        join public.charlie_owner_bindings b on b.binding_id=t.binding_id
+        where m.message_id=%(source)s and t.binding_id=%(binding_id)s
+          and m.role='owner' and b.status='active'""",
+        {"source": source_message_id, "binding_id": binding_id})
+    source = cursor.fetchone()
+    if not source or source[0] != source_message_id:
+        raise ValueError("ceo_qualification_owner_source_denied")
+    cursor.execute("""select row_to_json(s), json_build_object(
+        'policy_id',p.policy_id,'capability',p.capability,'scope_json',p.scope_json,
+        'authority_tier',p.authority_tier,'enabled',p.enabled,'expires_at',p.expires_at,
+        'max_actions',p.max_actions,'max_cost',p.max_cost,'rollback_required',p.rollback_required,
+        'deterministic_gate_required',p.deterministic_gate_required), b.status
+        from app_private.charlie_executive_worker_state s
+        join public.charlie_owner_bindings b on b.binding_id=s.binding_id
+        join public.charlie_delegation_policies p on p.policy_id=s.policy_id
+        where s.binding_id=%(binding_id)s and s.worker_key='charlie-ceo-v1'""", {"binding_id": binding_id})
+    row = cursor.fetchone()
+    if not row:
+        raise ValueError("ceo_qualification_policy_unavailable")
+    cursor.execute("select clock_timestamp()")
+    contract = _ceo_policy_contract(row[0], row[1], row[2], binding_id, None, _ceo_time(cursor.fetchone()[0]))
+    scope = contract["scope"]
+    if capability not in scope["allowed_capabilities"] or resource_id not in scope["allowed_resource_ids"]:
+        raise ValueError("ceo_qualification_scope_denied")
+    if goal_id is not None and (not _ceo_identifier(goal_id) or goal_id not in scope["allowed_goal_ids"]):
+        raise ValueError("ceo_qualification_goal_denied")
+    cursor.execute("""select goal_id from public.charlie_executive_goals
+        where goal_id=any(%(goal_ids)s::text[]) and status='active' order by goal_id limit 2""",
+        {"goal_ids": [goal_id] if goal_id is not None else scope["allowed_goal_ids"]})
+    goals = cursor.fetchall()
+    if len(goals) != 1 or (goal_id is not None and goals[0][0] != goal_id):
+        raise ValueError("ceo_qualification_goal_selection_required")
+    return contract, goals[0][0], source[1]
+
+
+def qualify_ceo_scheduled_read(binding_id, *, capability, resource_id, subject_sha256,
+        goal_id=None, source_message_id, database_url=None, connect_factory=None):
+    import re
+    if (not isinstance(subject_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", subject_sha256)
+            or capability not in _CEO_PRIVATE_CAPABILITIES or capability == "private_ceo_notify"
+            or not _ceo_read_resource_matches(capability, resource_id, binding_id)):
+        return {"allowed": False, "status": "ceo_read_qualification_fields_required"}
+    try:
+        with _ceo_bounded_connection(database_url, connect_factory, read_only=True, repeatable_read=True) as connection:
+            with connection.cursor() as cursor:
+                contract, goal, _ = _ceo_qualification(cursor, binding_id, source_message_id, capability, resource_id, goal_id)
+        return {"allowed": True, "status": "ceo_read_qualified_no_command", "binding_id": binding_id,
+            "goal_id": goal, "policy_id": contract["policy_id"], "scope_hash": contract["scope_sha256"],
+            "scope": contract["scope"], "command_reserved": False, "execution_authority": False}
+    except Exception as exc:
+        return {"allowed": False, "status": str(exc) if isinstance(exc, ValueError) else "ceo_qualification_unavailable",
+                "error_type": type(exc).__name__}
+
+
+def prepare_ceo_core_task_descriptor(binding_id=None, source_message_id=None, *, arguments=None,
+        goal_id=None, title=None, instructions=None, database_url=None, connect_factory=None):
+    from decimal import Decimal
+    try:
+        with _ceo_bounded_connection(database_url, connect_factory, read_only=True, repeatable_read=True) as connection:
+            with connection.cursor() as cursor:
+                contract, goal, content = _ceo_qualification(cursor, binding_id, source_message_id,
+                    _CEO_CORE_CAPABILITY, _CEO_CORE_RESOURCE, goal_id)
+                if arguments is None:
+                    cursor.execute("select title,constraints_json from public.charlie_executive_goals where goal_id=%(goal)s and status='active'",{"goal":goal})
+                    row=cursor.fetchone()
+                    if not row:raise ValueError("ceo_core_canonical_scope_facts_required")
+                    rule=_ceo_core_goal_rule(row[1])
+                    proposed={"repository":_CEO_CORE_REPOSITORY,"title":title.strip()[:160] if isinstance(title,str) and title.strip() else str(row[0] or "").strip()[:160],
+                        "instructions":instructions.strip() if isinstance(instructions,str) else content.strip() if instructions is None else instructions,
+                        "requested_paths":rule.get("allowed_paths"),"acceptance_criteria":rule.get("acceptance_criteria"),
+                        "model_cost_limit":rule.get("model_cost_limit")}
+                    args=_ceo_core_arguments(proposed)
+                else:
+                    args=_ceo_core_arguments(arguments)
+                _ceo_core_source_qualifies(cursor,binding_id,source_message_id,content,args,goal,contract["scope"])
+                if Decimal(args["model_cost_limit"]) > Decimal(contract["max_cost"]):
+                    raise ValueError("ceo_core_task_cost_exceeds_policy")
+        task = {"version": "charlie_admin_task_v1", "type": _CEO_CORE_CAPABILITY,
+            "binding_id": binding_id, "policy_id": contract["policy_id"], "goal_id": goal,
+            "capability": _CEO_CORE_CAPABILITY, "resource_id": _CEO_CORE_RESOURCE,
+            "effect": "engineering_prepare", "arguments": args}
+        return {"allowed": True, "status": "ceo_core_descriptor_qualified_no_command",
+            "task_descriptor": task, "scope_hash": contract["scope_sha256"], "execution_authority": False}
+    except Exception as exc:
+        return {"allowed": False, "status": str(exc) if isinstance(exc, ValueError) else "ceo_core_descriptor_unavailable",
+                "error_type": type(exc).__name__}
+
+
+
+def _ceo_core_task_locked(cursor, binding_id, work_item_id, *, expected_version=None):
+    from modules.charlie.admin_work import validate_admin_task, admin_task_sha256, work_version
+    cursor.execute("""select work_item_id,binding_id,title,details,status,assigned_agent,next_action,due_at,
+        created_at,updated_at,worker_result,evidence,worker_run_id,source_message_id
+        from public.charlie_admin_work_items where binding_id=%(binding_id)s
+        and work_item_id=%(work_item_id)s for update""", {"binding_id": binding_id, "work_item_id": work_item_id})
+    row = cursor.fetchone()
+    if not row or row[1] != binding_id or row[5] != "core":
+        raise ValueError("ceo_core_work_not_current")
+    evidence = row[11] if isinstance(row[11], dict) else {}
+    task = validate_admin_task(evidence.get("admin_task"), binding_id)
+    if task["capability"] != _CEO_CORE_CAPABILITY or evidence.get("admin_task_sha256") != admin_task_sha256(task):
+        raise ValueError("ceo_core_descriptor_changed")
+    version = work_version({"work_item_id":row[0], "updated_at":row[9].isoformat() if hasattr(row[9],"isoformat") else row[9],
+                            "status":row[4], "worker_run_id":row[12]})
+    if expected_version is not None and (version != expected_version or row[4] != "open"):
+        raise ValueError("ceo_core_work_version_changed")
+    cursor.execute("""select m.content from public.charlie_conversation_messages m
+        join public.charlie_conversation_threads t on t.thread_id=m.thread_id
+        where m.message_id=%(source)s and m.role='owner' and t.binding_id=%(binding_id)s""",
+        {"source":row[13], "binding_id":binding_id})
+    source = cursor.fetchone()
+    if not source:
+        raise ValueError("ceo_core_owner_source_changed")
+    cursor.execute("select scope_json from public.charlie_delegation_policies where policy_id=%(policy)s and enabled",{"policy":task["policy_id"]})
+    policy=cursor.fetchone()
+    if not policy or not isinstance(policy[0],dict):raise ValueError("ceo_core_current_policy_denied")
+    cursor.execute("select status from public.charlie_executive_goals where goal_id=%(goal)s for update",{"goal":task["goal_id"]})
+    if cursor.fetchone()!=("active",):raise ValueError("ceo_core_goal_not_current")
+    _ceo_core_source_qualifies(cursor,binding_id,row[13],source[0],task["arguments"],task["goal_id"],policy[0])
+    return row, task, admin_task_sha256(task)
+
+
+def authorize_and_record_ceo_core_command(cursor, lease, *, work_item_id, expected_version):
+    """Reserve one durable engineering preparation, in the AWI claim transaction."""
+    from decimal import Decimal
+    import re
+    if (not _ceo_lease(lease) or not _ceo_identifier(work_item_id)
+            or not isinstance(expected_version,str) or not re.fullmatch(r"[A-F0-9]{12}",expected_version)):
+        return {"allowed":False,"status":"ceo_core_claim_fields_required","created":False}
+    attempted = False
+    try:
+        contract = _ceo_command_guard(cursor,lease)
+        row,task,digest = _ceo_core_task_locked(cursor,lease["binding_id"],work_item_id,expected_version=expected_version)
+        if row[12] is not None or row[11].get("ceo_core_command_id") is not None:
+            raise ValueError("ceo_core_existing_durable_command_requires_reconciliation")
+        scope=contract["scope"]
+        if (task["policy_id"]!=contract["policy_id"] or task["capability"] not in scope["allowed_capabilities"]
+                or task["resource_id"] not in scope["allowed_resource_ids"] or task["goal_id"] not in scope["allowed_goal_ids"]
+                or Decimal(task["arguments"]["model_cost_limit"])>Decimal(contract["max_cost"])):
+            raise ValueError("ceo_core_current_policy_denied")
+        cursor.execute("select status from public.charlie_executive_goals where goal_id=%(goal)s for update",{"goal":task["goal_id"]})
+        if cursor.fetchone()!=("active",): raise ValueError("ceo_core_goal_not_current")
+        key=f"ceo-core:{lease['binding_id']}:{work_item_id}:{expected_version}:{digest}"
+        command_id="CMD-"+hashlib.sha256(key.encode()).hexdigest()[:20].upper()
+        mission_id="CEO-CORE-"+hashlib.sha256(key.encode()).hexdigest()[:24].upper()
+        marker={"version":_CEO_CORE_VERSION,"source_kind":"admin_work_item","command_id":command_id,"mission_id":mission_id,
+            "binding_id":lease["binding_id"],"work_item_id":work_item_id,"source_message_id":row[13],
+            "source_version":expected_version,"policy_id":task["policy_id"],"goal_id":task["goal_id"],
+            "capability":_CEO_CORE_CAPABILITY,"resource_id":_CEO_CORE_RESOURCE,"effect":"engineering_prepare",
+            "task_sha256":digest,"scope_hash":contract["scope_sha256"]}
+        payload={"version":"charlie_ceo_core_command_v1","mission_binding":marker,
+                 "task":task,"dispatch_lease":dict(lease),"model_cost_limit":task["arguments"]["model_cost_limit"]}
+        cursor.execute("select command_id,payload_json from public.charlie_control_commands where idempotency_key=%(key)s",{"key":key})
+        old=cursor.fetchone()
+        if old:
+            if old!=(command_id,payload): raise ValueError("ceo_core_command_replay_conflict")
+            return {"allowed":True,"created":False,"status":"duplicate_no_dispatch","command_id":command_id,"mission_id":mission_id}
+        cursor.execute("select count(*) from public.charlie_control_commands where policy_id=%(policy)s",{"policy":contract["policy_id"]})
+        used=cursor.fetchone()[0]
+        if type(used) is not int or (contract["max_actions"] and used>=contract["max_actions"]):
+            raise ValueError("ceo_core_action_limit_held")
+        _ceo_command_guard(cursor,lease)
+        attempted=True
+        cursor.execute("""insert into public.charlie_control_commands
+            (command_id,idempotency_key,mission_id,goal_id,command_type,authority_tier,policy_id,status,payload_json)
+            values(%(id)s,%(key)s,null,%(goal)s,'core_engineering_task',%(tier)s,%(policy)s,'authorized',%(payload)s::jsonb)
+            on conflict(idempotency_key) do nothing returning command_id""",
+            {"id":command_id,"key":key,"goal":task["goal_id"],"tier":contract["authority_tier"],
+             "policy":contract["policy_id"],"payload":json.dumps(payload,allow_nan=False)})
+        if cursor.fetchone()!=(command_id,): raise ValueError("ceo_core_reservation_unproven")
+        _ceo_command_guard(cursor,lease)
+        return {"allowed":True,"created":True,"status":"ceo_core_command_reserved","command_id":command_id,
+            "mission_id":mission_id,"mission_binding":marker,"task":task,"model_cost_limit":payload["model_cost_limit"]}
+    except Exception as exc:
+        if attempted: raise
+        return {"allowed":False,"created":False,"status":str(exc) if isinstance(exc,ValueError) else "ceo_core_reservation_unavailable",
+                "reconciliation_required":not isinstance(exc,ValueError),"retry_permitted":False,"error_type":type(exc).__name__}
+
+
+def verify_ceo_core_command_cursor(cursor, mission_id, command_id, *, phase):
+    """Current durable authority on the caller's SAME bounded transaction.
+
+    Original tick lease is provenance only. Current source, scope, owner and
+    policy plus CORE's own generation/lease remain required at every effect.
+    No request budget, provider permission or supervisor authority is minted.
+    """
+    from decimal import Decimal
+    try:
+        if (phase not in {"dispatch","claim","model_reservation","effect","finalize","reconcile"}
+                or not _ceo_identifier(mission_id) or not _ceo_identifier(command_id)
+                or getattr(getattr(cursor,"connection",None),"autocommit",None) is not False):
+            raise ValueError("ceo_core_current_transaction_required")
+        cursor.execute("""select extract(epoch from current_setting('statement_timeout')::interval)*1000,
+            extract(epoch from current_setting('lock_timeout')::interval)*1000,
+            extract(epoch from current_setting('idle_in_transaction_session_timeout')::interval)*1000""")
+        caps=cursor.fetchone()
+        if (not isinstance(caps,(tuple,list)) or len(caps)!=3 or any(type(v) is bool or not 0<float(v)<=cap
+                for v,cap in zip(caps,(3000,1000,10000)))):
+            raise ValueError("ceo_effective_bounds_required")
+        # Obtain immutable command binding before locks; then re-read under lock.
+        cursor.execute("select payload_json from public.charlie_control_commands where command_id=%(id)s",{"id":command_id})
+        first=cursor.fetchone(); payload=first[0] if first else None
+        if (not isinstance(payload,dict) or set(payload)!={"version","mission_binding","task","dispatch_lease","model_cost_limit"}
+                or payload["version"]!="charlie_ceo_core_command_v1" or not _ceo_lease(payload["dispatch_lease"])):
+            raise ValueError("ceo_core_command_not_bound")
+        marker=payload["mission_binding"]; old=payload["dispatch_lease"]
+        marker_fields={"version","source_kind","command_id","mission_id","binding_id","work_item_id","source_message_id",
+            "source_version","policy_id","goal_id","capability","resource_id","effect","task_sha256","scope_hash"}
+        if (not isinstance(marker,dict) or set(marker)!=marker_fields or marker.get("version")!=_CEO_CORE_VERSION
+                or marker.get("mission_id")!=mission_id or marker.get("command_id")!=command_id
+                or marker.get("binding_id")!=old["binding_id"]):
+            raise ValueError("ceo_core_mission_binding_denied")
+        cursor.execute("""select row_to_json(s),json_build_object(
+            'policy_id',p.policy_id,'capability',p.capability,'scope_json',p.scope_json,
+            'authority_tier',p.authority_tier,'enabled',p.enabled,'expires_at',p.expires_at,
+            'max_actions',p.max_actions,'max_cost',p.max_cost,'rollback_required',p.rollback_required,
+            'deterministic_gate_required',p.deterministic_gate_required),b.status
+            from app_private.charlie_executive_worker_state s
+            join public.charlie_owner_bindings b on b.binding_id=s.binding_id
+            join public.charlie_delegation_policies p on p.policy_id=s.policy_id
+            where s.binding_id=%(binding)s and s.worker_key='charlie-ceo-v1' for update of s,p,b""",{"binding":old["binding_id"]})
+        current=cursor.fetchone()
+        if not current: raise ValueError("ceo_core_policy_unavailable")
+        cursor.execute("select clock_timestamp()")
+        contract=_ceo_policy_contract(current[0],current[1],current[2],old["binding_id"],None,_ceo_time(cursor.fetchone()[0]))
+        state=current[0]
+        if (type(state.get("generation")) is not int or state["generation"]<old["generation"]
+                or state["expected_service_id"]!=old["service_id"] or state["expected_source_revision"]!=old["source_revision"]
+                or contract["scope_sha256"]!=old["policy_scope_sha256"] or marker.get("scope_hash")!=contract["scope_sha256"]):
+            raise ValueError("ceo_core_source_or_scope_changed")
+        kind=marker.get("source_kind")
+        if kind=="executive_goal":
+            task,source_version=_ceo_core_goal_task_locked(cursor,old["binding_id"],marker.get("work_item_id"),contract)
+            digest=hashlib.sha256(json.dumps(task,sort_keys=True,separators=(",",":"),ensure_ascii=False,allow_nan=False).encode()).hexdigest()
+            if (source_version!=marker.get("source_version") or marker.get("source_message_id") is not None):
+                raise ValueError("ceo_core_goal_source_changed")
+            key=f"ceo-core-goal:{old['binding_id']}:{task['goal_id']}:{source_version}:{digest}:{contract['scope_sha256']}"
+        elif kind=="admin_work_item":
+            row,task,digest=_ceo_core_task_locked(cursor,old["binding_id"],marker.get("work_item_id"))
+            allowed_work_states=("in_progress","waiting_external","waiting_owner","done") if phase=="reconcile" else ("in_progress","waiting_external")
+            if (row[12]!=command_id or row[13]!=marker.get("source_message_id") or row[4] not in allowed_work_states):
+                raise ValueError("ceo_core_work_binding_changed")
+            key=f"ceo-core:{old['binding_id']}:{marker['work_item_id']}:{marker['source_version']}:{digest}"
+        else:
+            raise ValueError("ceo_core_source_kind_denied")
+        if (task!=payload["task"] or digest!=marker.get("task_sha256") or task["policy_id"]!=contract["policy_id"]
+                or task["goal_id"]!=marker.get("goal_id") or task["capability"]!=_CEO_CORE_CAPABILITY
+                or task["resource_id"]!=_CEO_CORE_RESOURCE or marker.get("effect")!="engineering_prepare"):
+            raise ValueError("ceo_core_work_binding_changed")
+        if (command_id!="CMD-"+hashlib.sha256(key.encode()).hexdigest()[:20].upper()
+                or mission_id!="CEO-CORE-"+hashlib.sha256(key.encode()).hexdigest()[:24].upper()
+                or marker["policy_id"]!=contract["policy_id"] or marker["capability"]!=_CEO_CORE_CAPABILITY
+                or marker["resource_id"]!=_CEO_CORE_RESOURCE):
+            raise ValueError("ceo_core_command_identity_changed")
+        scope=contract["scope"]
+        if (task["capability"] not in scope["allowed_capabilities"] or task["resource_id"] not in scope["allowed_resource_ids"]
+                or task["goal_id"] not in scope["allowed_goal_ids"]
+                or Decimal(payload["model_cost_limit"])!=Decimal(task["arguments"]["model_cost_limit"])
+                or Decimal(payload["model_cost_limit"])>Decimal(contract["max_cost"])):
+            raise ValueError("ceo_core_policy_denied")
+        cursor.execute("select status from public.charlie_executive_goals where goal_id=%(goal)s for update",{"goal":task["goal_id"]})
+        if cursor.fetchone()!=("active",): raise ValueError("ceo_core_goal_not_current")
+        cursor.execute("select policy_id,status,mission_id,payload_json from public.charlie_control_commands where command_id=%(id)s for update",{"id":command_id})
+        command=cursor.fetchone()
+        allowed_status=("authorized","running","succeeded") if phase=="reconcile" else ("authorized","running")
+        if not command or command[0]!=contract["policy_id"] or command[1] not in allowed_status or command[2]!=mission_id or command[3]!=payload:
+            raise ValueError("ceo_core_command_revoked_or_changed")
+        cursor.execute("select pg_advisory_xact_lock(hashtextextended(%(mission_id)s,0))",{"mission_id":mission_id})
+        cursor.execute("select status,metadata_json,title,raw_text from public.charlie_missions where mission_id=%(id)s for update",{"id":mission_id})
+        mission=cursor.fetchone()
+        if (not mission or not isinstance(mission[1],dict) or mission[1].get("ceo_delegation")!=marker
+                or mission[0] in ("rejected","paused") and phase not in ("reconcile","dispatch")):
+            raise ValueError("ceo_core_canonical_mission_changed")
+        args=task["arguments"]
+        expected_scope={"repository":args["repository"],"allowed_paths":args["requested_paths"],
+            "forbidden_actions":["merge","deploy","production_write","permission_change","payment"]}
+        if (len(mission)!=4 or mission[2]!=args["title"] or mission[3]!=args["instructions"]
+                or mission[1].get("execution_scope")!=expected_scope or mission[1].get("acceptance_criteria")!=args["acceptance_criteria"]):
+            raise ValueError("ceo_core_canonical_task_scope_changed")
+        cursor.execute("select count(*) from public.charlie_control_commands where policy_id=%(policy)s",{"policy":contract["policy_id"]})
+        used=cursor.fetchone()[0]
+        if type(used) is not int or (contract["max_actions"] and used>contract["max_actions"]):
+            raise ValueError("ceo_core_action_limit_changed")
+        return {"allowed":True,"status":"ceo_core_current","command_id":command_id,"mission_id":mission_id,
+            "capability":_CEO_CORE_CAPABILITY,"resource_id":_CEO_CORE_RESOURCE,"policy_id":contract["policy_id"],
+            "model_cost_limit":payload["model_cost_limit"],"scope_hash":contract["scope_sha256"],"task":task,
+            "rollback_required":contract["rollback_required"],"deterministic_gate_required":contract["deterministic_gate_required"],
+            "business_completion_claim":False}
+    except Exception as exc:
+        return {"allowed":False,"status":str(exc) if isinstance(exc,ValueError) else "ceo_core_current_authority_unknown",
+            "command_id":command_id,"mission_id":mission_id,"error_type":type(exc).__name__,"business_completion_claim":False,
+            "reconciliation_required":not isinstance(exc,ValueError),"retry_permitted":False}
+
+
+def verify_ceo_core_mission(mission, *, phase, database_url=None, connect_factory=None):
+    metadata=mission.get("metadata") if isinstance(mission,dict) and isinstance(mission.get("metadata"),dict) else {}
+    if "ceo_delegation" not in metadata:
+        return {"allowed":True,"status":"legacy_untyped","typed":False}
+    marker=metadata["ceo_delegation"]
+    if not isinstance(marker,dict) or marker.get("version")!=_CEO_CORE_VERSION:
+        return {"allowed":False,"status":"ceo_core_family_invalid","typed":True}
+    try:
+        with _ceo_bounded_connection(database_url,connect_factory,read_only=False) as connection:
+            with connection.cursor() as cursor:
+                result=verify_ceo_core_command_cursor(cursor,mission.get("mission_id"),marker.get("command_id"),phase=phase)
+        return {**result,"typed":True}
+    except Exception as exc:
+        return {"allowed":False,"status":"ceo_core_current_authority_unknown","typed":True,"error_type":type(exc).__name__,
+                "reconciliation_required":True,"retry_permitted":False}
+
+
+
+def resume_ceo_core_dispatch(cursor, lease, work_item_id):
+    """Reconcile a committed reservation by exact durable identity; never reissue."""
+    from decimal import Decimal
+    contract=_ceo_command_guard(cursor,lease)
+    row,task,digest=_ceo_core_task_locked(cursor,lease["binding_id"],work_item_id)
+    evidence=row[11]; command_id=evidence.get("ceo_core_command_id")
+    cursor.execute("select policy_id,status,mission_id,payload_json from public.charlie_control_commands where command_id=%(id)s for update",{"id":command_id})
+    saved=cursor.fetchone(); payload=saved[3] if saved else None
+    if (not saved or saved[0]!=contract["policy_id"] or saved[1] not in ("authorized","running")
+            or not isinstance(payload,dict) or payload.get("version")!="charlie_ceo_core_command_v1"
+            or payload.get("task")!=task or not _ceo_lease(payload.get("dispatch_lease"))):
+        raise ValueError("ceo_core_saved_reservation_denied")
+    old=payload["dispatch_lease"]; marker=payload.get("mission_binding")
+    if (not isinstance(marker,dict) or marker!=evidence.get("ceo_core_mission_binding")
+            or marker.get("command_id")!=command_id or marker.get("task_sha256")!=digest
+            or marker.get("source_message_id")!=row[13] or row[12]!=command_id
+            or marker.get("mission_id")!=evidence.get("ceo_core_mission_id")
+            or saved[2] not in (None,marker["mission_id"])
+            or any(old[k]!=lease[k] for k in ("binding_id","service_id","source_revision","policy_scope_sha256"))
+            or task["goal_id"] not in contract["scope"]["allowed_goal_ids"]
+            or task["capability"] not in contract["scope"]["allowed_capabilities"]
+            or task["resource_id"] not in contract["scope"]["allowed_resource_ids"]
+            or Decimal(payload["model_cost_limit"])>Decimal(contract["max_cost"])):
+        raise ValueError("ceo_core_saved_scope_changed")
+    cursor.execute("select status from public.charlie_executive_goals where goal_id=%(goal)s for update",{"goal":task["goal_id"]})
+    if cursor.fetchone()!=("active",):raise ValueError("ceo_core_goal_not_current")
+    _ceo_command_guard(cursor,lease)
+    return {"success":True,"allowed":True,"created":False,"status":"ceo_core_saved_dispatch_reconciled",
+            "command_id":command_id,"mission_id":marker["mission_id"],"mission_binding":marker,"task":task}
+
+
+
+def ceo_core_mission_operation(lease, *, operation, mission=None, mission_id=None,
+        database_url=None, connect_factory=None):
+    """Fixed existing mission APIs on the current strict bounded transaction.
+
+    This is no transport/factory alternative: the existing email_store utility
+    exclusively owns connect/bootstrap/commit/rollback/close; legacy mission
+    helpers only borrow its already-current connection for this one operation.
+    """
+    from contextlib import contextmanager
+    from modules.charlie import mission_store
+    if operation not in ("record","get"):
+        raise ValueError("ceo_core_fixed_mission_operation_required")
+    with _ceo_bounded_connection(database_url,connect_factory,read_only=False) as connection:
+        with connection.cursor() as cursor:
+            _ceo_command_guard(cursor,lease)
+            @contextmanager
+            def borrowed(_unused):
+                yield connection
+            kwargs={"database_url":"ceo-existing-bounded-connection","connect_factory":borrowed}
+            if operation=="record":
+                if not isinstance(mission,dict) or not isinstance(mission.get("metadata"),dict):
+                    raise ValueError("ceo_core_fixed_mission_required")
+                marker=mission["metadata"].get("ceo_delegation")
+                if (not isinstance(marker,dict) or marker.get("version")!=_CEO_CORE_VERSION
+                        or marker.get("binding_id")!=lease["binding_id"]):
+                    raise ValueError("ceo_core_fixed_mission_required")
+                saved=(reserve_ceo_goal_delegation(cursor,lease,marker.get("work_item_id"))
+                    if marker.get("source_kind")=="executive_goal" else resume_ceo_core_dispatch(cursor,lease,marker.get("work_item_id")))
+                args=saved["task"]["arguments"]
+                if (marker!=saved["mission_binding"] or mission.get("mission_id")!=saved["mission_id"]
+                        or mission.get("status")!="new" or mission.get("title")!=args["title"]
+                        or mission.get("raw_text")!=args["instructions"]
+                        or mission["metadata"].get("acceptance_criteria")!=args["acceptance_criteria"]
+                        or mission["metadata"].get("execution_scope")!={"repository":args["repository"],
+                            "allowed_paths":args["requested_paths"],"forbidden_actions":["merge","deploy","production_write","permission_change","payment"]}):
+                    raise ValueError("ceo_core_fixed_mission_scope_changed")
+                result=mission_store.record_mission(mission,source_context={"source":"charlie_ceo_typed_delegation",
+                    "binding_id":lease["binding_id"],"source_message_id":marker["source_message_id"]},exact_identity=True,**kwargs)
+            elif operation=="get":
+                result=mission_store.get_mission(mission_id,**kwargs)
+            if operation=="record" and (not isinstance(result,tuple) or len(result)!=2 or result[1]>=400):
+                raise ValueError("ceo_core_mission_mutation_rollback_required")
+            _ceo_command_guard(cursor,lease)
+        return result
+
+
+
+def _ceo_core_source_qualifies(cursor,binding_id,source_message_id,content,args,goal_id,scope):
+    """Qualify proposed details against canonical owned facts, never free prose authority.
+
+    Natural requests/retained responsibilities need no owner JSON protocol.
+    Finite paths, acceptance and cost must already be approved canonical goal
+    constraints AND explicit current policy resources. Missing facts stay held.
+    """
+    from decimal import Decimal
+    cursor.execute("""select title,objective,success_metrics_json,constraints_json from public.charlie_executive_goals
+        where goal_id=%(goal)s and status='active'""",{"goal":goal_id})
+    row=cursor.fetchone()
+    if not row:raise ValueError("ceo_core_canonical_scope_facts_required")
+    rule=_ceo_core_goal_rule(row[3])
+    paths=rule.get("allowed_paths");criteria=rule.get("acceptance_criteria");limit=rule.get("model_cost_limit")
+    if (not isinstance(paths,list) or not paths or any(not isinstance(v,str) for v in paths)
+            or not isinstance(criteria,list) or not criteria or any(not isinstance(v,str) for v in criteria)
+            or not isinstance(limit,str)):
+        raise ValueError("ceo_core_canonical_scope_facts_required")
+    if (not set(args["requested_paths"])<=set(paths)
+            or any("core_path:"+path not in scope["allowed_resource_ids"] for path in args["requested_paths"])
+            or not set(args["acceptance_criteria"])<=set(criteria)):
+        raise ValueError("ceo_core_proposed_scope_not_approved")
+    try:
+        approved=Decimal(limit)
+        if not approved.is_finite() or approved<0 or Decimal(args["model_cost_limit"])>approved:
+            raise ValueError("ceo_core_canonical_cost_limit_denied")
+    except (ValueError,TypeError):raise ValueError("ceo_core_canonical_cost_limit_denied") from None
+    explicit=False
+    try:explicit=_ceo_source_core_arguments(content)==args
+    except ValueError:pass
+    if explicit or (isinstance(content,str) and args["instructions"]==content.strip()):
+        return True
+    if (rule.get("source_message_id")==source_message_id and args["instructions"] in (row[1],rule.get("instructions"))):
+        return True
+    cursor.execute("""select t.open_context_json from public.charlie_conversation_threads t
+        join public.charlie_conversation_messages m on m.thread_id=t.thread_id
+        where t.binding_id=%(binding)s and m.message_id=%(source)s and m.role='owner'""",
+        {"binding":binding_id,"source":source_message_id})
+    saved=cursor.fetchone(); context=saved[0] if saved and isinstance(saved[0],dict) else {}
+    commitments=context.get("commitments",[])
+    if not isinstance(commitments,list) or len(commitments)>100:
+        raise ValueError("ceo_core_owned_responsibility_unavailable")
+    matches=[entry for entry in commitments if isinstance(entry,dict)
+        and entry.get("source_message_id")==source_message_id and entry.get("goal_id")==goal_id
+        and entry.get("request")==args["instructions"]]
+    if len(matches)!=1:raise ValueError("ceo_core_owned_responsibility_not_exact")
+    return True
+
+
+
+def _ceo_core_goal_rule(constraints):
+    if not isinstance(constraints,list):raise ValueError("ceo_core_canonical_scope_facts_required")
+    rules=[entry["ceo_engineering"] for entry in constraints if isinstance(entry,dict) and set(entry)=={"ceo_engineering"}]
+    if len(rules)!=1 or not isinstance(rules[0],dict):raise ValueError("ceo_core_canonical_scope_facts_required")
+    required={"allowed_paths","acceptance_criteria","model_cost_limit"}
+    if not required<=set(rules[0]) or not set(rules[0])<=required|{"title","instructions","source_message_id"}:
+        raise ValueError("ceo_core_unqualified_template_conditions")
+    return rules[0]
+
+
+
+def _ceo_core_goal_task_locked(cursor,binding_id,goal_id,contract):
+    """Existing owned goal/approved finite recipe; no synthetic message or AWI."""
+    from decimal import Decimal
+    scope=contract["scope"]
+    if (goal_id not in scope["allowed_goal_ids"] or _CEO_CORE_CAPABILITY not in scope["allowed_capabilities"]
+            or _CEO_CORE_RESOURCE not in scope["allowed_resource_ids"]):
+        raise ValueError("ceo_core_goal_scope_denied")
+    cursor.execute("""select goal_id,title,objective,status,success_metrics_json,constraints_json
+        from public.charlie_executive_goals where goal_id=%(id)s for update""",{"id":goal_id})
+    row=cursor.fetchone()
+    if not row or row[0]!=goal_id or row[3]!="active":raise ValueError("ceo_core_goal_not_current")
+    rule=_ceo_core_goal_rule(row[5])
+    args=_ceo_core_arguments({"repository":_CEO_CORE_REPOSITORY,"title":rule.get("title",str(row[1] or "").strip()[:160]),
+        "instructions":rule.get("instructions",row[2]),
+        "acceptance_criteria":rule.get("acceptance_criteria"),"requested_paths":rule.get("allowed_paths"),
+        "model_cost_limit":rule.get("model_cost_limit")})
+    if (any("core_path:"+path not in scope["allowed_resource_ids"] for path in args["requested_paths"])
+            or Decimal(args["model_cost_limit"])>Decimal(contract["max_cost"])):
+        raise ValueError("ceo_core_goal_recipe_not_authorized")
+    semantic={"goal_id":row[0],"title":row[1],"objective":row[2],"success_metrics":row[4],"constraints":row[5]}
+    version=hashlib.sha256(json.dumps(semantic,sort_keys=True,separators=(",",":"),ensure_ascii=False,allow_nan=False).encode()).hexdigest()
+    task={"version":"charlie_admin_task_v1","type":_CEO_CORE_CAPABILITY,"binding_id":binding_id,
+        "policy_id":contract["policy_id"],"goal_id":goal_id,"capability":_CEO_CORE_CAPABILITY,
+        "resource_id":_CEO_CORE_RESOURCE,"effect":"engineering_prepare","arguments":args}
+    return task,version
+
+
+def reserve_ceo_goal_delegation(cursor,lease,goal_id):
+    contract=_ceo_command_guard(cursor,lease)
+    task,version=_ceo_core_goal_task_locked(cursor,lease["binding_id"],goal_id,contract)
+    digest=hashlib.sha256(json.dumps(task,sort_keys=True,separators=(",",":"),ensure_ascii=False,allow_nan=False).encode()).hexdigest()
+    key=f"ceo-core-goal:{lease['binding_id']}:{goal_id}:{version}:{digest}:{contract['scope_sha256']}"
+    command_id="CMD-"+hashlib.sha256(key.encode()).hexdigest()[:20].upper()
+    mission_id="CEO-CORE-"+hashlib.sha256(key.encode()).hexdigest()[:24].upper()
+    marker={"version":_CEO_CORE_VERSION,"source_kind":"executive_goal","command_id":command_id,
+        "mission_id":mission_id,"binding_id":lease["binding_id"],"work_item_id":goal_id,"source_message_id":None,
+        "source_version":version,"policy_id":contract["policy_id"],"goal_id":goal_id,"capability":_CEO_CORE_CAPABILITY,
+        "resource_id":_CEO_CORE_RESOURCE,"effect":"engineering_prepare","task_sha256":digest,"scope_hash":contract["scope_sha256"]}
+    payload={"version":"charlie_ceo_core_command_v1","mission_binding":marker,"task":task,
+        "dispatch_lease":dict(lease),"model_cost_limit":task["arguments"]["model_cost_limit"]}
+    cursor.execute("""select command_id from public.charlie_control_commands where goal_id=%(goal)s
+        and command_type='core_engineering_task' and payload_json->'mission_binding'->>'source_kind'='executive_goal'
+        and payload_json->'mission_binding'->>'binding_id'=%(binding)s
+        and status in ('authorized','running','blocked') order by command_id limit 2 for update""",{"goal":goal_id,"binding":lease["binding_id"]})
+    unresolved=cursor.fetchall()
+    if any(row[0]!=command_id for row in unresolved):raise ValueError("ceo_core_goal_prior_work_unresolved")
+    cursor.execute("select policy_id,status,mission_id,payload_json from public.charlie_control_commands where command_id=%(id)s for update",{"id":command_id})
+    old=cursor.fetchone()
+    created=False
+    if old:
+        p=old[3]
+        if (old[0]!=contract["policy_id"] or old[1] not in ("authorized","running","succeeded")
+                or not isinstance(p,dict) or set(p)!=set(payload)
+                or any(p.get(k)!=v for k,v in payload.items() if k!="dispatch_lease")
+                or not _ceo_lease(p["dispatch_lease"])
+                or any(p["dispatch_lease"][k]!=lease[k] for k in ("binding_id","service_id","source_revision","policy_scope_sha256"))
+                or p["dispatch_lease"]["generation"]>lease["generation"] or old[2] not in (None,mission_id)):
+            raise ValueError("ceo_core_goal_saved_command_held")
+    else:
+        cursor.execute("select count(*) from public.charlie_control_commands where policy_id=%(policy)s",{"policy":contract["policy_id"]})
+        used=cursor.fetchone()[0]
+        if type(used) is not int or (contract["max_actions"] and used>=contract["max_actions"]):
+            raise ValueError("ceo_core_action_limit_held")
+        _ceo_command_guard(cursor,lease)
+        cursor.execute("""insert into public.charlie_control_commands
+            (command_id,idempotency_key,mission_id,goal_id,command_type,authority_tier,policy_id,status,payload_json)
+            values(%(id)s,%(key)s,null,%(goal)s,'core_engineering_task',%(tier)s,%(policy)s,'authorized',%(payload)s::jsonb)
+            on conflict(idempotency_key) do nothing returning command_id""",{"id":command_id,"key":key,"goal":goal_id,
+            "tier":contract["authority_tier"],"policy":contract["policy_id"],"payload":json.dumps(payload,allow_nan=False)})
+        if cursor.fetchone()!=(command_id,):raise ValueError("ceo_core_goal_reservation_unproven")
+        created=True
+    _ceo_command_guard(cursor,lease)
+    return {"success":True,"allowed":True,"created":created,"command_id":command_id,"mission_id":mission_id,
+            "mission_binding":marker,"task":task,"status":"ceo_core_goal_command_reserved"}
+
+
+def bind_ceo_goal_mission(cursor,lease,reserved):
+    _ceo_command_guard(cursor,lease)
+    current=reserve_ceo_goal_delegation(cursor,lease,reserved["task"]["goal_id"])
+    if any(current[k]!=reserved[k] for k in ("command_id","mission_id","mission_binding","task")):
+        raise ValueError("ceo_core_goal_binding_changed")
+    cursor.execute("select pg_advisory_xact_lock(hashtextextended(%(mission_id)s,0))",{"mission_id":current["mission_id"]})
+    cursor.execute("select metadata_json from public.charlie_missions where mission_id=%(id)s for update",{"id":current["mission_id"]})
+    row=cursor.fetchone()
+    if not row or not isinstance(row[0],dict) or row[0].get("ceo_delegation")!=current["mission_binding"]:
+        raise ValueError("ceo_core_goal_canonical_mission_changed")
+    cursor.execute("""update public.charlie_control_commands set mission_id=%(mission)s
+        where command_id=%(command)s and status in ('authorized','running','succeeded')
+        and (mission_id is null or mission_id=%(mission)s)
+        and payload_json->'mission_binding'=%(marker)s::jsonb returning command_id""",
+        {"mission":current["mission_id"],"command":current["command_id"],"marker":json.dumps(current["mission_binding"])})
+    if cursor.fetchone()!=(current["command_id"],):raise ValueError("ceo_core_goal_link_unproven")
+    _ceo_command_guard(cursor,lease)
+
+
+def ceo_core_reserved_mission(reserved):
+    args=reserved["task"]["arguments"]
+    return {"mission_id":reserved["mission_id"],"status":"new","title":args["title"],"raw_text":args["instructions"],
+        "mission_type":"engineering preparation","approval_level":"LEVEL 3","metadata":{
+            "ceo_delegation":reserved["mission_binding"],"owner_work":True,"created_from":"charlie_ceo_typed_delegation",
+            "execution_scope":{"repository":args["repository"],"allowed_paths":args["requested_paths"],
+                "forbidden_actions":["merge","deploy","production_write","permission_change","payment"]},
+            "acceptance_criteria":args["acceptance_criteria"],"model_cost_limit":args["model_cost_limit"]}}
+
+
+
+def _wake_ceo_goal_owners(goal_id,*,database_url=None,connect_factory=None):
+    """After committed goal changes, wake only explicitly scoped active owners."""
+    if not _ceo_identifier(goal_id):return
+    with _ceo_bounded_connection(database_url,connect_factory,read_only=True) as connection:
+        with connection.cursor() as cursor:
+            cursor.execute("""select s.binding_id from app_private.charlie_executive_worker_state s
+                join public.charlie_owner_bindings b on b.binding_id=s.binding_id and b.status='active'
+                join public.charlie_delegation_policies p on p.policy_id=s.policy_id
+                where s.worker_key='charlie-ceo-v1' and s.enabled and p.enabled
+                and p.capability='charlie.ceo.worker' and (p.expires_at is null or p.expires_at>clock_timestamp())
+                and p.scope_json->>'binding_id'=s.binding_id
+                and p.scope_json->'allowed_goal_ids' ? %(goal)s order by s.binding_id limit 101""",{"goal":goal_id})
+            bindings=cursor.fetchall()
+    for row in bindings[:100]:
+        request_ceo_wake(row[0],reason="source_changed",database_url=database_url,connect_factory=connect_factory)
+
+
+
+def _ceo_core_retained_progress(metadata,mission_id,command_id):
+    """Safe retained technical truth only; never current effect authority."""
+    import re
+    if not isinstance(metadata,dict):return None
+    prepared=metadata.get("ceo_core_preparation")
+    if (isinstance(prepared,dict) and prepared.get("version")=="charlie_ceo_core_preparation_v1"
+            and prepared.get("mission_id")==mission_id and prepared.get("command_id")==command_id
+            and prepared.get("status")=="governed_preparation_complete_pending_source_admission"
+            and all(prepared.get(k) is False for k in ("published","merged","deployed","business_completion_claim","source_admission_complete"))
+            and isinstance(prepared.get("candidate_revision"),str)
+            and re.fullmatch(r"[a-f0-9]{40}",prepared["candidate_revision"])):
+        return {"status":"waiting_source_admission","candidate_revision":prepared["candidate_revision"],
+            "next_action":"Governed private preparation is retained. Await current source admission and separately gated publication/release; business outcome is not complete.",
+            "verified_outcome":False}
+    wait=metadata.get("ceo_core_execution_wait")
+    if (isinstance(wait,dict) and isinstance(wait.get("status"),str)
+            and re.fullmatch(r"[a-z][a-z0-9_]{0,119}",wait["status"])
+            and isinstance(wait.get("stage"),str) and re.fullmatch(r"[a-z0-9_]{1,60}",wait["stage"])
+            and type(wait.get("attempt")) is int and 1<=wait["attempt"]<=20
+            and type(wait.get("known_unspent")) is bool and type(wait.get("reconciliation_required")) is bool):
+        # This is explicitly retained evidence. It does not assert that a
+        # recovered running stage is still blocked or authorize any replay.
+        return {"status":"retained_execution_wait","retained_wait_code":wait["status"],
+            "retained_outcome_unknown":wait["reconciliation_required"] or not wait["known_unspent"],
+            "known_unspent":wait["known_unspent"],"retry_permitted":False,"verified_outcome":False,
+            "next_action":f"Reconcile retained CORE wait {wait['status']} at {wait['stage']} attempt {wait['attempt']} before claiming recovery or completion."}
+    return None

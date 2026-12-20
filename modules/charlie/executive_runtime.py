@@ -922,22 +922,26 @@ def run_hosted_ceo_tick(host, *, tick_store=None, work=None, db=None):
         if not guard():
             error = "cycle_deadline_exceeded" if guard.remaining_seconds() <= 0 else "lease_lost"
         else:
+            capabilities = set(claimed["policy_contract"]["scope"].get("allowed_capabilities", []))
+            # Canonical generation rotates first access to the unchanged 90s
+            # window. Sustained delivery/Admin work cannot consume every CORE
+            # dispatch window; no deadline/cap is lowered or widened.
+            work_first = native_stages and "core_engineering_task" in capabilities and lease["generation"] % 2 == 0
             if native_stages:
-                capabilities = set(claimed["policy_contract"]["scope"].get("allowed_capabilities", []))
-                if "private_ceo_notify" in capabilities:
+                from modules.charlie.private_briefing import run_ceo_work
+                work = run_ceo_work
+                if not work_first and "private_ceo_notify" in capabilities:
                     stage_in_progress = True
                     delivery = _deliver_hosted_ceo_notifications(lease, guard=guard, db=db)
                     add_counts(delivery.get("worker_counts"))
                     uncertain = delivery.get("reconciliation_required") is True
                     stage_in_progress = False
-                if not uncertain and "github_pr_scope_read" in capabilities and guard():
+                if not work_first and not uncertain and "github_pr_scope_read" in capabilities and guard():
                     stage_in_progress = True
                     admin = _run_hosted_ceo_admin(lease, claimed["policy_contract"], guard=guard, db=db)
                     add_counts(admin)
                     uncertain = admin.get("reconciliation_required") is True
                     stage_in_progress = False
-                from modules.charlie.private_briefing import run_ceo_work
-                work = run_ceo_work
             if not uncertain:
                 stage_in_progress = True
                 result = work(lease, claimed["policy_contract"], guard=guard,
@@ -949,6 +953,18 @@ def run_hosted_ceo_tick(host, *, tick_store=None, work=None, db=None):
                 uncertain = result.get("reconciliation_required") is True
                 if not uncertain:
                     stage_in_progress = False
+                if work_first and not uncertain and "private_ceo_notify" in capabilities and guard() and guard.remaining_seconds() >= 25:
+                    stage_in_progress = True
+                    delivery = _deliver_hosted_ceo_notifications(lease, guard=guard, db=db)
+                    add_counts(delivery.get("worker_counts"))
+                    uncertain = delivery.get("reconciliation_required") is True
+                    stage_in_progress = uncertain
+                if work_first and not uncertain and "github_pr_scope_read" in capabilities and guard() and guard.remaining_seconds() >= 80:
+                    stage_in_progress = True
+                    admin = _run_hosted_ceo_admin(lease, claimed["policy_contract"], guard=guard, db=db)
+                    add_counts(admin)
+                    uncertain = admin.get("reconciliation_required") is True
+                    stage_in_progress = uncertain
                 if guard.lost.is_set():
                     error = "lease_lost"
                 elif guard.remaining_seconds() <= 0:
@@ -1406,3 +1422,273 @@ def _deliver_hosted_ceo_notifications(lease=None, *, guard=None, db=None):
     counts["known_not_sent_count"] = 1
     return report("ceo_private_notification_not_sent", send_attempted=True, provider_outcome="known_not_sent",
         canonical_retry_state=completed["status"])
+
+
+
+def _ceo_delegation_watermark(cursor, binding_id, created_before, excluded=()):
+    """Digest actual canonical source versions, including prior-page outcomes."""
+    cursor.execute("""select count(*),coalesce(md5(string_agg(md5(jsonb_build_array(
+        w.work_item_id,w.binding_id,w.title,w.details,w.status,w.assigned_agent,w.due_at,w.worker_run_id,
+        w.evidence->'admin_task',w.evidence->'admin_task_sha256',w.evidence->'ceo_core_command_id',
+        w.evidence->'ceo_core_mission_id',w.evidence->'ceo_core_mission_binding',w.evidence->'business_completed',
+        m.status,m.title,m.raw_text,m.metadata_json->'ceo_delegation',m.metadata_json->'execution_scope',
+        m.metadata_json->'acceptance_criteria',m.metadata_json->'mission_lifecycle',
+        m.metadata_json->'ceo_core_execution_wait',m.metadata_json->'ceo_core_preparation',
+        c.status,c.payload_json,c.result_json,g.status,g.objective,g.success_metrics_json,g.constraints_json,
+        (select coalesce(jsonb_agg(jsonb_build_object('type',v->'type','goal_id',v->'goal_id',
+            'source_message_id',v->'source_message_id','request',v->'request','goal',v->'goal',
+            'work_item_id',v->'work_item_id','mission_id',v->'mission_id','source_version',v->'source_version') order by ord),'[]'::jsonb)
+         from jsonb_array_elements(coalesce(t.open_context_json->'commitments','[]'::jsonb)) with ordinality as x(v,ord)),
+        (select coalesce(md5(string_agg(e.event_id||coalesce(e.metadata_json::text,''),'|' order by e.event_id)),'')
+         from public.charlie_mission_events e where e.mission_id=m.mission_id
+         and e.event_type in ('outcome_evidence_recorded','outcome_handover_recorded'))
+        )::text),'|' order by w.work_item_id)),'')
+        from public.charlie_admin_work_items w
+        left join public.charlie_missions m on m.mission_id=w.evidence->>'ceo_core_mission_id'
+        left join public.charlie_control_commands c on c.command_id=w.evidence->>'ceo_core_command_id'
+        left join public.charlie_executive_goals g on g.goal_id=w.evidence->'admin_task'->>'goal_id'
+        left join public.charlie_conversation_messages sm on sm.message_id=w.source_message_id
+        left join public.charlie_conversation_threads t on t.thread_id=sm.thread_id
+        where w.binding_id=%(binding)s and w.assigned_agent='core'
+        and w.evidence->'admin_task'->>'type'='core_engineering_task'
+        and w.created_at<=%(cut)s::timestamptz and not(('AWI:'||w.work_item_id)=any(%(excluded)s::text[]))""",
+        {"binding":binding_id,"cut":created_before,"excluded":list(excluded)})
+    row=cursor.fetchone()
+    if (not isinstance(row,(tuple,list)) or len(row)!=2 or type(row[0]) is not int or row[0]<0
+            or not isinstance(row[1],str)):
+        raise ValueError("ceo_delegation_source_watermark_unavailable")
+    cursor.execute("""select count(*),coalesce(md5(string_agg(md5(jsonb_build_array(
+        g.goal_id,g.title,g.objective,g.status,g.success_metrics_json,g.constraints_json,
+        c.command_id,c.status,c.payload_json,c.result_json,m.status,m.metadata_json->'ceo_delegation',
+        m.metadata_json->'execution_scope',m.metadata_json->'acceptance_criteria',m.metadata_json->'mission_lifecycle',
+        m.metadata_json->'ceo_core_execution_wait',m.metadata_json->'ceo_core_preparation',
+        (select coalesce(md5(string_agg(e.event_id||coalesce(e.metadata_json::text,''),'|' order by e.event_id)),'')
+         from public.charlie_mission_events e where e.mission_id=m.mission_id
+         and e.event_type in ('outcome_evidence_recorded','outcome_handover_recorded'))
+        )::text),'|' order by g.goal_id,c.command_id)),'')
+        from public.charlie_executive_goals g
+        join app_private.charlie_executive_worker_state s on s.binding_id=%(binding)s and s.worker_key='charlie-ceo-v1'
+        join public.charlie_delegation_policies p on p.policy_id=s.policy_id
+        left join public.charlie_control_commands c on c.goal_id=g.goal_id and c.command_type='core_engineering_task'
+            and c.payload_json->'mission_binding'->>'source_kind'='executive_goal'
+            and c.payload_json->'mission_binding'->>'binding_id'=%(binding)s
+        left join public.charlie_missions m on m.mission_id=c.mission_id
+        where g.status='active' and jsonb_path_exists(g.constraints_json,'$[*].ceo_engineering')
+        and g.goal_id in(select jsonb_array_elements_text(p.scope_json->'allowed_goal_ids'))
+        and g.created_at<=%(cut)s::timestamptz and not(('GOAL:'||g.goal_id)=any(%(excluded)s::text[]))""",
+        {"binding":binding_id,"cut":created_before,"excluded":list(excluded)})
+    goals=cursor.fetchone()
+    if (not isinstance(goals,(tuple,list)) or len(goals)!=2 or type(goals[0]) is not int or goals[0]<0
+            or not isinstance(goals[1],str)):raise ValueError("ceo_delegation_goal_watermark_unavailable")
+    return {"count":row[0]+goals[0],"digest":hashlib.sha256(json.dumps([row,goals],separators=(",",":")).encode()).hexdigest()}
+
+
+def _ceo_delegation_page(lease, policy_contract, continuation, database_url, connect_factory):
+    from modules.charlie.email_store import transaction
+    from modules.charlie.executive_store import _ceo_command_guard,_ceo_time
+    fields={"version","binding_id","policy_id","scope_hash","source_revision","query",
+            "created_before","after_work_item_id","source_watermark"}
+    changed=False
+    with transaction(database_url=database_url,connect_factory=connect_factory,read_only=False,repeatable_read=True) as cursor:
+        current=_ceo_command_guard(cursor,lease)
+        if current.get("policy_id")!=policy_contract.get("policy_id") or current.get("scope_sha256")!=policy_contract.get("scope_sha256"):
+            raise ValueError("ceo_delegation_policy_changed")
+        cursor.execute("select clock_timestamp()")
+        now=_ceo_time(cursor.fetchone()[0]); cut=now.isoformat(); after=""
+        if continuation is not None:
+            valid=(isinstance(continuation,dict) and set(continuation)==fields
+                and continuation.get("version")=="charlie_ceo_delegation_page_v1"
+                and continuation.get("binding_id")==lease["binding_id"]
+                and continuation.get("policy_id")==current["policy_id"]
+                and continuation.get("scope_hash")==current["scope_sha256"]
+                and continuation.get("source_revision")==lease["source_revision"]
+                and continuation.get("query")=="core_owned_work_by_source_id_v2"
+                and isinstance(continuation.get("after_work_item_id"),str))
+            if valid:
+                try:
+                    before=_ceo_time(continuation["created_before"])
+                    valid=0<=(now-before).total_seconds()<=86400
+                except (ValueError,TypeError):valid=False
+            if valid:
+                observed=_ceo_delegation_watermark(cursor,lease["binding_id"],continuation["created_before"])
+                valid=observed==continuation["source_watermark"]
+            if valid:
+                cut=continuation["created_before"];after=continuation["after_work_item_id"]
+            else:changed=True
+        cursor.execute("""select source_id,status,updated_at,worker_run_id from (
+            select 'AWI:'||work_item_id source_id,status,updated_at,worker_run_id
+            from public.charlie_admin_work_items where binding_id=%(binding)s and assigned_agent='core'
+            and evidence->'admin_task'->>'type'='core_engineering_task' and created_at<=%(cut)s::timestamptz
+            union all select 'GOAL:'||goal_id,status,updated_at,null::text from public.charlie_executive_goals
+            where goal_id=any(%(goals)s::text[]) and status='active' and created_at<=%(cut)s::timestamptz
+            and jsonb_path_exists(constraints_json,'$[*].ceo_engineering')
+            ) owned where source_id>%(after)s order by source_id asc limit 11""",
+            {"binding":lease["binding_id"],"cut":cut,"after":after,"goals":current["scope"]["allowed_goal_ids"]})
+        rows=cursor.fetchall()
+        selected=rows[:10]
+        outside=_ceo_delegation_watermark(cursor,lease["binding_id"],cut,[row[0] for row in selected])
+    return {"rows":selected,"has_more":len(rows)>10,"created_before":cut,"source_changed":changed,
+            "outside_watermark":outside,"after":after}
+
+
+def reconcile_ceo_delegated_work(lease, policy_contract, *, guard, database_url=None,
+        connect_factory=None, candidates=(), continuation=None):
+    """One fixed canonical CORE page; candidates are hints and never authority."""
+    import math
+    from modules.charlie.executive_store import _ceo_lease,_ceo_command_guard
+    from modules.charlie.admin_work import get_work_item,work_version,reconcile_core_worker_result
+    from modules.charlie.private_tools import execute_admin_task
+    from modules.charlie.email_store import transaction
+    counts={"processed_count":0,"deferred_count":0,"failed_count":0,"blocked_count":0,"notification_queued_count":0}
+    result={"success":False,"reconciliation_required":False,"counts":counts,"work":[],
+        "scope_complete":False,"continuation":None,"source_changed":False}
+    if (not _ceo_lease(lease) or not isinstance(policy_contract,dict) or not callable(guard)
+            or not callable(getattr(guard,"remaining_seconds",None))):
+        return {**result,"status":"ceo_delegation_current_guard_required"}
+    try:
+        remaining=guard.remaining_seconds()
+        if type(remaining) not in (int,float) or not math.isfinite(remaining) or remaining<10 or guard() is not True:
+            return {**result,"status":"ceo_delegation_deadline_held"}
+        capabilities=policy_contract.get("scope",{}).get("allowed_capabilities",[])
+        if "core_engineering_task" not in capabilities:
+            return {**result,"success":True,"scope_complete":True,"status":"core_capability_not_selected"}
+        page=_ceo_delegation_page(lease,policy_contract,continuation,database_url,connect_factory)
+        result["source_changed"]=page["source_changed"]
+        last_processed=page["after"]
+        budget_stopped=False
+        for row in page["rows"]:
+            if guard() is not True or guard.remaining_seconds()<10:
+                budget_stopped=True
+                break
+            if row[0].startswith("GOAL:"):
+                if guard.remaining_seconds()<45:
+                    counts["deferred_count"]+=1;budget_stopped=True;break
+                state,code=_reconcile_ceo_goal_delegation(lease,row[0][5:],guard=guard,database_url=database_url,
+                    connect_factory=connect_factory)
+                if code>=500 or state.get("reconciliation_required") is True:
+                    result["reconciliation_required"]=True;result["status"]=state.get("status","ceo_goal_unknown")
+                    result["work"].append(state);return result
+                counts["processed_count"]+=1;result["work"].append(state);last_processed=row[0]
+                continue
+            work_id=row[0][4:] if row[0].startswith("AWI:") else row[0]
+            loaded,code=get_work_item(lease["binding_id"],work_id,database_url=database_url,
+                connect_factory=connect_factory,read_bounded=True)
+            if code>=400:
+                raise ValueError("ceo_delegation_canonical_work_unavailable")
+            item=loaded.get("work_item") or {};evidence=item.get("evidence") or {};task=evidence.get("admin_task") or {}
+            base={"type":"core_engineering_task","work_item_id":work_id,"goal_id":task.get("goal_id"),
+                "resource_id":task.get("resource_id"),"source_message_id":(evidence.get("ceo_core_mission_binding") or {}).get("source_message_id"),
+                "source_version":work_version(item),"verified_outcome":False}
+            if item.get("status")=="open" or (evidence.get("ceo_core_command_id") and not evidence.get("ceo_core_dispatch_linked")):
+                if guard.remaining_seconds()<75:
+                    counts["deferred_count"]+=1
+                    budget_stopped=True
+                    break
+                else:
+                    state,code=execute_admin_task(lease["binding_id"],work_id,worker_lease=lease,
+                        expected_version=work_version(item),guard=guard,database_url=database_url,connect_factory=connect_factory)
+                    if code>=500 or state.get("reconciliation_required") is True:
+                        result["reconciliation_required"]=True;result["status"]=state.get("status","core_dispatch_unknown")
+                        result["work"].append({**base,**state});return result
+                    counts["processed_count" if state.get("success") is True else "blocked_count"]+=1
+            else:
+                state,code=reconcile_core_worker_result(lease["binding_id"],work_id,worker_lease=lease,
+                    database_url=database_url,connect_factory=connect_factory)
+                if code>=500 or state.get("reconciliation_required") is True:
+                    result["reconciliation_required"]=True;result["status"]=state.get("status","core_reconciliation_unknown")
+                    result["work"].append({**base,**state});return result
+                counts["processed_count"]+=1
+            refreshed, refreshed_code=get_work_item(lease["binding_id"],work_id,database_url=database_url,
+                connect_factory=connect_factory,read_bounded=True)
+            if refreshed_code>=400:raise ValueError("ceo_delegation_final_work_version_unknown")
+            base["source_version"]=work_version(refreshed.get("work_item") or {})
+            result["work"].append({**base,**state})
+            last_processed=row[0]
+        with transaction(database_url=database_url,connect_factory=connect_factory,read_only=False,repeatable_read=True) as cursor:
+            _ceo_command_guard(cursor,lease)
+            outside=_ceo_delegation_watermark(cursor,lease["binding_id"],page["created_before"],[row[0] for row in page["rows"]])
+            watermark=_ceo_delegation_watermark(cursor,lease["binding_id"],page["created_before"])
+        if outside!=page["outside_watermark"]:
+            return {**result,"success":True,"source_changed":True,"work":[],"status":"ceo_delegation_source_changed_restart_required"}
+        if page["has_more"] or budget_stopped:
+            result["continuation"]={"version":"charlie_ceo_delegation_page_v1","binding_id":lease["binding_id"],
+                "policy_id":policy_contract["policy_id"],"scope_hash":policy_contract["scope_sha256"],
+                "source_revision":lease["source_revision"],"query":"core_owned_work_by_source_id_v2",
+                "created_before":page["created_before"],"after_work_item_id":last_processed,"source_watermark":watermark}
+        result.update(success=True,status="ceo_delegation_page_reconciled",scope_complete=not page["has_more"] and not budget_stopped and not page["source_changed"],
+            coverage_created_before=page["created_before"])
+        return result
+    except Exception as exc:
+        return {**result,"status":"ceo_delegation_unknown","reconciliation_required":True,
+            "retry_permitted":False,"error_type":type(exc).__name__}
+
+
+
+def _reconcile_ceo_goal_delegation(lease,goal_id,*,guard,database_url=None,connect_factory=None):
+    from modules.charlie.email_store import transaction
+    from modules.charlie.executive_store import (reserve_ceo_goal_delegation,ceo_core_reserved_mission,
+        ceo_core_mission_operation,bind_ceo_goal_mission,verify_ceo_core_command_cursor,_ceo_command_guard,_ceo_core_retained_progress)
+    base={"type":"core_engineering_task","source_kind":"executive_goal","source_work_id":goal_id,
+        "work_item_id":None,"goal_id":goal_id,"source_message_id":None,"verified_outcome":False}
+    reserved=None
+    try:
+        if guard() is not True:raise RuntimeError("ceo_goal_guard_unknown")
+        with transaction(database_url=database_url,connect_factory=connect_factory,read_only=False) as cursor:
+            reserved=reserve_ceo_goal_delegation(cursor,lease,goal_id)
+        base.update(command_id=reserved["command_id"],mission_id=reserved["mission_id"],
+            resource_id=reserved["task"]["resource_id"],source_version=reserved["mission_binding"]["source_version"])
+        stored,code=ceo_core_mission_operation(lease,operation="record",mission=ceo_core_reserved_mission(reserved),
+            database_url=database_url,connect_factory=connect_factory)
+        if code>=400:raise RuntimeError("ceo_goal_mission_commit_unknown")
+        with transaction(database_url=database_url,connect_factory=connect_factory,read_only=False) as cursor:
+            bind_ceo_goal_mission(cursor,lease,reserved)
+            authority=verify_ceo_core_command_cursor(cursor,reserved["mission_id"],reserved["command_id"],phase="reconcile")
+            if authority.get("allowed") is not True:
+                if authority.get("reconciliation_required") is True:raise RuntimeError("ceo_goal_authority_unknown")
+                return {**base,"success":True,"status":"waiting_authority","next_action":authority.get("status")},200
+            cursor.execute("select status,metadata_json from public.charlie_missions where mission_id=%(id)s",{"id":reserved["mission_id"]})
+            mission=cursor.fetchone();metadata=mission[1] if mission and isinstance(mission[1],dict) else {}
+            life=metadata.get("mission_lifecycle") if isinstance(metadata.get("mission_lifecycle"),dict) else {}
+            complete=(life.get("handover_status")=="VALID_HANDOVER" and life.get("lifecycle_state")=="BUSINESS_COMPLETE"
+                and life.get("business_complete") is True and life.get("mission_id")==reserved["mission_id"]
+                and life.get("remaining_acceptance_rows")==[] and life.get("terminal_can_close_business") is False)
+            proof=None
+            if complete:
+                cursor.execute("""select event_id,metadata_json from public.charlie_mission_events
+                    where mission_id=%(mission)s and event_type='outcome_handover_recorded'
+                    and metadata_json->>'handover_id'=%(handover)s order by created_at asc limit 2""",
+                    {"mission":reserved["mission_id"],"handover":life.get("handover_id")})
+                rows=cursor.fetchall()
+                if len(rows)==1 and rows[0][1]==life:proof=rows[0][0]
+            if proof:
+                outcome={"status":"business_complete","mission_id":reserved["mission_id"],
+                    "outcome_evidence_id":proof,"handover_digest":life["handover_digest"]}
+                cursor.execute("""update public.charlie_control_commands set status='succeeded',result_json=%(result)s::jsonb,
+                    completed_at=coalesce(completed_at,clock_timestamp()) where command_id=%(id)s
+                    and status in ('authorized','running','succeeded') returning command_id""",
+                    {"id":reserved["command_id"],"result":json.dumps(outcome)})
+                if cursor.fetchone()!=(reserved["command_id"],):raise RuntimeError("ceo_goal_outcome_commit_unknown")
+                _ceo_command_guard(cursor,lease)
+                return {**base,"success":True,"status":"business_complete","verified_outcome":True,
+                    "outcome_evidence_id":proof,"next_action":""},200
+            hold=life.get("hold") if isinstance(life.get("hold"),dict) else {}
+            progress=_ceo_core_retained_progress(metadata,reserved["mission_id"],reserved["command_id"]) or {}
+            next_action=hold.get("next_safe_action") or progress.get("next_action") or life.get("next_safe_stage") or (
+                "Await qualified scoped-new CORE pickup and priced/test-supported configured execution." if mission and mission[0]=="new"
+                else "Await governed technical stages and producer-bound domain verification.")
+            outcome={**progress,"status":progress.get("status","waiting_domain_outcome"),"mission_id":reserved["mission_id"],
+                "technical_status":mission[0] if mission else "unknown","next_action":str(next_action)[:1000]}
+            cursor.execute("""update public.charlie_control_commands set result_json=%(result)s::jsonb
+                where command_id=%(id)s and status in ('authorized','running')
+                and result_json is distinct from %(result)s::jsonb returning command_id""",
+                {"id":reserved["command_id"],"result":json.dumps(outcome)})
+            _ceo_command_guard(cursor,lease)
+            return {**base,**outcome,"success":True},200
+    except ValueError as exc:
+        if reserved is not None:
+            return {**base,"success":False,"status":"ceo_goal_saved_boundary_reconciliation_required",
+                "reconciliation_required":True,"retry_permitted":False,"error_type":type(exc).__name__},503
+        return {**base,"success":True,"status":"waiting_qualified_goal_facts","next_action":str(exc)},200
+    except Exception as exc:
+        return {**base,"success":False,"status":"ceo_goal_delegation_unknown","reconciliation_required":True,
+            "retry_permitted":False,"error_type":type(exc).__name__},503
