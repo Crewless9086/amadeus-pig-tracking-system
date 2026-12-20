@@ -44,7 +44,7 @@ RUNTIME_SOURCE_PINS = {
     "modules/charlie/execution_bridge.py": "ebecdd934fc6180cbe46cbf4fd5c125f700769be9087d1faf9cab39d1577cfac",
     "modules/charlie/executive_runtime.py": "b932ce2687368397b8676a9ff4327fff0521ef67758daec914edf4c2850827c6",
     "modules/charlie/executive_store.py": "c1126f7a61d60ed5c47e77538636300a8b73e2e450fe9d145552fbb5ba026a42",
-    "modules/charlie/mission_store.py": "6ce9a7c90b48dc23df0c772a5a96689e9257509b8cbf8e760838075bfbc5882a",
+    "modules/charlie/mission_store.py": "445642aacbc0b670d351e714ea9d72d11a0927c6d122b895b6702ce2fa6766c8",
     "modules/charlie/private_briefing.py": "f8c6064f105535c13458182de6f1989cd051e9b8262c1d0327f15bfa63e4e26b",
     "modules/charlie/private_executive.py": "754cfe1631a87254355db7202db67ac0bc41b420ef11847d306a9a08578fa8da",
     "modules/charlie/private_planner.py": "ea1bd921503c7e3e504610f5d31ac919b45a2cc238a938b77266f8374b2a70f5",

@@ -6243,7 +6243,12 @@ def _claim_ceo_core_mission_vault(mission_id, metadata, *, owner_decision, notes
                     or "manager_dependency_intake" in row[1]):
                 return {"success":False,"status":"ceo_core_claim_lost"},409
             held,code=owner_execution_hold_status(mission_id,cursor=cursor)
-            if code>=400 or held.get("active"):
+            if code>=400:
+                error_type=held.get("error_type")
+                details={"error_type":error_type} if isinstance(error_type,str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,79}",error_type) else {}
+                return {"success":False,"status":"owner_execution_hold_observation_unknown",
+                    "reconciliation_required":True,"retry_permitted":False,**details},503
+            if held.get("active"):
                 return {"success":False,"status":"owner_execution_hold_active"},423
             candidate={"mission_id":mission_id,"status":"in_progress","metadata":{**row[1],**metadata}}
             current=_ceo_core_runner_current(candidate,db_now=row[2])

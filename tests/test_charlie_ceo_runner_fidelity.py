@@ -74,6 +74,38 @@ class FidelityTests(unittest.TestCase):
   def claim():return ns["_claim_ceo_core_mission_vault"]("M-TEST",{"ceo_delegation":copy.deepcopy(MARKER),"execution_lease":copy.deepcopy(LEASE)},
    owner_decision="claimed",notes="claim",expected_status="new")
   return f,ns,claim
+ def test_hold_observation_unknown_never_claims_or_becomes_known_active(self):
+  cases=[
+   ("hold503",{"active":False,"error_type":"UndefinedTable"},503,"UndefinedTable"),
+   ("active503_still_unknown",{"active":True,"error_type":"UndefinedTable"},503,"UndefinedTable"),
+   ("hold404",{"active":False},404,None),
+   ("private_error_refused",{"active":False,"error_type":"UndefinedTable: private details"},503,None),
+   ("overlong_error_refused",{"active":False,"error_type":"E"*81},503,None),
+   ("known_active",{"active":True},200,None),
+  ]
+  for label,held,hold_code,error_type in cases:
+   with self.subTest(case=label):
+    f,ns,claim=self.store_fixture();queries=[];holds=[]
+    before=copy.deepcopy((f.mission,f.command,f.events,f.writes))
+    def observe(mission_id,*,cursor):
+     holds.append((mission_id,cursor));return copy.deepcopy(held),hold_code
+    ns["owner_execution_hold_status"]=observe
+    original=Cursor.execute
+    def record(cursor,sql,params=()):
+     queries.append(sql);return original(cursor,sql,params)
+    with mock.patch.object(Cursor,"execute",record):body,code=claim()
+    self.assertEqual(len(holds),1);self.assertEqual(holds[0][0],"M-TEST")
+    self.assertEqual(len(queries),1);self.assertTrue(queries[0].startswith("select status,coalesce(metadata_json"))
+    self.assertFalse(any(query.lstrip().lower().startswith(("update ","insert ","delete ")) for query in queries))
+    self.assertEqual((f.mission,f.command,f.events,f.writes),before)
+    if hold_code>=400:
+     self.assertEqual(code,503);self.assertEqual(body["status"],"owner_execution_hold_observation_unknown")
+     self.assertIs(body["success"],False);self.assertIs(body["reconciliation_required"],True)
+     self.assertIs(body["retry_permitted"],False)
+     if error_type is None:self.assertNotIn("error_type",body)
+     else:self.assertEqual(body["error_type"],error_type)
+    else:
+     self.assertEqual(code,423);self.assertEqual(body,{"success":False,"status":"owner_execution_hold_active"})
  def test_d1_model_commands_rejected_then_actual_receipts_pass_real_builder_gate(self):
   ns=load("bridge",{"_ceo_core_validate_model_artifact","_ceo_core_project_actual_receipts","_agent_quality_gate",
    "_artifact_vault_sources","_artifact_has_vault_brain_source","_artifact_code_review_reference","_artifact_local_commit_reference"})
