@@ -19,6 +19,7 @@ from modules.charlie.private_store import (
     recent_context, record_intent, record_message, record_tool_execution, stable_id,
     remember_preference,
     update_thread_context,
+    request_private_ceo_wake,
 )
 from modules.charlie.private_tools import TOOL_FOR_INTENT, execute_private_tool
 from modules.charlie.private_response import build_executive_response_packet
@@ -113,7 +114,10 @@ def _handle_message(payload, binding, store, sender, environ, *, event_sink=None
     owner_message, message_status = store.record_message(binding["thread_id"], "owner", text, update_id=update_id, telegram_message_id=str(message.get("message_id") or ""), media=media)
     if message_status >= 400:
         return owner_message, message_status
-    context, _ = store.recent_context(binding["thread_id"])
+    context, context_status = store.recent_context(binding["thread_id"])
+    if context_status >= 400 or not isinstance(context, dict) or context.get("success") is False:
+        return _reply(binding, "I could not read your retained context safely. Your commitments and follow-ups are unchanged.",
+                      store, sender, update_id, [], environ, status_code=503)
     intent = plan_owner_intent(text, context, environ=environ)
     if event_sink:
         event_sink("intent_understood", {"intent_type": intent.get("type"), "confidence": intent.get("confidence"), "risk_flags": list(intent.get("risk_flags") or [])})
@@ -136,17 +140,31 @@ def _handle_message(payload, binding, store, sender, environ, *, event_sink=None
         return _reply(binding, reply, store, sender, update_id, [], environ, reply_markup=_bundle_keyboard(bundle))
     if intent["type"] == "schedule_follow_up":
         delay = max(1, min(int(intent["args"].get("delay_minutes") or 1), 10080))
+        request_text = str(intent["args"].get("request") or "").strip()[:1000]
+        read_intent = plan_owner_intent(request_text, context, environ=environ)
+        confidence = read_intent.get("confidence")
+        if (type(confidence) not in (int, float) or not .96 <= confidence <= 1
+                or not isinstance(read_intent.get("args"), dict)):
+            return _reply(binding, "What exact read-only item should I check at that time?", store, sender, update_id, [], environ)
+        try:
+            read_plan = build_executive_plan(request_text, read_intent, context, exact_read=True)
+        except ValueError:
+            return _reply(binding, "What exact read-only item should I check at that time?", store, sender, update_id, [], environ)
         due_at = datetime.now(timezone.utc) + timedelta(minutes=delay)
         open_context = dict(context.get("open_context") or {})
-        pending = list(open_context.get("pending_follow_ups") or [])
         follow_up = {
             "follow_up_id": stable_id("FOLLOWUP", binding["thread_id"], owner_message["message_id"], due_at.isoformat()),
-            "request": str(intent["args"].get("request") or "Check current executive status")[:1000],
+            "request": request_text, "binding_id": binding["binding_id"],
+            "read_spec": {"intent_type": read_intent["type"], "args": read_plan["tools"][0]["args"],
+                          "subject": read_plan["subject"]},
             "due_at": due_at.isoformat(), "status": "pending", "source_message_id": owner_message["message_id"],
         }
-        open_context.update({"goal": follow_up["request"], "stage": "monitoring", "pending_follow_ups": [*pending, follow_up][-20:], "updated_at": datetime.now(timezone.utc).isoformat()})
-        updated, updated_status = store.update_thread_context(binding["thread_id"], open_context, summary=follow_up["request"])
-        result = {"success": updated_status < 400, "status": updated.get("status"), "summary": f"I will check {follow_up['request']} again in {delay} minute(s) and report through your private CHARLIE channel.", "follow_up": follow_up}
+        open_context.update({"goal": follow_up["request"], "stage": "monitoring", "updated_at": datetime.now(timezone.utc).isoformat()})
+        updated, updated_status = store.update_thread_context(binding["thread_id"], open_context, summary=follow_up["request"], append_scheduled_read=follow_up)
+        saved = updated_status < 400 and updated.get("success") is True
+        summary = (f"I will check {follow_up['request']} again in {delay} minute(s) and report through your private CHARLIE channel."
+                   if saved else "I could not save that follow-up safely. Your existing follow-ups are unchanged.")
+        result = {"success": saved, "status": updated.get("status"), "summary": summary, "follow_up": follow_up if saved else None}
         store.record_tool_execution(intent_record["intent_id"], "schedule_follow_up", authority["tier"], intent.get("args") or {}, result, status="succeeded" if updated_status < 400 else "failed")
         return _reply(binding, result["summary"], store, sender, update_id, [], environ, status_code=updated_status)
     if intent["type"] in {"read_email_admin", "read_admin_work_items", "read_admin_work_item", "create_admin_work_item", "complete_admin_work_item", "resume_admin_work_item"}:
@@ -173,7 +191,8 @@ def _handle_message(payload, binding, store, sender, environ, *, event_sink=None
                       reply_markup=result.get("reply_markup"))
     if intent["type"].startswith("read_") or intent["type"] in {"investigate", "executive_brief"}:
         plan = build_executive_plan(text, intent, context)
-        evidence = run_executive_plan(plan, intent_record["intent_id"], recorder=store.record_tool_execution, event_sink=event_sink)
+        evidence = run_executive_plan(plan, intent_record["intent_id"], recorder=store.record_tool_execution, event_sink=event_sink,
+                                      runtime_context={"binding_id": binding["binding_id"], "source_message_id": owner_message["message_id"]})
         if hasattr(store, "record_capability_outcome"):
             for item in evidence:
                 agent = (item.get("result") or {}).get("agent") if isinstance(item.get("result"), dict) else None
@@ -334,7 +353,19 @@ def _reply(binding, text, store, sender, update_id, media, environ, *, reply_mar
     packet = executive_packet or build_executive_response_packet(text, action_status_code=status_code)
     send = sender or send_private_telegram_message
     sent, send_status = send(binding.get("telegram_chat_id") or "", text, reply_markup=reply_markup, environ=environ)
-    store.record_message(binding["thread_id"], "charlie", text, update_id=f"reply-{update_id}", media=media, metadata={"send_status": sent.get("status"), "executive_packet": packet})
+    recorded, recorded_status = store.record_message(binding["thread_id"], "charlie", text, update_id=f"reply-{update_id}", media=media, metadata={"send_status": sent.get("status"), "executive_packet": packet})
+    source = __import__("os").environ if environ is None else environ
+    if (source.get("CHARLIE_CEO_WORKER_ENABLED") == "1" and recorded_status < 400
+            and recorded.get("message_id") and hasattr(store, "request_private_ceo_wake")):
+        # Conversation changes are already committed. Unknown wake acknowledgments
+        # are not retried; normal native reconciliation remains independent.
+        try:
+            store.request_private_ceo_wake(binding.get("binding_id"))
+        except Exception:
+            # A committed reply must not become an apparent send failure. Other
+            # hosted workers still reconcile the canonical state independently.
+            __import__("logging").getLogger(__name__).error(
+                "CHARLIE CEO wake unconfirmed; native reconciliation remains due")
     return {
         "success": send_status < 400,
         "status": sent.get("status") if send_status >= 400 else "private_charlie_replied",
@@ -394,4 +425,5 @@ class _StoreFacade:
     decide_bundle = staticmethod(decide_bundle)
     remember_preference = staticmethod(remember_preference)
     update_thread_context = staticmethod(update_thread_context)
+    request_private_ceo_wake = staticmethod(request_private_ceo_wake)
     record_capability_outcome = staticmethod(record_capability_outcome)

@@ -32,7 +32,8 @@ from modules.charlie.private_policy import is_authenticated_private_action_conte
 from modules.charlie.portfolio_classification import classify_legacy_portfolio
 from modules.charlie.control_tower_feedback import handle_control_tower_feedback
 from modules.charlie.admin_work import (create_work_item, list_work_items, complete_work_item,
-    record_worker_result, get_work_item, claim_worker_run, work_version)
+    record_worker_result, get_work_item, claim_worker_run, work_version,
+    claim_typed_worker_run, record_typed_worker_result, ADMIN_TASK_CAPABILITY)
 
 
 TOOL_FOR_INTENT = {
@@ -104,7 +105,40 @@ def _admin_work(tool, args, runtime_context=None):
     if not binding_id:
         return {"success": False, "status": "private_owner_binding_required",
                 "summary": "I could not verify your private CHARLIE owner binding."}, 403
+    # This key is supplied only by the hosted owner after its current fence
+    # guard. Public tool args cannot choose a bounded/unbounded execution plane.
+    bounded = "ceo_worker_lease" in context
+    if bounded and (not isinstance(context["ceo_worker_lease"], dict)
+            or context["ceo_worker_lease"].get("binding_id") != binding_id
+            or not context["ceo_worker_lease"].get("lease_id")):
+        return {"success": False, "status": "admin_read_current_owner_guard_required"}, 403
     if tool == "admin_work_create":
+        if args.get("worker_type") == ADMIN_TASK_CAPABILITY:
+            try:
+                from modules.charlie.executive_store import prepare_ceo_admin_task_descriptor
+                from modules.charlie.admin_work import ADMIN_TASK_RESOURCE
+                prepared = prepare_ceo_admin_task_descriptor(binding_id, context.get("source_message_id"),
+                    capability=ADMIN_TASK_CAPABILITY, resource_id=ADMIN_TASK_RESOURCE,
+                    arguments={"repository": args.get("repository"),
+                               "pull_request_number": args.get("pull_request_number")})
+            except Exception:
+                return {"success": False, "status": "admin_task_policy_binding_unavailable"}, 503
+            if not isinstance(prepared, dict) or prepared.get("allowed") is not True:
+                return {"success": False, "status": "admin_task_policy_binding_required",
+                        "summary": "The exact current owner policy and goal must be bound before this task can be retained."}, 403
+            result, status = create_work_item(binding_id, context.get("source_message_id"),
+                args.get("title"), details=args.get("details"), task_descriptor=prepared.get("task_descriptor"),
+                next_action="Await the current policy-bound hosted read-only task executor.")
+            if result.get("success"):
+                result["summary"] = "The policy-bound read-only PR task is retained; no read, delivery or release is claimed yet."
+            return result, status
+        if "task_descriptor" in args:
+            result, status = create_work_item(binding_id, context.get("source_message_id"),
+                args.get("title"), details=args.get("details"), task_descriptor=args.get("task_descriptor"),
+                next_action="Await the current policy-bound hosted read-only task executor.")
+            if result.get("success"):
+                result["summary"] = "The typed read-only task proposal is retained; no worker action or delivery is claimed."
+            return result, status
         worker_type = str(args.get("worker_type") or "")
         worker_id = "charlie-release-auditor" if worker_type == "release_pr_scope_review" else "charlie"
         result, status = create_work_item(
@@ -127,12 +161,18 @@ def _admin_work(tool, args, runtime_context=None):
         return result, status
     if tool in {"admin_work_read", "admin_work_resume"}:
         if tool == "admin_work_resume":
+            retained, code = get_work_item(binding_id, args.get("work_item_id"), read_bounded=bounded)
+            if code >= 400:
+                return retained, code
+            if "admin_task" in ((retained.get("work_item") or {}).get("evidence") or {}):
+                retained["summary"] = "This typed task requires its current policy-bound hosted worker; no legacy review was run."
+                return retained, 409
             return _run_admin_review(binding_id, args.get("work_item_id"), context,
                                      expected_version=args.get("expected_version") or "")
-        result, status = get_work_item(binding_id, args.get("work_item_id"))
+        result, status = get_work_item(binding_id, args.get("work_item_id"), read_bounded=bounded)
         return _admin_summary(result), status
     if tool == "admin_work_list":
-        result, status = list_work_items(binding_id, include_closed=bool(args.get("include_closed")))
+        result, status = list_work_items(binding_id, include_closed=bool(args.get("include_closed")), read_bounded=bounded)
         if result.get("success"):
             result["summary"] += "\nSay `complete AWI-ID` when one is finished."
         return result, status
@@ -155,7 +195,9 @@ def _admin_summary(result):
                 answer += f" Provider reset: {source['source_retry_at']}."
         result["summary"] = (f"{item['work_item_id']} | {item['status']} | {item['title']}\n"
                              f"{answer}\nNext: {item['next_action']}").strip()
-        if item["status"] in {"waiting_external", "waiting_owner"} and item["assigned_agent"] == "charlie-release-auditor":
+        if (item["status"] in {"waiting_external", "waiting_owner"}
+                and item["assigned_agent"] == "charlie-release-auditor"
+                and "admin_task" not in (item.get("evidence") or {})):
             result["reply_markup"] = {"inline_keyboard": [[{
                 "text": "Retry read-only review", "callback_data": f"aw:{item['work_item_id']}:{work_version(item)}",
             }]]}
@@ -184,6 +226,50 @@ def _run_admin_review(binding_id, work_item_id, context, *, expected_version="")
         return {"success": False, "status": "work_item_result_readback_failed",
                 "summary": "The result was saved, but independent ledger readback failed. I cannot confirm completion."}, 503
     return _admin_summary(readback), status
+
+
+def execute_admin_task(binding_id, work_item_id, *, worker_lease=None, expected_version="",
+                       guard=None, database_url=None, connect_factory=None):
+    """Fixed hosted-worker entry; not a new Telegram intent or arbitrary executor."""
+    import math
+    from modules.charlie.executive_store import _ceo_lease
+    if (not _ceo_lease(worker_lease) or worker_lease["binding_id"] != binding_id
+            or not callable(guard) or not callable(getattr(guard, "remaining_seconds", None))):
+        return {"success": False, "status": "admin_task_current_guard_required"}, 403
+    try:
+        remaining = guard.remaining_seconds()
+        if (type(remaining) not in (int, float) or not math.isfinite(remaining)
+                or remaining < 75 or guard() is not True):
+            return {"success": False, "status": "admin_task_current_guard_required"}, 403
+    except Exception:
+        return {"success": False, "status": "admin_task_current_guard_required"}, 403
+    claimed, status = claim_typed_worker_run(binding_id, work_item_id,
+        worker_lease=worker_lease, expected_version=expected_version,
+        database_url=database_url, connect_factory=connect_factory)
+    if status >= 400:
+        return claimed, status
+    try:
+        remaining = guard.remaining_seconds()
+        current = (type(remaining) in (int, float) and math.isfinite(remaining)
+            and remaining >= 65 and guard() is True)
+    except Exception:
+        current = False
+    if not current:
+        return {"success": False, "status": "admin_task_claim_held_reconciliation_required",
+            "reconciliation_required": True, "retry_permitted": False,
+            "lease": dict(worker_lease), "command_id": claimed["command_id"],
+            "work_item_id": work_item_id, "run_claim": claimed["run_claim"]}, 409
+    task = claimed["task"]
+    delegated, code = delegate_to_agent("charlie-release-auditor", {
+        "goal": "Read stable pull-request metadata and changed-file scope; no release authorization.",
+        "capability": ADMIN_TASK_CAPABILITY, "known_context": task["arguments"],
+        "required_freshness": "live", "authority": "read_only",
+    })
+    if code >= 400:
+        delegated = {**delegated, "success": False}
+    return record_typed_worker_result(binding_id, work_item_id, worker_lease=worker_lease,
+        command_id=claimed["command_id"], expected_run_id=claimed["run_claim"], result=delegated,
+        database_url=database_url, connect_factory=connect_factory)
 
 
 def _classify_portfolio(args, runtime_context=None):

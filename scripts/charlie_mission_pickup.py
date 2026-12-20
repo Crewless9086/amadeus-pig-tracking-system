@@ -2265,38 +2265,166 @@ def _send_notification(level, title, message, mission_id=""):
 
 
 def _deliver_executive_outbox():
+    import uuid
+
     policy = private_policy()
     if policy.get("enabled"):
         queue_due_private_briefs()
         queue_due_private_followups()
-    claimed, status_code = claim_pending_outbox(limit=10)
+    claimed, status_code = claim_pending_outbox(
+        limit=10, owner_chat_id=policy.get("owner_chat_id"),
+    )
     if status_code >= 400:
         return claimed
     delivered = []
+    ceo_events = {
+        "private_ceo_follow_up", "private_ceo_brief", "private_ceo_weekly_review",
+    }
     for item in claimed.get("items", []):
+        event_type = str(item.get("event_type") or "")
+        if event_type in ceo_events:
+            delivered.append({
+                "outbox_id": item.get("outbox_id"), "sent": False,
+                "provider_verified": False, "transport_acknowledged": False,
+                "completion_accepted": False, "uncertain": False,
+                "status": "dedicated_ceo_consumer_required",
+            })
+            continue
+        attempt = item.get("attempt_count")
+        claim_id = item.get("claim_id")
+        try:
+            claim_valid = (
+                type(attempt) is int and attempt > 0
+                and isinstance(claim_id, str)
+                and str(uuid.UUID(claim_id)) == claim_id.lower()
+            )
+        except (ValueError, TypeError, AttributeError):
+            claim_valid = False
+        if not claim_valid:
+            delivered.append({
+                "outbox_id": item.get("outbox_id"), "sent": False,
+                "provider_verified": False, "transport_acknowledged": False,
+                "completion_accepted": False, "uncertain": False,
+                "status": "outbox_claim_fence_invalid",
+            })
+            continue
         payload = item.get("payload") if isinstance(item.get("payload"), dict) else {}
         private_text = payload.get("private_text")
+        private_item = event_type.startswith("private_") or "private_text" in payload
         reply_markup = None
-        if not private_text and item.get("event_type") != "private_executive_brief":
+        if not private_item and not private_text and event_type != "private_executive_brief":
             mission_id = str(payload.get("mission_id") or "")
             loaded, loaded_status = get_mission(mission_id) if mission_id else ({}, 404)
             mission = loaded.get("mission") if loaded_status < 400 and isinstance(loaded.get("mission"), dict) else {}
             private_text = _executive_owner_decision_text(payload, mission)
             reply_markup = _executive_owner_decision_keyboard(payload, mission)
-        if policy.get("enabled") and private_text:
-            _send_result, send_status = send_private_telegram_message(
-                policy.get("owner_chat_id"), private_text, reply_markup=reply_markup,
-            )
-            exit_code = 0 if send_status < 400 else 1
+        private_text_valid = isinstance(private_text, str) and bool(private_text.strip())
+        current_policy = private_policy()
+        owner_chat = str(current_policy.get("owner_chat_id") or "").strip()
+        canonical_chat = str(item.get("canonical_chat_id") or "").strip()
+        canonical_binding = str(item.get("canonical_binding_id") or "").strip()
+        owner_verified = (
+            item.get("private_owner_verified") is True
+            and bool(canonical_binding) and bool(owner_chat)
+            and canonical_chat == owner_chat
+            and (payload.get("chat_id") is None or str(payload["chat_id"]).strip() == owner_chat)
+            and (payload.get("binding_id") is None or str(payload["binding_id"]).strip() == canonical_binding)
+        )
+        sent = False
+        provider_verified = False
+        transport_acknowledged = False
+        send_attempted = False
+        uncertain = False
+        receipt = None
+        error = ""
+        if private_item and (not current_policy.get("enabled") or not owner_verified or not private_text_valid):
+            error = "private_owner_or_payload_not_ready"
+        elif current_policy.get("enabled") and owner_verified and private_text_valid:
+            send_attempted = True
+            try:
+                send_result, send_status = send_private_telegram_message(
+                    owner_chat, private_text, reply_markup=reply_markup,
+                )
+                message_id = send_result.get("telegram_message_id") if isinstance(send_result, dict) else None
+                telegram_date = send_result.get("telegram_date") if isinstance(send_result, dict) else None
+                telegram_chat = send_result.get("telegram_chat_id") if isinstance(send_result, dict) else None
+                provider_verified = (
+                    type(send_status) is int and send_status == 200
+                    and isinstance(send_result, dict)
+                    and send_result.get("success") is True
+                    and send_result.get("status") == "private_telegram_sent"
+                    and type(message_id) is int and message_id > 0
+                    and type(telegram_date) is int and telegram_date > 0
+                    and type(telegram_chat) in (str, int)
+                    and str(telegram_chat) == owner_chat
+                )
+                if provider_verified:
+                    sent = True
+                    receipt = {
+                        "telegram_message_id": message_id,
+                        "telegram_chat_id": owner_chat,
+                        "telegram_date": telegram_date,
+                    }
+                elif (
+                    isinstance(send_result, dict) and send_result.get("success") is False
+                    and type(send_status) is int
+                    and (send_status, send_result.get("status")) in {
+                        (502, "private_telegram_rejected"),
+                        (503, "private_charlie_not_ready"),
+                    }
+                ):
+                    error = send_result["status"]
+                else:
+                    uncertain = True
+                    error = "private_provider_receipt_unknown"
+            except Exception:
+                uncertain = True
+                error = "private_provider_send_unknown"
         else:
-            exit_code = _send_notification(
-                "needs_owner_approval",
-                "CHARLIE needs an owner decision",
-                str(payload.get("reason") or payload.get("block_class") or "A genuine owner decision is required."),
-                mission_id=payload.get("mission_id", ""),
+            send_attempted = True
+            try:
+                exit_code = _send_notification(
+                    "needs_owner_approval",
+                    "CHARLIE needs an owner decision",
+                    str(payload.get("reason") or payload.get("block_class") or "A genuine owner decision is required."),
+                    mission_id=payload.get("mission_id", ""),
+                )
+                transport_acknowledged = type(exit_code) is int and exit_code == 0
+                sent = transport_acknowledged
+                if not transport_acknowledged:
+                    uncertain = True
+                    error = f"notify_exit_{exit_code}" if type(exit_code) is int else "legacy_transport_result_invalid"
+            except Exception:
+                uncertain = True
+                error = "legacy_transport_unknown"
+        completion_accepted = False
+        completion_status = "outbox_completion_unknown"
+        try:
+            completed, completed_status = complete_outbox(
+                item.get("outbox_id"), sent=sent, error=error,
+                uncertain=uncertain, delivery_receipt=receipt,
+                expected_attempt=attempt, expected_claim_id=claim_id,
             )
-        complete_outbox(item.get("outbox_id"), sent=exit_code == 0, error="" if exit_code == 0 else f"notify_exit_{exit_code}")
-        delivered.append({"outbox_id": item.get("outbox_id"), "sent": exit_code == 0})
+            completion_accepted = (
+                isinstance(completed, dict) and completed.get("success") is True
+                and type(completed_status) is int and completed_status < 400
+                and completed.get("status") in ({"sent"} if sent else {"failed", "dead_letter"})
+            )
+            if completion_accepted:
+                completion_status = completed["status"]
+            else:
+                completion_status = "outbox_completion_not_accepted"
+        except Exception:
+            completion_status = "outbox_completion_unknown"
+        delivered.append({
+            "outbox_id": item.get("outbox_id"),
+            "sent": sent and completion_accepted,
+            "provider_verified": provider_verified,
+            "transport_acknowledged": transport_acknowledged,
+            "completion_accepted": completion_accepted,
+            "uncertain": uncertain or (send_attempted and not completion_accepted),
+            "status": completion_status,
+        })
     return {"success": True, "status": "outbox_delivery_complete", "delivered": delivered}
 
 

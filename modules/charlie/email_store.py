@@ -34,13 +34,15 @@ def _connection_target(database_url):
 
 
 @contextmanager
-def transaction(*, database_url=None, connect_factory=None, read_only=False):
+def transaction(*, database_url=None, connect_factory=None, read_only=False, repeatable_read=False):
     """Client-bounded first SQL, then effective transaction-local minima.
 
     Supabase's transaction pooler can ignore startup options. Every connection
     establishes and verifies these bounds inside its own transaction instead.
     No session-wide/default configuration changes, no network work under locks.
     """
+    if type(repeatable_read) is not bool:
+        raise GmailError("gmail_database_repeatable_read_invalid")
     target, fields, disposable = _connection_target(database_url)
     with _connect(target, connect_factory) as connection:
         params = connection.info.get_parameters()
@@ -62,7 +64,8 @@ def transaction(*, database_url=None, connect_factory=None, read_only=False):
         timer.start()
         try:
             with connection.cursor() as cursor:
-                cursor.execute("set transaction " + ("read only" if read_only else "read write"))
+                cursor.execute("set transaction " + ("isolation level repeatable read " if repeatable_read else "")
+                    + ("read only" if read_only else "read write"))
                 cursor.execute("""select pg_backend_pid(),
                     current_setting('statement_timeout')::interval,
                     current_setting('lock_timeout')::interval,

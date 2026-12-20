@@ -96,6 +96,8 @@ from modules.sales.sam_live_stock_operating_loop import start_sam_live_stock_ope
 start_sam_live_stock_operating_loop()
 from modules.charlie.email_runtime import start_email_runtime
 start_email_runtime()
+from modules.charlie.executive_runtime import start_ceo_runtime
+start_ceo_runtime()
 
 
 @app.context_processor

@@ -1,4 +1,5 @@
 import unittest
+import copy
 from concurrent.futures import ThreadPoolExecutor
 from threading import Lock
 from unittest.mock import patch
@@ -42,7 +43,7 @@ class FakeStore:
         row = {"message_id": f"MSG-{len(self.messages)}", "role": role, "content": content}
         self.messages.append(row)
         return row, 201
-    def recent_context(self, thread): return {"messages": self.messages, "open_context": {}}, 200
+    def recent_context(self, thread): return {"messages": self.messages, "open_context": copy.deepcopy(self.context)}, 200
     def record_intent(self, thread, message, intent):
         self.intents.append(intent)
         return {"intent_id": "INTENT-1"}, 201
@@ -52,8 +53,12 @@ class FakeStore:
         return {"bundle_id": "BUNDLE-1"}, 201
     def decide_bundle(self, bundle, decision): return {"success": True, "status": decision, "bundle_id": bundle}, 200
     def remember_preference(self, key, value, message, approved=False): return {"success": True, "status": "approved"}, 200
-    def update_thread_context(self, thread, context, summary=""):
-        self.context = context
+    def update_thread_context(self, thread, context, summary="", append_scheduled_read=None):
+        scheduled = copy.deepcopy(self.context.get("scheduled_reads_v1") or [])
+        if append_scheduled_read is not None:
+            scheduled.append(copy.deepcopy(append_scheduled_read))
+        self.context.update(context)
+        self.context["scheduled_reads_v1"] = scheduled
         return {"success": True, "status": "context_updated"}, 200
 
 
@@ -67,7 +72,7 @@ class CharliePrivateRuntimeTests(unittest.TestCase):
         self.sent = []
         self.sender = lambda chat, text, **kwargs: (self.sent.append((chat, text, kwargs)) or {"success": True, "status": "sent"}, 200)
 
-    @patch("modules.charlie.private_runtime.execute_private_tool", return_value=({"summary": "CORE is healthy."}, 200))
+    @patch("modules.charlie.private_executive.execute_private_tool", return_value=({"summary": "CORE is healthy."}, 200))
     def test_duplicate_update_sends_exactly_once(self, _tool):
         first, code = handle_private_telegram_webhook(payload("1"), HEADERS, environ=ENV, sender=self.sender, store=self.store)
         duplicate, duplicate_code = handle_private_telegram_webhook(payload("1"), HEADERS, environ=ENV, sender=self.sender, store=self.store)
@@ -199,11 +204,13 @@ class CharliePrivateRuntimeTests(unittest.TestCase):
         self.assertEqual(self.store.context["active_subject"]["mission_id"], "M-12345678")
 
     def test_follow_up_is_persisted_without_business_action(self):
-        result, code = handle_private_telegram_webhook(payload("8", "Check CORE again in 20 minutes"), HEADERS, environ=ENV, sender=self.sender, store=self.store)
+        result, code = handle_private_telegram_webhook(payload("8", "Check CORE status in 20 minutes"), HEADERS, environ=ENV, sender=self.sender, store=self.store)
         self.assertEqual(code, 200)
         self.assertIn("20 minute", result["reply"])
         self.assertEqual(self.store.context["stage"], "monitoring")
-        self.assertEqual(self.store.context["pending_follow_ups"][0]["status"], "pending")
+        self.assertEqual(self.store.context["scheduled_reads_v1"][0]["status"], "pending")
+        self.assertEqual(self.store.context["scheduled_reads_v1"][0]["read_spec"]["intent_type"], "read_core_status")
+        self.assertEqual(self.store.context["scheduled_reads_v1"][0]["binding_id"], "OWNER")
 
 
 if __name__ == "__main__":

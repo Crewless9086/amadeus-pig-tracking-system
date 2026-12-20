@@ -18,6 +18,40 @@ Authenticated Telegram mission callbacks claim their `update_id` before mutation
 
 SAM conversation learning is grouped by conversation and classified before reaching owner attention. Learning-only corrections remain read-only improvement evidence and are excluded from pending owner-decision counts.
 
+## Hosted private CEO follow-through
+
+The approved CEO programme reuses the owner's existing mission, Admin work,
+private conversation, command, event and notification records. The hosted
+worker is a separate, default-disabled application entry; it must not start a
+local CORE runner or watchdog. A coordination lease does not authorize an action.
+Each action requires the current explicit owner, policy, resource, capability,
+goal and limit checks. Global goals or policies are not adopted by inference.
+
+The hosted cadence reconciles retained work every fifteen minutes and checks
+native wake state between sweeps. Approved private reports are 07:00 and 17:30
+SAST, with Monday's 07:00 report incorporating the weekly review. A slot before
+the canonical activation time is ineligible; restart does not create catch-up
+messages. Existing Gmail 08:00 and legacy 06:30 subscriptions retain independent
+identities and history.
+
+Typed follow-ups retain their original target. Source-read completion, queued
+notification, provider-confirmed delivery and business completion are distinct
+states. Unknown execution or delivery is held for reconciliation, never reset
+for blind replay. Retired delivered projections retain their complete lifecycle
+in the existing canonical command ledger.
+
+The first hosted capability slice performs deterministic reads of retained
+Gmail/Admin evidence and bounded metadata reviews of positive PR numbers in the
+approved repository. It does not turn email text into authority or grant a
+release, customer send, calendar action, payment or farm write. Unsupported work
+remains visibly held. Existing private-chat models and budget reservations remain
+unchanged; no paid autonomous synthesis is implied by this slice.
+
+Source tests and deployment are separate from operational acceptance. The
+unattended 72-hour proving period begins only after the actual revision, worker,
+owner-bound activation, model and budget are verified. Preserve the completed
+Gmail/Telegram acceptance and its remaining coverage limits independently.
+
 ## Mission Contract
 
 ### Portfolio admission and execution eligibility

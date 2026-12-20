@@ -1,5 +1,17 @@
 # Vault Brain Changelog
 
+## 2026-12-20 - Hosted private CEO follow-through source
+
+Prepare the approved hosted CEO programme on the existing private conversation,
+Admin work, policy/command, event and outbox rails. Add disabled per-owner worker
+coordination, typed follow-ups, deterministic private reporting, bounded PR
+metadata delegation and fenced delivery/recovery. Preserve existing Gmail,
+Telegram, ROOTLINE, model/budget, local CORE startup and protected release gates.
+
+The generated migration filename and source tests do not establish production
+DDL, enabled policy, deployment, provider delivery or a 72-hour unattended result.
+Those require separate actual revision, activation and operational receipts.
+
 ## 2026-12-12 - Focused ROOTLINE notification-candidate index
 
 Prepare one ordered partial index for the existing eight equipment-transition

@@ -62,6 +62,8 @@ def _admin_semantic_family(text, context, deterministic=None):
     candidate = deterministic if deterministic is not None else _deterministic_plan(text, context)
     if _admin_subject(text, context) or "admin_work" in candidate["type"]:
         return True
+    if re.search(r"\bPR(?=\b|#|\d)|(?<!\w)#[0-9]+|github\.com/[^\s]+/pull/", text, re.I):
+        return True
     return bool(re.search(r"\b(?:review|check|audit|inspect|assess|hersien|kontroleer|ondersoek)\b", text, re.I)
         and re.search(r"\bPR(?=\b|#|\d)|(?<!\w)#|https?://|[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", text, re.I))
 
@@ -206,7 +208,7 @@ def _admin_ambiguous(text):
     return bool(re.search(r"[?\"“”]|\b(?:not|never|don't|dont|do not|if|unless|when|until|before|after|once|provided|assuming|later|tomorrow|sodra|mits|nadat|voordat|nie|moenie|as|indien|tensy|wanneer|eers|deploy|merge|migrate|restart|delete|send|publish|pay)\b", text, re.I))
 
 
-def _release_review_target_matches(text, *, require_pr=False):
+def _release_review_target_matches(text, *, require_pr=False, expected_number=1498):
     """Consume complete target tokens; never accept a matching substring."""
     from urllib.parse import urlsplit
     repository = "crewless9086/amadeus-pig-tracking-system"
@@ -221,13 +223,13 @@ def _release_review_target_matches(text, *, require_pr=False):
         except ValueError:
             return False
         path = url.path.rstrip("/").lower()
-        expected = "/" + repository + "/pull/1498"
-        api_expected = "/repos/" + repository + "/pulls/1498"
+        expected = "/" + repository + "/pull/" + str(expected_number)
+        api_expected = "/repos/" + repository + "/pulls/" + str(expected_number)
         if (url.username or url.password or port not in (None, 443)
                 or not ((url.hostname == "github.com" and path in (expected, expected + "/files"))
                         or (url.hostname == "api.github.com" and path == api_expected))):
             return False
-        numbers.append("1498")
+        numbers.append(str(expected_number))
         remainder = remainder.replace(raw, "")
     # A PR marker owns its entire following token, including malformed suffixes.
     for marker in re.finditer(r"\bPR(?=\b|#|\d)", remainder, re.I):
@@ -254,7 +256,7 @@ def _release_review_target_matches(text, *, require_pr=False):
         if not relative:
             return False
         numbers.append(relative.group(1))
-    return (not require_pr or bool(numbers)) and all(number == "1498" for number in numbers)
+    return (not require_pr or bool(numbers)) and all(number == str(expected_number) for number in numbers)
 
 
 def _admin_plan(text, subject):
@@ -325,6 +327,8 @@ def _validated_initial_admin_semantics(text, result):
             or result.get("risk_flags") or _protected_action(text)):
         return _admin_clarification()
     args = result.get("args") if isinstance(result.get("args"), dict) else {}
+    if args.get("worker_type") == "github_pr_scope_read":
+        return _validated_typed_pr_semantics(text, result)
     if kind == "read_admin_work_items":
         closed = args.get("include_closed", False)
         return _intent(kind, confidence, {"include_closed": closed}) if type(closed) is bool else _admin_clarification()
@@ -358,8 +362,36 @@ def _validated_initial_admin_semantics(text, result):
         "details": text[:4000], "worker_type": worker}, explicit=True)
 
 
+def _validated_typed_pr_semantics(text, result):
+    """Semantic request first; source target and protected-effect checks remain deterministic."""
+    args = result.get("args") if isinstance(result.get("args"), dict) else {}
+    confidence = result.get("confidence")
+    if (result.get("type") != "create_admin_work_item"
+            or type(confidence) not in (int, float) or not math.isfinite(confidence)
+            or not .96 <= confidence <= 1 or result.get("risk_flags")
+            or result.get("explicit_owner_command") is not True
+            or result.get("administrative_meaning") != {"speech_act": "request", "polarity": "affirmative",
+                "conditional": False, "desired_state": "create"}
+            or result["administrative_meaning"].get("conditional") is not False
+            or set(args) != {"worker_type", "repository", "pull_request_number"}
+            or args.get("worker_type") != "github_pr_scope_read"
+            or args.get("repository") != "Crewless9086/amadeus-pig-tracking-system"
+            or type(args.get("pull_request_number")) is not int
+            or not 1 <= args["pull_request_number"] <= 2147483647
+            or _protected_action(text) or _admin_ambiguous(text.rstrip("? "))
+            or re.match(r"^(?:is|was|has|have|did|het)\b", text.strip(), re.I)
+            or re.match(r"^(?:PR\s*#?\s*[0-9]+|#[0-9]+)\s+(?:is|was|looks|seems|lyk|het)\b", text.strip(), re.I)
+            or not _release_review_target_matches(text, require_pr=True, expected_number=args["pull_request_number"])):
+        return _admin_clarification()
+    return _intent("create_admin_work_item", confidence, {
+        "worker_type": "github_pr_scope_read", "repository": args["repository"],
+        "pull_request_number": args["pull_request_number"],
+        "title": f"Read PR #{args['pull_request_number']} metadata and changed-file scope",
+        "details": text[:4000]}, explicit=True)
+
+
 ADMINISTRATIVE_OUTPUT_CONTRACT = {
-    "version": "charlie_admin_semantic_output_v1",
+    "version": "charlie_admin_semantic_output_v2",
     "envelope": {"type": "one allowed intent", "confidence": "finite JSON number 0..1; uncertain means clarify",
         "args": "object conforming to the selected intent below", "risk_flags": "array; never hide a protected effect",
         "explicit_owner_command": "advisory only; backend independently validates owner, source, target and effect"},
@@ -367,7 +399,7 @@ ADMINISTRATIVE_OUTPUT_CONTRACT = {
         "exact_fields": {"speech_act": "request|question|report|conditional", "polarity": "affirmative|negative",
             "conditional": "JSON boolean", "desired_state": "create|done|resume|read|other"}},
     "intents": {
-        "create_admin_work_item": {"args": {"worker_type": "empty string for a retained commitment; release_pr_scope_review ONLY for the closed readonly review below"},
+        "create_admin_work_item": {"args": {"worker_type": "empty for a retained commitment; release_pr_scope_review for legacy1498; github_pr_scope_read for the typed readonly review below"},
             "meaning": "desired_state=create; a genuine affirmative unconditional owner request",
             "source_content": "Backend derives title/details from owner_text and the fixed review title; proposed title/details never replace the source."},
         "read_admin_work_items": {"args": {"include_closed": "JSON boolean: true for completed/all work, otherwise false"}},
@@ -377,6 +409,11 @@ ADMINISTRATIVE_OUTPUT_CONTRACT = {
     "closed_readonly_review": {"repository": "Crewless9086/amadeus-pig-tracking-system", "pull_request_number": 1498,
         "worker_type": "release_pr_scope_review", "selection": "Initial owner request to review/check/audit this exact PR without an existing AWI: create_admin_work_item with this worker_type, not investigate or generic tracking.",
         "limits": "File-scope review only. No merge, deploy, migration, permission, customer, money or farm action. Conflicting/malformed target references require clarification."},
+    "typed_readonly_review": {"worker_type": "github_pr_scope_read",
+        "args_exact_fields": {"worker_type": "github_pr_scope_read", "repository": "Crewless9086/amadeus-pig-tracking-system",
+            "pull_request_number": "positive JSON integer copied from the exact single source target"},
+        "selection": "A genuine unconditional natural English/Afrikaans request to read PR metadata/changed files. Confidence at least .96, explicit_owner_command true, no risk flags; uncertain/question-as-status/negated/conditional/conflicting target means clarify.",
+        "limits": "Read-only metadata, not release readiness. Never supply policy, goal, binding, descriptor, command, lease or approval IDs; backend resolves current owner-bound policy and goal. No arbitrary repository or effects."},
     "retained_item_rule": "If admin_target identifies an existing AWI, use its read/complete/resume intent. Never create a replacement for a retry or status request. Ambiguous target: clarify.",
     "callback_rule": "Do not invent expected_version, receipt, lease, owner binding or callback data; versioned retry-card identity is enforced by the existing backend callback path.",
     "uncertainty": "Return clarify with args.question for unavailable, uncertain, negated, conditional or contradictory action meaning; no alternative authority."}
