@@ -14,7 +14,9 @@ for name, obj in vars(security).items():
     if hasattr(obj, "_fixture_function_marker") or hasattr(obj, "_pytestfixturefunction"):
         globals()[name] = obj
 
-ALL = rail.ALLOWLIST
+GMAIL_INDEX, = (index for index, item in enumerate(rail.ALLOWLIST)
+                if item.migration_id == email.MIGRATION_ID)
+ALL = rail.ALLOWLIST[:GMAIL_INDEX + 1]
 
 
 @pytest.fixture(autouse=True)
@@ -27,7 +29,8 @@ def clear_email_fixture():
             db.execute("drop table if exists public.charlie_admin_work_items")
     cleanup()
     try:
-        yield
+        with patch.object(rail, "ALLOWLIST", ALL):
+            yield
     finally:
         cleanup()
 
