@@ -25,7 +25,8 @@ def functions(name, namespace, constants=()):
     selected = []
     for node in ast.parse(SOURCES[name]).body:
         if isinstance(node, (ast.FunctionDef, ast.ClassDef)):
-            if name == "private_runtime" and node.name != "_handle_message":
+            if name == "private_runtime" and node.name not in {"_handle_message", "_handle_email_reply",
+                    "_email_feedback_context", "_email_feedback_failure"}:
                 continue
             selected.append(node)
         elif isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id in constants for t in node.targets):
@@ -106,6 +107,14 @@ class LoopTests(unittest.TestCase):
 
     def test_closed_descriptor_covers_all_existing_reads_and_preserves_exact_target(self):
         reads = {name for name in TOOLS if name.startswith("read_")}
+        # Delivered-card feedback is manual-only; never widen automatic scope.
+        manual_only = {"read_email_feedback"}
+        self.assertLessEqual(manual_only, reads)
+        for name in manual_only:
+            self.assertNotIn(name, self.exec["CEO_SCHEDULABLE_READ_RESOURCES"])
+            with self.assertRaisesRegex(ValueError, "scheduled_read_binding_or_capability_required"):
+                self.descriptor(name)
+        reads -= manual_only
         self.assertEqual(reads, set(self.exec["CEO_SCHEDULABLE_READ_RESOURCES"]))
         for name in sorted(reads):
             with self.subTest(read=name):
