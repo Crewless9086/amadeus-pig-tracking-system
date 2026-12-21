@@ -182,10 +182,16 @@ def list_work_items(binding_id, *, include_closed=False, limit=20, database_url=
                     limit %(limit)s
                 """, {"binding": binding_id, "closed": bool(include_closed), "limit": limit})
                 rows = cursor.fetchall()
+                email_ids = [str(row[0]) for row in rows if row[5] == "charlie-admin"]
+                feedback = project_email_owner_feedback(cursor, binding_id, email_ids) if email_ids else {}
     except Exception as exc:
         return {"success": False, "status": "work_item_list_failed", "error_type": type(exc).__name__, "items": []}, 503
     items = [_item(row) for row in rows]
+    for item in items:
+        if item["work_item_id"] in feedback:
+            item["owner_feedback"] = feedback[item["work_item_id"]]
     return {"success": True, "status": "work_items_ready", "items": items,
+            "owner_feedback": list(feedback.values()),
             "summary": _summary(items, include_closed=include_closed)}, 200
 
 
@@ -292,11 +298,17 @@ def get_work_item(binding_id, work_item_id, *, database_url=None, connect_factor
                                "where binding_id=%(binding)s and work_item_id=%(id)s",
                                {"binding": binding_id, "id": work_item_id})
                 row = cursor.fetchone()
+                feedback = (project_email_owner_feedback(cursor, binding_id, [str(row[0])])
+                            if row and row[5] == "charlie-admin" else {})
     except Exception as exc:
         return {"success": False, "status": "work_item_read_failed", "error_type": type(exc).__name__}, 503
     if not row:
         return {"success": False, "status": "work_item_not_found"}, 404
-    return {"success": True, "status": "work_item_ready", "work_item": _item(row)}, 200
+    item = _item(row)
+    if item["work_item_id"] in feedback:
+        item["owner_feedback"] = feedback[item["work_item_id"]]
+    return {"success": True, "status": "work_item_ready", "work_item": item,
+            "owner_feedback": list(feedback.values())}, 200
 
 
 def work_version(item):
@@ -621,10 +633,151 @@ def _item(row):
     }
 
 
+def validated_email_owner_feedback(value):
+    """Closed read-result data, never an action, permission or completion claim."""
+    if not isinstance(value, list) or len(value) > 100:
+        raise ValueError("email_owner_feedback_projection_invalid")
+    result, seen = [], set()
+    for item in value:
+        keys = {"version", "work_item_id", "source_sha256", "entries", "has_more",
+                "assessment_only", "write_authority", "business_completed"}
+        if (not isinstance(item, dict) or set(item) != keys
+                or item["version"] != "email_owner_feedback_projection_v1"
+                or not isinstance(item["work_item_id"], str) or not WORK_ID.fullmatch(item["work_item_id"])
+                or not isinstance(item["source_sha256"], str) or not re.fullmatch(r"[0-9a-f]{64}", item["source_sha256"])
+                or item["work_item_id"] in seen or type(item["has_more"]) is not bool
+                or item["assessment_only"] is not True or item["write_authority"] is not False
+                or item["business_completed"] is not False or not isinstance(item["entries"], list)
+                or not 1 <= len(item["entries"]) <= 5):
+            raise ValueError("email_owner_feedback_projection_invalid")
+        seen.add(item["work_item_id"])
+        intent_ids = set()
+        for entry in item["entries"]:
+            if (not isinstance(entry, dict) or set(entry) != {"intent_id", "owner_message_id", "recorded_at",
+                    "kind", "note", "recorded_card_version", "current_card_version_matches"}
+                    or not isinstance(entry["intent_id"], str) or not re.fullmatch(r"INT-[A-F0-9]{20}", entry["intent_id"])
+                    or entry["intent_id"] in intent_ids or not isinstance(entry["owner_message_id"], str)
+                    or not re.fullmatch(r"MSG-[A-F0-9]{20}", entry["owner_message_id"])
+                    or not isinstance(entry["recorded_at"], str) or not 1 <= len(entry["recorded_at"]) <= 64
+                    or not isinstance(entry["kind"], str) or entry["kind"] not in {"note", "useful", "irrelevant"}
+                    or not isinstance(entry["note"], str) or len(entry["note"]) > 1200 or "\x00" in entry["note"]
+                    or (entry["kind"] == "note" and not entry["note"].strip())
+                    or (entry["kind"] != "note" and entry["note"] != "")
+                    or not isinstance(entry["recorded_card_version"], str)
+                    or not re.fullmatch(r"[A-F0-9]{12}", entry["recorded_card_version"])
+                    or type(entry["current_card_version_matches"]) is not bool):
+                raise ValueError("email_owner_feedback_projection_invalid")
+            intent_ids.add(entry["intent_id"])
+        result.append(json.loads(json.dumps(item, ensure_ascii=False, allow_nan=False)))
+    return result
+
+
+def project_email_owner_feedback(cursor, binding_id, work_item_ids):
+    """Read at most five executed canonical assertions per selected current-source AWI."""
+    if (not isinstance(binding_id, str) or not binding_id or len(binding_id) > 128
+            or not isinstance(work_item_ids, list) or len(work_item_ids) > 100
+            or any(not isinstance(value, str) or not WORK_ID.fullmatch(value) for value in work_item_ids)):
+        raise ValueError("email_owner_feedback_scope_invalid")
+    selected = list(dict.fromkeys(work_item_ids))
+    if not selected:
+        return {}
+    cursor.execute("""with current_owner as (
+            select t.thread_id from public.charlie_owner_bindings b
+            join public.charlie_conversation_threads t on t.binding_id=b.binding_id and t.status='active'
+            where b.binding_id=%(binding)s and b.status='active'
+        )
+        select w.work_item_id,w.binding_id,o.thread_id,s.source_sha256,w.status,w.updated_at,w.worker_run_id,
+               i.intent_id,i.owner_message_id,i.args_json,i.completed_at
+        from public.charlie_admin_work_items w
+        join public.charlie_email_sources s on s.binding_id=w.binding_id and s.work_item_id=w.work_item_id
+        join public.charlie_conversation_messages m on m.message_id=w.source_message_id
+        join current_owner o on o.thread_id=m.thread_id
+        cross join lateral (
+            select f.intent_id,f.owner_message_id,f.args_json,f.completed_at
+            from public.charlie_owner_intents f
+            join public.charlie_conversation_messages om on om.message_id=f.owner_message_id
+                and om.thread_id=f.thread_id and om.role='owner'
+            where f.thread_id=o.thread_id and f.intent_type='email_owner_feedback_v1'
+              and f.status='executed' and f.confidence=1 and f.completed_at is not null
+              and f.risk_flags_json='[]'::jsonb
+              and f.args_json->>'work_item_id'=w.work_item_id
+              and f.args_json->>'source_sha256'=s.source_sha256
+            order by f.completed_at desc,f.intent_id desc limit 6
+        ) i
+        where w.binding_id=%(binding)s and w.work_item_id=any(%(work_ids)s)
+          and w.assigned_agent='charlie-admin' and s.mailbox='charlnieuwendyk@gmail.com'
+          and s.status='assessed' and m.role='tool' and m.metadata_json->>'source'='gmail'
+          and m.metadata_json->>'mailbox'=s.mailbox and m.metadata_json->>'thread_id'=s.thread_id
+          and (select count(*) from current_owner)=1
+        order by w.work_item_id,i.completed_at desc,i.intent_id desc limit %(row_limit)s""",
+        {"binding": binding_id, "work_ids": selected, "row_limit": len(selected) * 6})
+    rows = cursor.fetchall()
+    if len(rows) > len(selected) * 6:
+        raise ValueError("email_owner_feedback_bound_exceeded")
+    from modules.charlie.email_store import email_feedback_version
+    projected, seen = {}, set()
+    for row in rows:
+        if len(row) != 11:
+            raise ValueError("email_owner_feedback_row_invalid")
+        work, owner, thread, source, status, updated, run, intent, message, args, recorded = row
+        if (work not in selected or owner != binding_id or not isinstance(thread, str) or not thread
+                or not isinstance(args, dict) or set(args) != {"work_item_id", "source_sha256", "version", "kind", "note"}
+                or args["work_item_id"] != work or args["source_sha256"] != source
+                or not isinstance(message, str) or intent != stable_id("INT", "email_feedback", binding_id, message, work)
+                or intent in seen or not hasattr(recorded, "isoformat")):
+            raise ValueError("email_owner_feedback_identity_invalid")
+        seen.add(intent)
+        current = email_feedback_version(binding_id, work, source, status, updated, run)
+        entry = {"intent_id": intent, "owner_message_id": message, "recorded_at": recorded.isoformat(),
+            "kind": args["kind"], "note": args["note"], "recorded_card_version": args["version"],
+            "current_card_version_matches": args["version"] == current}
+        item = projected.setdefault(work, {"version": "email_owner_feedback_projection_v1", "work_item_id": work,
+            "source_sha256": source, "entries": [], "has_more": False,
+            "assessment_only": True, "write_authority": False, "business_completed": False})
+        if item["source_sha256"] != source:
+            raise ValueError("email_owner_feedback_source_ambiguous")
+        if len(item["entries"]) < 5:
+            item["entries"].append(entry)
+        else:
+            item["has_more"] = True
+    return {item["work_item_id"]: item for item in validated_email_owner_feedback(list(projected.values()))}
+
+
+def email_owner_feedback_lines(value, limit=3):
+    """Bounded private rendering of quoted owner assessment, with no task semantics."""
+    if type(limit) is not int or not 1 <= limit <= 5:
+        raise ValueError("email_owner_feedback_render_bound_invalid")
+    items = validated_email_owner_feedback(value)
+    lines = []
+    for item in items:
+        for entry in item["entries"]:
+            label = {"note": "Owner note", "useful": "Owner assessment: useful",
+                     "irrelevant": "Owner assessment: not relevant"}[entry["kind"]]
+            note = re.sub(r"[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]", " ", entry["note"])
+            note = " ".join(note.split())
+            if len(note) > 160:
+                note = note[:159].rstrip() + "…"
+            line = label + (": " + json.dumps(note, ensure_ascii=False) if note else "")
+            if not entry["current_card_version_matches"]:
+                line += " (same email source; work changed since feedback)"
+            lines.append(line)
+            if len(lines) >= limit:
+                break
+        if len(lines) >= limit:
+            break
+    if lines:
+        lines.append("Owner assessment only; no action authority or work completion is implied.")
+    return lines
+
+
 def _summary(items, *, include_closed=False):
     if not items:
         return "You have no CHARLIE work items recorded." if include_closed else "You have no open CHARLIE work items recorded."
-    lines = [f"{item['work_item_id']} | {item['status']} | {item['title']}" for item in items[:20]]
+    lines = []
+    for item in items[:20]:
+        lines.append(f"{item['work_item_id']} | {item['status']} | {item['title']}")
+        if item.get("owner_feedback"):
+            lines.extend(email_owner_feedback_lines([item["owner_feedback"]], limit=1))
     return ("Retained CHARLIE work:\n" if include_closed else "Open CHARLIE work:\n") + "\n".join(lines)
 
 
@@ -910,6 +1063,10 @@ def _email_feedback_cursor(cursor, identity, work_item_id, expected_version, *, 
         "summary": str(assessment.get("summary") or "")[:2000],
         "next_action": str(assessment.get("next_action") or row[4] or "")[:1000],
         "due_at": row[5].isoformat() if hasattr(row[5], "isoformat") else row[5]}
+    if not write:
+        feedback = project_email_owner_feedback(cursor, identity["binding"], [row[0]])
+        if row[0] in feedback:
+            item["owner_feedback"] = feedback[row[0]]
     return {"success": True, "status": "email_feedback_resolved", "item": item,
             "email_items": [dict(descriptor)]}, owner[1]
 

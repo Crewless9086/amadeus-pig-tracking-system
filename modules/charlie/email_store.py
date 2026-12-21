@@ -102,12 +102,22 @@ def render_email_card(item, *, compact=False):
     if not isinstance(item, dict) or type(compact) is not bool:
         raise ValueError("email_card_invalid")
     sender_limit, subject_limit, summary_limit, next_limit = (80, 100, 160, 100) if compact else (160, 240, 600, 400)
+    if compact and item.get("owner_feedback"):
+        # Reserve the annotation inside the existing compact card budget.
+        summary_limit, next_limit = 100, 50
     lines = ["EMAIL", "From: " + _email_one_line(item.get("sender") or "Sender not retained", sender_limit),
              "Subject: " + _email_one_line(item.get("subject") or "Subject not retained", subject_limit), "",
              "Summary: " + _email_one_line(item.get("summary") or "No summary retained", summary_limit), "",
              "Suggested next step: " + _email_one_line(item.get("next_action") or "No suggested next step retained", next_limit)]
     if item.get("due_at"):
         lines.append("Due: " + _email_one_line(item["due_at"], 60))
+    if item.get("owner_feedback"):
+        from modules.charlie.admin_work import email_owner_feedback_lines
+        feedback_lines = email_owner_feedback_lines([item["owner_feedback"]], limit=1 if compact else 3)
+        if compact:
+            lines.append("Your feedback (assessment): " + _email_one_line(feedback_lines[0], 80))
+        else:
+            lines.extend(["", *feedback_lines])
     text = "\n".join(lines)
     if len(text) > 3900:
         raise ValueError("email_card_budget_exceeded")
@@ -533,8 +543,11 @@ def email_brief(binding_id, **db):
               on w.work_item_id=s.work_item_id and w.binding_id=s.binding_id
             where s.binding_id=%s and s.status='assessed' and w.status not in ('done','cancelled')
             order by w.due_at nulls last,w.updated_at desc limit 5""", (binding_id,))
+        item_rows = cursor.fetchall()
+        from modules.charlie.admin_work import project_email_owner_feedback
+        feedback = project_email_owner_feedback(cursor, binding_id, [row[0] for row in item_rows])
         items, descriptors = [], []
-        for row in cursor.fetchall():
+        for row in item_rows:
             assessment = row[7] if isinstance(row[7], dict) else {}
             presentation = assessment.get("presentation")
             retained = isinstance(presentation, dict) and presentation.get("version") == "email_presentation_v1"
@@ -548,6 +561,8 @@ def email_brief(binding_id, **db):
                 "worker_run_id": row[9]}
             version = email_feedback_version(binding_id, row[0], row[6], row[2], row[8], row[9])
             item["version"] = version
+            if row[0] in feedback and feedback[row[0]]["source_sha256"] == row[6]:
+                item["owner_feedback"] = feedback[row[0]]
             items.append(item)
             if (isinstance(row[0], str) and re.fullmatch(r"AWI-[0-9A-F]{20}", row[0])
                     and isinstance(row[6], str) and re.fullmatch(r"[0-9a-f]{64}", row[6])):
@@ -583,6 +598,7 @@ def email_brief(binding_id, **db):
         raise ValueError("email_digest_budget_exceeded")
     return {"success": True, "status": "email_admin_brief_ready", "summary": text,
         "mailbox": MAILBOX, "source_counts": counts, "items": items, "open_total": total,
+        "owner_feedback": [item["owner_feedback"] for item in items if "owner_feedback" in item],
         "assessed_open_total": assessed_total, "unassessed_open_total": unassessed_total, "delivery_held": delivery_held,
         "email_items": descriptors, "reply_markup": email_feedback_keyboard(descriptors),
         "last_started_at": str(connection[1]) if connection[1] else None,

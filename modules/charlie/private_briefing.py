@@ -390,6 +390,34 @@ def _ceo_finish_followup(store, lease, policy_contract, snapshot, claimed, goal_
     return result
 
 
+def _ceo_feedback_projection(value):
+    if isinstance(value, list) and value == []:
+        return []
+    from modules.charlie.admin_work import validated_email_owner_feedback
+    return validated_email_owner_feedback(value)
+
+
+def _ceo_owner_feedback_lines(evidence, *, nested_result=False):
+    """Quote bounded owner assessments; they never grant action or closure."""
+    projections, seen = [], set()
+    for entry in evidence[:100]:
+        if not isinstance(entry, dict) or entry.get("success") is not True:
+            continue
+        result = (entry.get("result") or {}) if nested_result else entry
+        for projection in _ceo_feedback_projection(result.get("owner_feedback", [])):
+            key = (projection["work_item_id"], projection["source_sha256"])
+            if key not in seen:
+                seen.add(key)
+                projections.append(projection)
+            if len(projections) == 100:
+                from modules.charlie.admin_work import email_owner_feedback_lines
+                return email_owner_feedback_lines(projections, limit=3)
+    if not projections:
+        return []
+    from modules.charlie.admin_work import email_owner_feedback_lines
+    return email_owner_feedback_lines(projections, limit=3)
+
+
 def _ceo_cadence_portfolio_lines(lease, policy_contract, snapshot, *, reconciled_this_cycle=False):
     """Current charter projection; a retained review is never current verification."""
     previous = snapshot.get("portfolio")
@@ -413,7 +441,13 @@ def _ceo_cadence_portfolio_lines(lease, policy_contract, snapshot, *, reconciled
         observed = None
     if (reconciled_this_cycle is True and same_source
             and observed is not None and observed == snapshot["observed_at"]):
-        return ["Portfolio reviewed as of " + observed.isoformat() + "."] + render_ceo_portfolio(previous)
+        evidence = [entry for work in (previous.get("work") or [])
+            if isinstance(work, dict) and work.get("goal_id") in current_ids
+            and work.get("source_type") == "goal_domain_read"
+            and work.get("observed_at") == observed.isoformat()
+            for entry in (work.get("current_evidence") or [])]
+        return (["Portfolio reviewed as of " + observed.isoformat() + "."]
+            + _ceo_owner_feedback_lines(evidence) + render_ceo_portfolio(previous))
     if observed is not None:
         heading = "Retained portfolio review as of " + observed.isoformat() + "; current outcomes have not been rechecked."
         if not same_source:
@@ -474,6 +508,7 @@ def _ceo_cadence(store, lease, policy_contract, snapshot, slot, goal_id, guard, 
         return None, len(reads), "budget_held"
     heading = "CHARLIE weekly review and morning brief" if slot["cadence"] == "weekly" else ("CHARLIE morning brief" if "T07:00:" in slot["brief_slot"] else "CHARLIE afternoon brief")
     lines = [heading]
+    lines.extend(_ceo_owner_feedback_lines(evidence, nested_result=True))
     lines.extend(_ceo_cadence_portfolio_lines(lease, policy_contract, snapshot, reconciled_this_cycle=portfolio_current))
     for entry in evidence:
         lines.append(str((entry.get("result") or {}).get("summary") or "An approved source could not be verified.")[:1600])
@@ -755,6 +790,8 @@ def _ceo_goal_observation(store, lease, policy_contract, snapshot, goal, guard, 
     evidence, text = _ceo_read(store, lease, plan, reserved["command_id"], capability, resource, subject_sha, guard, db, policy_contract=policy_contract)
     if not guard():
         raise ValueError("ceo_goal_read_guard_lost")
+    owner_feedback = [_ceo_feedback_projection((item.get("result") or {}).get("owner_feedback", []))
+        if item.get("success") is True else [] for item in evidence]
     with _ceo_connection(db) as connection:
         with connection.cursor() as cursor:
             _ceo_fence(cursor, store, lease, policy_contract)
@@ -769,7 +806,8 @@ def _ceo_goal_observation(store, lease, policy_contract, snapshot, goal, guard, 
         "current_evidence": [{"capability": item.get("intent_type"), "source_of_truth": item.get("source_of_truth"),
             "observed_at": item.get("observed_at"), "freshness_seconds": item.get("freshness_seconds"),
             "result_sha256": _ceo_digest(item.get("result") or {}), "success": item.get("success"), "status": item.get("status"),
-            "summary": str((item.get("result") or {}).get("summary") or "")[:1200]} for item in evidence]}, 1
+            "summary": str((item.get("result") or {}).get("summary") or "")[:1200],
+            "owner_feedback": feedback} for item, feedback in zip(evidence, owner_feedback)]}, 1
 
 
 
