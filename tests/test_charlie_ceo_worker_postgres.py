@@ -23,11 +23,11 @@ CATALOG_OUTPUT = os.environ.get("CHARLIE_CEO_TEST_CATALOG_OUTPUT")
 EXPECTED_CATALOG_OUTPUT = Path("C:/Amadeus/.runtime/charlie-phase-one-runtime/evidence/ceo-programme-20261220/native-postgres-proposal01/fixture-output01/scripts/charlie_ceo_worker_catalog.json")
 CA_SHA256 = "3584b231e4a97b3ada853323a41176a23cd188590f55becd1a096253f36b08c7"
 MIGRATIONS = (
-    ("202605210001_foundation_migration_log.sql", "0a9637ab3573f186c2498120871576b3a0f79e3e83ad2158c685d6c6b88525d6"),
-    ("202606300001_create_charlie_mission_queue.sql", "04da43073050c07dca95272dc56862e9c359ac15c3869651fc0b1189e7835c55"),
-    ("202607170001_create_charlie_executive_control_plane.sql", "ed3ca11dc93bfa2b692c2bd8549c5ff2d2a103cf306aa14fb7a7df1ca8fe5fab"),
-    ("202607170002_create_charlie_private_executive_interface.sql", "56fa485c7d580f3af9f8240be617d7cb26d0463110bd9fc863601fdb5cfac5e6"),
-    ("202607190001_create_operational_event_fabric.sql", "ce0d24f6327dd33fc87305d468c9797954a43e6a181bb7f21c99208bdefa056e"),
+    ("202605210001_foundation_migration_log.sql", "1bf700f3499ed3170ac722c260cacd40262bfaf01cd6fbb9bde57d5c30d1d06e"),
+    ("202606300001_create_charlie_mission_queue.sql", "12c1ffc9b8dfaa2d9effc01cf2504f1c232f929f7be27673ee3369cb4ab1f651"),
+    ("202607170001_create_charlie_executive_control_plane.sql", "08d5156bd35ef55a99ae81a3b08a3b4aa82db850854310e2b5d21a8558f201cc"),
+    ("202607170002_create_charlie_private_executive_interface.sql", "1dd9ae014c4fd0ab296fa359c99d6b8adf0d339e6f578d5c87bd62ed216d58f8"),
+    ("202607190001_create_operational_event_fabric.sql", "8822984f7d417887a53e5845f693ab9e4a70d43761efa51baf11c2ed59575b5e"),
     ("202612040001_create_charlie_admin_work_items.sql", "a75355039a36b60bce5f20b0b76571f0c33f66d227e8f0c2580ba98ed71762cd"),
     ("20261220151442_charlie_executive_worker_state.sql", "2ea7473cc81484ea8bbc06d0ed8b3896e0af6158ce2999ea4a5232aedf23697f"),
 )
@@ -67,6 +67,10 @@ SUPERSESSION_MIGRATION_SHA256 = '1c31d0299c86e0d1afd2638b3ec857bdc7a14c123e21cd6
 SUPERSESSION_GUARD_BODY_BYTES = 555
 SUPERSESSION_GUARD_BODY_SHA256 = 'ee6f8f45550a8b920739e08bd103e62e53f27447c4eca08731a8afd7ed019fa9'
 SUPERSESSION_TRIGGER_ROW = ['public', 'charlie_notification_outbox', 'reject_superseded_pig_fact', 'O', 31, 'CREATE TRIGGER reject_superseded_pig_fact BEFORE INSERT OR DELETE OR UPDATE ON public.charlie_notification_outbox FOR EACH ROW EXECUTE FUNCTION reject_superseded_pig_fact()', 'public.reject_superseded_pig_fact', '', 'postgres']
+# Only this published Gmail prerequisite is used; no Gmail schema/ACL install.
+OUTBOX_RLS_MIGRATION = 'supabase/migrations/20261206112436_charlie_gmail_readonly_admin.sql'
+OUTBOX_RLS_MIGRATION_SHA256 = '0f5f24ac9d790911c724ed7f988cfee364ac768836e4d9e2ed562d0f44a2c3ac'
+OUTBOX_RLS_STATEMENT = 'alter table public.charlie_notification_outbox enable row level security;'
 RESOURCE = "github_repository:Crewless9086/amadeus-pig-tracking-system"
 COUNTS = {name: 0 for name in ("processed_count", "deferred_count", "failed_count",
                               "blocked_count", "notification_queued_count")}
@@ -125,6 +129,11 @@ def _pinned_schema():
         if re.search(r"(?im)^\s*(?:begin|commit)\s*;\s*$", decoded):
             raise AssertionError("migration must leave transaction ownership to the fixture")
         if relative == "20261220151442_charlie_executive_worker_state.sql":
+            rls_raw = (ROOT / OUTBOX_RLS_MIGRATION).read_bytes()
+            if (hashlib.sha256(rls_raw).hexdigest() != OUTBOX_RLS_MIGRATION_SHA256
+                    or rls_raw.decode("utf-8").splitlines()[67] != OUTBOX_RLS_STATEMENT):
+                raise AssertionError("exact published outbox RLS prerequisite required")
+            bodies.append(OUTBOX_RLS_STATEMENT)
             bodies.append(_supersession_fixture_prerequisite())
         bodies.append(decoded)
     for relative, expected in RUNTIME_SOURCE_PINS.items():
