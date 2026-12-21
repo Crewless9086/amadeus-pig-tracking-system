@@ -280,8 +280,13 @@ class CharlieMissionStoreTests(unittest.TestCase):
         update_sql, update_values = next((sql, values) for sql, values in cursor.executed if "set status = 'pr_ready'" in sql)
         self.assertIn("set status = 'pr_ready'", update_sql)
         self.assertEqual(update_values["review_packet"].find('"review_generation": "EXEC-1:abc123"') >= 0, True)
-        self.assertIn("coalesce(metadata_json,'{}'::jsonb)", cursor.executed[0][0])
-        self.assertIn("select metadata_json", cursor.executed[1][0])
+        first_sql = " ".join(cursor.executed[0][0].split()).lower()
+        self.assertIn("select status, coalesce(metadata_json, '{}'::jsonb)", first_sql)
+        self.assertIn("where mission_id = %(mission_id)s", first_sql)
+        self.assertIn("for update", first_sql)
+        self.assertEqual(sum(sql.lstrip().lower().startswith("select")
+                             and "from public.charlie_missions" in sql.lower()
+                             for sql, _ in cursor.executed), 1)
         self.assertTrue(any("atomic_finalisation" in str(params) for _, params in cursor.executed))
 
     def test_atomic_finalizer_refuses_failing_evidence_before_db_write(self):
@@ -414,9 +419,11 @@ class CharlieMissionStoreTests(unittest.TestCase):
         self.assertEqual(status_code, 200)
         self.assertEqual(result["status"], "final_artifact_already_consumed")
         statements = connection.cursor_instance.executed
-        self.assertEqual(len(statements), 3)  # Two classification reads, then the original locked read.
+        self.assertEqual(len(statements), 1)  # Reuse the original locked read; no duplicate classification SQL.
         self.assertTrue(all(sql.lstrip().lower().startswith("select") for sql, _ in statements))
-        self.assertIn("coalesce(metadata_json,'{}'::jsonb)", statements[0][0])
+        first_sql = " ".join(statements[0][0].split()).lower()
+        self.assertIn("select metadata_json from public.charlie_missions", first_sql)
+        self.assertIn("for update", first_sql)
 
     def test_final_artifact_reconciles_when_stage_already_advanced(self):
         metadata = {
@@ -608,11 +615,15 @@ class CharlieMissionStoreTests(unittest.TestCase):
     def test_unknown_or_typed_classification_is_never_assumed_legacy(self):
         for metadata in (None, {"ceo_delegation": None}):
             with self.subTest(metadata=metadata):
-                connection = FakeConnection()
-                connection.cursor_instance.classification_metadata = metadata
-                result, status_code = consume_final_agent_artifact(
-                    "MISSION-1", "builder", "EXEC-CLASSIFY", 1, _bound_artifact("builder"), "5" * 64,
-                    database_url="postgres://unit-test", connect_factory=lambda _: connection)
+                connection = FakeConnection([(metadata,)])
+                with patch("modules.charlie.email_store.transaction",
+                           side_effect=AssertionError("malformed legacy row must refuse before strict acquisition")) as strict:
+                    result, status_code = consume_final_agent_artifact(
+                        "MISSION-1", "builder", "EXEC-CLASSIFY", 1, _bound_artifact("builder"), "5" * 64,
+                        database_url="postgres://unit-test", connect_factory=lambda _: connection)
+                strict.assert_not_called()
+                self.assertEqual(len(connection.cursor_instance.executed), 1)
+                self.assertIn("for update", connection.cursor_instance.executed[0][0].lower())
                 self.assertEqual(status_code, 503)
                 self.assertFalse(result["success"])
                 self.assertFalse(any("update public.charlie_missions" in sql.lower() or "insert into" in sql.lower()

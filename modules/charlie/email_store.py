@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -16,6 +17,101 @@ from modules.charlie.private_store import stable_id
 
 DATABASE_CA = Path(__file__).resolve().parents[2] / "deploy/certs/supabase-provider-prod-ca-2021.crt"
 DATABASE_CA_SHA256 = "700723581420dd1ac98fd7e9ac529f0ef210eadcaf87fc868a3ad7d114c2f3b7"
+
+
+def _email_one_line(value, limit):
+    text = re.sub(r"[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]", " ", str(value or ""))
+    text = " ".join(text.split())
+    if len(text) <= limit:
+        return text
+    excerpt = text[:limit - 1].rstrip()
+    sentence = max(excerpt.rfind(mark) for mark in (". ", "! ", "? "))
+    word = excerpt.rfind(" ")
+    if sentence >= limit // 2:
+        excerpt = excerpt[:sentence + 1]
+    elif word >= limit * .7:
+        excerpt = excerpt[:word]
+    return excerpt.rstrip() + "…"
+
+
+def email_feedback_version(binding_id, work_item_id, source_sha256, status, updated_at, worker_run_id):
+    """Six ordered exact strings; datetime uses isoformat(), None uses empty string.
+
+    Compact UTF-8 JSON, ensure_ascii=False and allow_nan=False; first twelve
+    uppercase SHA256 hex characters. No timezone/string normalization occurs.
+    This is a stale-presentation token, never authorization.
+    """
+    parts = [binding_id, work_item_id, source_sha256, status, updated_at, worker_run_id]
+    values = [value.isoformat() if isinstance(value, datetime) else "" if value is None else str(value)
+              for value in parts]
+    return hashlib.sha256(json.dumps(values, ensure_ascii=False, allow_nan=False,
+        separators=(",", ":")).encode("utf-8")).hexdigest()[:12].upper()
+
+
+def email_feedback_items(items):
+    """Validate/copy only the bounded source/version descriptors, not mail text."""
+    if items is None:
+        return []
+    if not isinstance(items, list) or len(items) > 5:
+        raise ValueError("email_feedback_items_invalid")
+    result, seen = [], set()
+    for item in items:
+        if (not isinstance(item, dict) or set(item) != {"work_item_id", "source_sha256", "version"}
+                or not isinstance(item["work_item_id"], str)
+                or not re.fullmatch(r"AWI-[0-9A-F]{20}", item["work_item_id"])
+                or item["work_item_id"] in seen or not isinstance(item["source_sha256"], str)
+                or not re.fullmatch(r"[0-9a-f]{64}", item["source_sha256"])
+                or not isinstance(item["version"], str) or not re.fullmatch(r"[0-9A-F]{12}", item["version"])):
+            raise ValueError("email_feedback_items_invalid")
+        seen.add(item["work_item_id"])
+        result.append({key: item[key] for key in ("work_item_id", "source_sha256", "version")})
+    return result
+
+
+def email_feedback_keyboard(items):
+    descriptors = email_feedback_items(items)
+    if not descriptors:
+        return None
+    rows = []
+    for number, item in enumerate(descriptors, 1):
+        row = []
+        buttons = (("details", "Details"), ("useful", "Useful"),
+                   ("irrelevant", "Not relevant"), ("note", "Add feedback")) if len(descriptors) == 1 else (
+                   ("details", f"{number} Details"), ("note", f"{number} Feedback"))
+        for action, label in buttons:
+            callback = f"ef:{item['work_item_id']}:{item['version']}:{action}"
+            if len(callback.encode("utf-8")) > 64:
+                raise ValueError("email_feedback_callback_too_long")
+            row.append({"text": label, "callback_data": callback})
+        rows.extend([row[:2], row[2:]] if len(descriptors) == 1 else [row])
+    return {"inline_keyboard": rows}
+
+
+def _email_presentation(snapshot):
+    latest = next((message for message in snapshot["messages"]
+                   if message["message_id"] == snapshot["latest_message_id"]), None)
+    if latest is None:
+        raise GmailError("gmail_presentation_source_missing")
+    return {"version": "email_presentation_v1", "sender": _email_one_line(latest.get("from"), 160),
+            "subject": _email_one_line(latest.get("subject"), 240),
+            "message_id": latest["message_id"]}
+
+
+def render_email_card(item, *, compact=False):
+    """Plain source-grounded display; no appended source URL, internal ID or effects."""
+    if not isinstance(item, dict) or type(compact) is not bool:
+        raise ValueError("email_card_invalid")
+    sender_limit, subject_limit, summary_limit, next_limit = (80, 100, 160, 100) if compact else (160, 240, 600, 400)
+    lines = ["EMAIL", "From: " + _email_one_line(item.get("sender") or "Sender not retained", sender_limit),
+             "Subject: " + _email_one_line(item.get("subject") or "Subject not retained", subject_limit), "",
+             "Summary: " + _email_one_line(item.get("summary") or "No summary retained", summary_limit), "",
+             "Suggested next step: " + _email_one_line(item.get("next_action") or "No suggested next step retained", next_limit)]
+    if item.get("due_at"):
+        lines.append("Due: " + _email_one_line(item["due_at"], 60))
+    text = "\n".join(lines)
+    if len(text) > 3900:
+        raise ValueError("email_card_budget_exceeded")
+    return text
 
 
 def _connection_target(database_url):
@@ -224,24 +320,33 @@ def _require_lease(cursor, binding_id, lease_id):
 
 def finish_page(binding_id, lease_id, page, *, refresh_ciphertext=None, **db):
     """All source identities and coverage advance in ONE transaction, or neither."""
+    from modules.charlie.email_sync import message_fingerprint
     with transaction(**db) as cursor:
         _require_lease(cursor, binding_id, lease_id)
         for source in page["threads"]:
+            if source.get("source_sha256") != message_fingerprint(source.get("messages")):
+                raise GmailError("gmail_source_fingerprint_changed")
+            presentation = _email_presentation(source)
             cursor.execute("""insert into public.charlie_email_sources
-                (binding_id,mailbox,thread_id,latest_message_id,latest_message_at,source_sha256,message_ids)
-                values (%s,%s,%s,%s,%s,%s,%s::jsonb)
+                (binding_id,mailbox,thread_id,latest_message_id,latest_message_at,source_sha256,message_ids,assessment)
+                values (%s,%s,%s,%s,%s,%s,%s::jsonb,%s::jsonb)
                 on conflict(binding_id,mailbox,thread_id) do update set
                     status=case when charlie_email_sources.source_sha256=excluded.source_sha256
                         then charlie_email_sources.status else 'pending' end,
                     hold_reason=case when charlie_email_sources.source_sha256=excluded.source_sha256
                         then charlie_email_sources.hold_reason else '' end,
+                    assessment=case when charlie_email_sources.source_sha256=excluded.source_sha256
+                        and charlie_email_sources.status='assessed'
+                        then coalesce(charlie_email_sources.assessment,'{}'::jsonb)
+                            || jsonb_build_object('presentation',excluded.assessment->'presentation')
+                        else charlie_email_sources.assessment end,
                     latest_message_id=excluded.latest_message_id,latest_message_at=excluded.latest_message_at,source_sha256=excluded.source_sha256,
                     message_ids=(select coalesce(jsonb_agg(v order by v), '[]'::jsonb) from
                         (select distinct v from jsonb_array_elements(charlie_email_sources.message_ids || excluded.message_ids) v) ids),
                     last_observed_at=now(),updated_at=now()""",
                 (binding_id, MAILBOX, source["thread_id"], source["latest_message_id"],
                  datetime.fromtimestamp(source["messages"][-1]["internal_date"]/1000, timezone.utc), source["source_sha256"],
-                 _json([m["message_id"] for m in source["messages"]])))
+                 _json([m["message_id"] for m in source["messages"]]), _json({"presentation": presentation})))
         if page.get("deferred"):
             cursor.execute("""insert into public.charlie_email_sources(binding_id,mailbox,thread_id)
                 select %s,%s,thread_id from unnest(%s::text[]) source(thread_id)
@@ -326,6 +431,8 @@ def save_assessment(binding_id, lease_id, snapshot, packet, **db):
             or sources[0].get("sha256") != snapshot["source_sha256"]):
         raise GmailError("gmail_agent_source_changed")
     assessment = validate_assessment(packet["assessment"], snapshot)
+    presentation = _email_presentation(snapshot)
+    retained_assessment = dict(assessment, presentation=presentation)
     source_id = stable_id("MSG", "gmail", binding_id, MAILBOX, snapshot["thread_id"])
     work_id = stable_id("AWI", source_id)
     intent_id = stable_id("INT", source_id, snapshot["source_sha256"])
@@ -377,23 +484,35 @@ def save_assessment(binding_id, lease_id, snapshot, packet, **db):
             where binding_id=%s and mailbox=%s and thread_id=%s""",
             (snapshot["latest_message_id"], datetime.fromtimestamp(snapshot["messages"][-1]["internal_date"]/1000, timezone.utc),
              snapshot["source_sha256"], _json([m["message_id"] for m in snapshot["messages"]]),
-             _json(assessment), work_id if needs_item else None, binding_id, MAILBOX, snapshot["thread_id"]))
+              _json(retained_assessment), work_id if needs_item else None, binding_id, MAILBOX, snapshot["thread_id"]))
         if assessment["urgent"] and new_evidence:
-            _queue(cursor, binding_id, stable_id("EMAILURGENT", intent_id),
-                "CHARLIE email attention\n" + assessment["title"] + "\n" + assessment["summary"]
-                + "\nSuggested next step: " + assessment["next_action"] + "\n" + work_id + "\n" + snapshot["gmail_url"],
-                "private_email_admin")
+            cursor.execute("""select status,updated_at,worker_run_id from public.charlie_admin_work_items
+                where binding_id=%s and work_item_id=%s""", (binding_id, work_id))
+            current_work = cursor.fetchone()
+            if not current_work:
+                raise GmailError("gmail_feedback_work_missing")
+            descriptors = [{"work_item_id": work_id, "source_sha256": snapshot["source_sha256"],
+                "version": email_feedback_version(binding_id, work_id, snapshot["source_sha256"], *current_work)}]
+            card = {"sender": presentation["sender"] or "Sender not provided",
+                "subject": presentation["subject"] or "Subject not provided", "summary": assessment["summary"],
+                "next_action": assessment["next_action"], "due_at": assessment["due_at"]}
+            _queue(cursor, binding_id, stable_id("EMAILURGENT", intent_id), render_email_card(card),
+                "private_email_admin", email_items=descriptors)
         _require_lease(cursor, binding_id, lease_id)
     return {"status": "email_assessment_retained", "work_item_id": work_id if needs_item else None}
 
 
-def _queue(cursor, binding_id, key, text, event_type):
+def _queue(cursor, binding_id, key, text, event_type, *, email_items=None):
+    descriptors = email_feedback_items(email_items)
+    markup = email_feedback_keyboard(descriptors)
     cursor.execute("""insert into public.charlie_notification_outbox
         (outbox_id,idempotency_key,channel,recipient_key,event_type,payload_json)
         select %s,%s,'telegram','owner',%s,
-            jsonb_build_object('private_text',%s::text,'chat_id',telegram_chat_id,'binding_id',binding_id)
+            jsonb_build_object('private_text',%s::text,'chat_id',telegram_chat_id,'binding_id',binding_id,
+                'email_items',%s::jsonb,'reply_markup',%s::jsonb)
         from public.charlie_owner_bindings where binding_id=%s and status='active'
-        on conflict(idempotency_key) do nothing""", (key, key, event_type, text, binding_id))
+        on conflict(idempotency_key) do nothing""", (key, key, event_type, str(text)[:3900],
+            _json(descriptors), _json(markup), binding_id))
 
 
 def email_brief(binding_id, **db):
@@ -408,43 +527,72 @@ def email_brief(binding_id, **db):
         cursor.execute("""select status,count(*) from public.charlie_email_sources
             where binding_id=%s group by status""", (binding_id,))
         counts = dict(cursor.fetchall())
-        cursor.execute("""select w.work_item_id,w.title,w.status,w.next_action,s.thread_id,w.due_at
-            from public.charlie_email_sources s join public.charlie_admin_work_items w on w.work_item_id=s.work_item_id
-            where s.binding_id=%s and w.status not in ('done','cancelled')
+        cursor.execute("""select w.work_item_id,w.title,w.status,w.next_action,s.thread_id,w.due_at,
+                s.source_sha256,s.assessment,w.updated_at,w.worker_run_id
+            from public.charlie_email_sources s join public.charlie_admin_work_items w
+              on w.work_item_id=s.work_item_id and w.binding_id=s.binding_id
+            where s.binding_id=%s and s.status='assessed' and w.status not in ('done','cancelled')
             order by w.due_at nulls last,w.updated_at desc limit 5""", (binding_id,))
-        items = [{"work_item_id": r[0], "title": r[1], "status": r[2], "next_action": r[3],
-            "source_url": "https://mail.google.com/mail/u/" + MAILBOX + "/#all/" + r[4],
-            "due_at": str(r[5]) if r[5] else None} for r in cursor.fetchall()]
-        cursor.execute("""select count(*) from public.charlie_email_sources s
-            join public.charlie_admin_work_items w on w.work_item_id=s.work_item_id
+        items, descriptors = [], []
+        for row in cursor.fetchall():
+            assessment = row[7] if isinstance(row[7], dict) else {}
+            presentation = assessment.get("presentation")
+            retained = isinstance(presentation, dict) and presentation.get("version") == "email_presentation_v1"
+            item = {"work_item_id": row[0], "title": row[1], "status": row[2], "next_action": row[3],
+                "source_url": "https://mail.google.com/mail/u/" + MAILBOX + "/#all/" + row[4],
+                "due_at": str(row[5]) if row[5] else None, "source_sha256": row[6],
+                "summary": assessment.get("summary") if isinstance(assessment.get("summary"), str) else "No summary retained",
+                "sender": (presentation.get("sender") or "Sender not provided") if retained else "Sender not retained",
+                "subject": (presentation.get("subject") or "Subject not provided") if retained else "Subject not retained",
+                "updated_at": row[8].isoformat() if isinstance(row[8], datetime) else row[8],
+                "worker_run_id": row[9]}
+            version = email_feedback_version(binding_id, row[0], row[6], row[2], row[8], row[9])
+            item["version"] = version
+            items.append(item)
+            if (isinstance(row[0], str) and re.fullmatch(r"AWI-[0-9A-F]{20}", row[0])
+                    and isinstance(row[6], str) and re.fullmatch(r"[0-9a-f]{64}", row[6])):
+                descriptors.append({"work_item_id": row[0], "source_sha256": row[6], "version": version})
+        if len(descriptors) != len(items):
+            descriptors = []  # Never put a feedback number against a different displayed item.
+        descriptors = email_feedback_items(descriptors)
+        cursor.execute("""select count(*),count(*) filter (where s.status='assessed') from public.charlie_email_sources s
+            join public.charlie_admin_work_items w on w.work_item_id=s.work_item_id and w.binding_id=s.binding_id
             where s.binding_id=%s and w.status not in ('done','cancelled')""", (binding_id,))
-        total = cursor.fetchone()[0]
+        total, assessed_total = cursor.fetchone()
+        unassessed_total = total - assessed_total
         cursor.execute("""select count(*) from public.charlie_notification_outbox
             where event_type in ('private_email_admin','private_email_brief')
               and status in ('sending','failed','dead_letter') and payload_json->>'binding_id'=%s""", (binding_id,))
         delivery_held = cursor.fetchone()[0]
-    lines = [f"Gmail Admin: {MAILBOX} | {connection[0]}",
+    lines = [f"EMAIL DIGEST\nMailbox: {MAILBOX}\nStatus: " + _email_one_line(connection[0], 40),
         f"Threads assessed: {counts.get('assessed', 0)}; pending: {counts.get('pending', 0)}; held: {counts.get('held', 0)}.",
-        "Coverage: " + str((connection[5] or {}).get("remaining") or "initial scan not started"),
-        f"Open work: {total} (showing {len(items)})."]
-    lines.extend(f"{i['work_item_id']} | {i['status']} | {i['title'][:100]}\nNext: {i['next_action'][:160]}"
-        + (f"\nDue: {i['due_at']}" if i['due_at'] else "") + f"\n{i['source_url']}" for i in items)
-    if total > len(items):
-        lines.append(f"{total-len(items)} more items remain in your retained work list.")
+        "Coverage: " + _email_one_line((connection[5] or {}).get("remaining") or "initial scan not started", 180),
+        f"Open work: {total}; assessed: {assessed_total} (showing {len(items)})."]
+    for number, item in enumerate(items, 1):
+        lines.append(render_email_card(item, compact=True).replace("EMAIL\n", f"EMAIL {number}\n", 1))
+    if assessed_total > len(items):
+        lines.append(f"{assessed_total-len(items)} more items remain in your assessed email work list.")
+    if unassessed_total:
+        lines.append(f"{unassessed_total} retained email {'item awaits' if unassessed_total == 1 else 'items await'} an updated assessment.")
     if delivery_held:
         lines.append(f"Delivery uncertain/held: {delivery_held}; no automatic resend of uncertain messages.")
     if connection[4]:
-        lines.append("Connector issue: " + connection[4])
-    return {"success": True, "status": "email_admin_brief_ready", "summary": "\n".join(lines),
-        "mailbox": MAILBOX, "source_counts": counts, "items": items, "open_total": total, "delivery_held": delivery_held,
+        lines.append("Connector issue: " + _email_one_line(connection[4], 80))
+    text = "\n\n".join(lines)
+    if len(text) > 3900:
+        raise ValueError("email_digest_budget_exceeded")
+    return {"success": True, "status": "email_admin_brief_ready", "summary": text,
+        "mailbox": MAILBOX, "source_counts": counts, "items": items, "open_total": total,
+        "assessed_open_total": assessed_total, "unassessed_open_total": unassessed_total, "delivery_held": delivery_held,
+        "email_items": descriptors, "reply_markup": email_feedback_keyboard(descriptors),
         "last_started_at": str(connection[1]) if connection[1] else None,
         "last_completed_at": str(connection[2]) if connection[2] else None,
         "next_cycle_at": str(connection[3]), "coverage": connection[5]}
 
 
-def queue_morning_brief(binding_id, day, text, **db):
+def queue_morning_brief(binding_id, day, text, *, email_items=None, **db):
     with transaction(**db) as cursor:
-        _queue(cursor, binding_id, stable_id("EMAILBRIEF", binding_id, str(day)), text, "private_email_brief")
+        _queue(cursor, binding_id, stable_id("EMAILBRIEF", binding_id, str(day)), text, "private_email_brief", email_items=email_items)
 
 
 def queue_reconnect_notice(binding_id, link, **db):

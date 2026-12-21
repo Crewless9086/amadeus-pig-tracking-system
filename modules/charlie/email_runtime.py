@@ -140,7 +140,18 @@ def deliver_email_notifications(*, environ=None):
             complete_outbox(item["outbox_id"], sent=False, uncertain=True, error="email_owner_binding_changed")
             results.append({"outbox_id": item["outbox_id"], "status": "owner_binding_denied"})
             continue
-        response, code = send_private_telegram_message(policy["owner_chat_id"], payload.get("private_text"), environ=environ)
+        try:
+            descriptors = store.email_feedback_items(payload.get("email_items"))
+            markup = store.email_feedback_keyboard(descriptors)
+        except ValueError:
+            complete_outbox(item["outbox_id"], sent=False, uncertain=True, error="email_feedback_payload_invalid")
+            results.append({"outbox_id": item["outbox_id"], "status": "feedback_payload_denied"})
+            continue
+        if markup:
+            response, code = send_private_telegram_message(policy["owner_chat_id"], payload.get("private_text"),
+                reply_markup=markup, environ=environ)
+        else:
+            response, code = send_private_telegram_message(policy["owner_chat_id"], payload.get("private_text"), environ=environ)
         sent = (code < 400 and response.get("success") is True
             and type(response.get("telegram_message_id")) is int
             and str(response.get("telegram_chat_id")) == policy["owner_chat_id"])
@@ -181,7 +192,7 @@ def start_email_runtime():
                         binding = configured_binding()
                         brief = store.email_brief(binding)
                         if brief.get("success"):
-                            store.queue_morning_brief(binding, now.date(), brief["summary"])
+                            store.queue_morning_brief(binding, now.date(), brief["summary"], email_items=brief.get("email_items"))
                     deliver_email_notifications()
                 except Exception:
                     # No raw exception/connection/mail/token output. Canonical state

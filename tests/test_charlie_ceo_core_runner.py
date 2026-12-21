@@ -495,50 +495,136 @@ class BoundaryTests(unittest.TestCase):
    def rename(inner,*a):self.fail('unknown attempt must remain pending')
   self.assertFalse(scope['_ceo_core_known_unspent_wait'](Pending(),'farm_model_daily_budget_exhausted',reconciliation_required=True))
 
- def classification_fixture(self,metadata):
+ def classification_fixture(self,metadata,*,strict_metadata=None,locked_metadata=None,authority=True,runner=True,strict_error=None,autocommit=False):
   source=(ROOT/'modules/charlie/mission_store.py').read_bytes().decode()
-  node=next(x for x in ast.parse(source).body if isinstance(x,ast.FunctionDef) and x.name=='_ceo_core_review_cursor')
+  nodes=[x for x in ast.parse(source).body if isinstance(x,ast.FunctionDef)
+   and x.name in {'_ceo_core_review_cursor','_verify_ceo_core_review_cursor'}]
   events=[]
   class Cursor:
-   def __init__(inner,kind):inner.kind=kind
-   def execute(inner,sql,params):events.append(('select',sql,params))
+   def __init__(inner,kind):inner.kind=kind;inner.last=''
+   def execute(inner,sql,params):inner.last=sql;events.append(('sql',inner.kind,sql,params))
    def fetchone(inner):
+    if inner.kind=='legacy':
+     if 'select metadata_json' in inner.last:self.fail('legacy effect contract uses fetchall only')
+     if isinstance(metadata,Exception):raise metadata
+     return None if metadata is None else ('in_progress',copy.deepcopy(metadata))
+    current=metadata if strict_metadata is None else strict_metadata
+    if inner.last.startswith('select status,metadata_json,clock_timestamp()'):
+     current=current if locked_metadata is None else locked_metadata
+     return ('in_progress',copy.deepcopy(current),datetime(2026,12,20,tzinfo=timezone.utc))
+    return (copy.deepcopy(current),)
+   def fetchall(inner):
     if isinstance(metadata,Exception):raise metadata
-    return None if metadata is None else (metadata,)
+    return [] if metadata is None else [(copy.deepcopy(metadata),)]
   @contextlib.contextmanager
   def strict(**kwargs):
    events.append(('strict_enter',kwargs))
-   try:yield Cursor('strict')
-   finally:events.append(('strict_exit',kwargs))
+   try:
+    if strict_error is not None:raise strict_error
+    yield Cursor('strict')
+   finally:events.append(('strict_exit',))
   class Connection:
-   def __enter__(inner):events.append(('legacy_connection',));return inner
-   def __exit__(inner,*a):pass
+   def __init__(inner):inner.autocommit=autocommit
+   def __enter__(inner):events.append(('legacy_enter',));return inner
+   def __exit__(inner,kind,*a):events.append(('legacy_exit',kind is None))
    @contextlib.contextmanager
    def cursor(inner):yield Cursor('legacy')
-  scope={'_connect':lambda *a:Connection()}
-  exec(compile(ast.Module(body=[node],type_ignores=[]),'actual_bounded_classifier','exec'),scope)
-  key='modules.charlie.email_store';old=sys.modules.get(key);sys.modules[key]=types.SimpleNamespace(transaction=strict)
-  def restore():
-   if old is None:sys.modules.pop(key,None)
-   else:sys.modules[key]=old
-  self.addCleanup(restore)
+  def verify(cursor,mission,command,*,phase):
+   events.append(('authority',cursor.kind,phase,command))
+   if isinstance(authority,Exception):raise authority
+   return {'allowed':authority}
+  def current(mission,*,db_now):
+   events.append(('runner',mission['metadata']))
+   return {'allowed':runner}
+  modules={'modules.charlie.email_store':types.SimpleNamespace(transaction=strict),
+   'modules.charlie.executive_store':types.SimpleNamespace(verify_ceo_core_command_cursor=verify),
+   'modules.charlie.execution_bridge':types.SimpleNamespace(_ceo_core_runner_current=current)}
+  original_import=builtins.__import__
+  def importing(name,*args,**kwargs):
+   if name in modules:return modules[name]
+   if name.startswith('modules.') or name.startswith('scripts.'):raise AssertionError('unselected product import:'+name)
+   return original_import(name,*args,**kwargs)
+  safe=dict(vars(builtins));safe['__import__']=importing
+  scope={'_connect':lambda *a:Connection(),'json':json,'__builtins__':safe}
+  exec(compile(ast.Module(body=nodes,type_ignores=[]),'actual_review_selector','exec'),scope)
   return scope,events
- def test_actual_classifier_is_strict_ro_rr_before_typed_transaction(self):
-  scope,events=self.classification_fixture({'ceo_delegation':{'version':'charlie_ceo_core_delegation_v1'}})
-  with scope['_ceo_core_review_cursor']('M-TEST',None,None) as cursor:self.assertEqual(cursor.kind,'strict')
-  self.assertEqual(events[0],('strict_enter',{'read_only':True,'repeatable_read':True,'database_url':None,'connect_factory':None}))
-  self.assertEqual(len([x for x in events if x[0]=='select']),1)
-  self.assertFalse(any(x[0]=='legacy_connection' for x in events))
- def test_actual_classifier_unknown_never_uses_ordinary_mutation_route(self):
-  for metadata in (None,[],RuntimeError('synthetic read unknown')):
+ def test_actual_ordinary_review_reuses_one_locked_legacy_query_and_transport(self):
+  for phase in ('effect','finalize'):
+   with self.subTest(phase=phase):
+    scope,events=self.classification_fixture({})
+    with scope['_ceo_core_review_cursor']('M-TEST',None,None,phase=phase) as (cursor,record):
+     self.assertEqual(cursor.kind,'legacy');self.assertEqual(record,[({},)] if phase=='effect' else ('in_progress',{}))
+     events.append(('body',))
+    sql=[x for x in events if x[0]=='sql']
+    self.assertEqual(len(sql),1);self.assertIn('for update',sql[0][2].lower())
+    self.assertFalse(any(x[0].startswith('strict_') for x in events))
+    self.assertEqual(events[-1],('legacy_exit',True))
+ def test_actual_typed_review_closes_classification_before_strict_authority_and_yield(self):
+  marker={'version':'charlie_ceo_core_delegation_v1','command_id':'CMD-TEST'};metadata={'ceo_delegation':marker}
+  for phase in ('effect','finalize'):
+   with self.subTest(phase=phase):
+    scope,events=self.classification_fixture(metadata)
+    with scope['_ceo_core_review_cursor']('M-TEST',None,None,phase=phase) as (cursor,record):
+     self.assertEqual(cursor.kind,'strict');self.assertEqual(record,[(metadata,)] if phase=='effect' else ('in_progress',metadata))
+     events.append(('body',))
+    labels=[x[0] for x in events]
+    self.assertLess(labels.index('legacy_exit'),labels.index('strict_enter'))
+    self.assertLess(labels.index('authority'),labels.index('runner'));self.assertLess(labels.index('runner'),labels.index('body'))
+    self.assertEqual(next(x for x in events if x[0]=='authority')[2:],(phase,'CMD-TEST'))
+    self.assertEqual(next(x for x in events if x[0]=='strict_enter')[1],{'database_url':None,'connect_factory':None})
+    self.assertTrue(all(x[2].lstrip().lower().startswith('select') for x in events if x[0]=='sql'))
+    self.assertEqual(events[-1],('strict_exit',))
+ def test_actual_review_missing_record_keeps_original_404_input_shapes(self):
+  for phase in ('effect','finalize'):
+   scope,events=self.classification_fixture(None)
+   with scope['_ceo_core_review_cursor']('M-MISSING',None,None,phase=phase) as (cursor,record):
+    self.assertEqual(cursor.kind,'legacy');self.assertEqual(record,[] if phase=='effect' else None)
+   self.assertEqual(len([x for x in events if x[0]=='sql']),1)
+   self.assertFalse(any(x[0].startswith('strict_') for x in events))
+ def test_actual_review_unknown_or_invalid_family_never_yields_mutation_cursor(self):
+  for metadata in ([],RuntimeError('synthetic read unknown'),{'ceo_delegation':None},{'ceo_delegation':{}}):
    scope,events=self.classification_fixture(metadata)
    with self.assertRaises((ValueError,RuntimeError)):
-    with scope['_ceo_core_review_cursor']('M-TEST',None,None):self.fail('unknown classification yielded mutation cursor')
-   self.assertFalse(any(x[0]=='legacy_connection' for x in events))
- def test_actual_classifier_preserves_ordinary_mutation_connector_after_snapshot(self):
+    with scope['_ceo_core_review_cursor']('M-TEST',None,None,phase='effect'):self.fail('unknown yielded mutation cursor')
+   self.assertEqual(len([x for x in events if x[0]=='sql']),1)
+   self.assertFalse(any(x[0].startswith('strict_') for x in events))
+   self.assertEqual(events[-1],('legacy_exit',False))
+ def test_actual_typed_review_rejects_downgrade_and_changed_marker_before_authority(self):
+  metadata={'ceo_delegation':{'version':'charlie_ceo_core_delegation_v1','command_id':'CMD-TEST'}}
+  for current in ({},{'ceo_delegation':None},{'ceo_delegation':{**metadata['ceo_delegation'],'command_id':'OTHER'}}):
+   scope,events=self.classification_fixture(metadata,strict_metadata=current)
+   with self.assertRaisesRegex(ValueError,'family_changed'):
+    with scope['_ceo_core_review_cursor']('M-TEST',None,None):self.fail('changed family yielded')
+   self.assertFalse(any(x[0] in ('authority','runner') for x in events));self.assertEqual(events[-1],('strict_exit',))
+ def test_actual_typed_review_rechecks_exact_locked_marker_after_canonical_gate(self):
+  metadata={'ceo_delegation':{'version':'charlie_ceo_core_delegation_v1','command_id':'CMD-TEST'}}
+  for current in ({},{'ceo_delegation':None},{'ceo_delegation':{**metadata['ceo_delegation'],'command_id':'OTHER'}}):
+   scope,events=self.classification_fixture(metadata,locked_metadata=current)
+   with self.assertRaisesRegex(ValueError,'family_changed'):
+    with scope['_ceo_core_review_cursor']('M-TEST',None,None):self.fail('changed locked family yielded')
+   self.assertEqual(len([x for x in events if x[0]=='authority']),1)
+   self.assertFalse(any(x[0]=='runner' for x in events));self.assertEqual(events[-1],('strict_exit',))
+ def test_actual_review_authority_unknown_or_strict_acquisition_failure_cleans_up_without_yield(self):
+  metadata={'ceo_delegation':{'version':'charlie_ceo_core_delegation_v1','command_id':'CMD-TEST'}}
+  for options in ({'authority':False},{'authority':RuntimeError('synthetic authority unknown')},{'strict_error':RuntimeError('strict transport unavailable')},{'runner':False}):
+   scope,events=self.classification_fixture(metadata,**options)
+   with self.assertRaises((ValueError,RuntimeError)):
+    with scope['_ceo_core_review_cursor']('M-TEST',None,None):self.fail('unqualified typed cursor yielded')
+   self.assertIn(('legacy_exit',True),events);self.assertEqual(events[-1],('strict_exit',))
+   self.assertTrue(all(x[2].lstrip().lower().startswith('select') for x in events if x[0]=='sql'))
+ def test_actual_review_body_failure_and_invalid_phase_do_not_escape_cleanup(self):
+  for metadata in ({},{'ceo_delegation':{'version':'charlie_ceo_core_delegation_v1','command_id':'CMD-TEST'}}):
+   scope,events=self.classification_fixture(metadata)
+   with self.assertRaisesRegex(RuntimeError,'synthetic body'):
+    with scope['_ceo_core_review_cursor']('M-TEST',None,None):raise RuntimeError('synthetic body')
+   self.assertEqual(events[-1],('strict_exit',) if metadata else ('legacy_exit',False))
   scope,events=self.classification_fixture({})
-  with scope['_ceo_core_review_cursor']('M-TEST',None,None) as cursor:self.assertEqual(cursor.kind,'legacy')
-  self.assertEqual([x[0] for x in events],['strict_enter','select','strict_exit','legacy_connection'])
+  with self.assertRaisesRegex(ValueError,'phase_invalid'):scope['_ceo_core_review_cursor']('M-TEST',None,None,phase='other')
+  self.assertEqual(events,[])
+  scope,events=self.classification_fixture({},autocommit=True)
+  with self.assertRaisesRegex(ValueError,'transaction_required'):
+   with scope['_ceo_core_review_cursor']('M-TEST',None,None):self.fail('autocommit released classification lock')
+  self.assertFalse(any(x[0]=='sql' for x in events));self.assertEqual(events[-1],('legacy_exit',False))
 
 if __name__=='__main__':
  unittest.main(verbosity=2)

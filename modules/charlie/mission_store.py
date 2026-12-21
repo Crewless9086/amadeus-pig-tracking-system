@@ -1233,18 +1233,8 @@ def finalize_owner_review_transaction(
     if not database_url and connect_factory is None:
         return {"success": False, "configured": False, "status": "not_configured"}, 503
     try:
-        with _ceo_core_review_cursor(mission_id, database_url, connect_factory) as cursor:
-            _verify_ceo_core_review_cursor(cursor, mission_id)
-            cursor.execute(
-                """
-                select status, coalesce(metadata_json, '{}'::jsonb)
-                from public.charlie_missions
-                where mission_id = %(mission_id)s
-                for update
-                """,
-                {"mission_id": mission_id},
-            )
-            row = cursor.fetchone()
+        with _ceo_core_review_cursor(mission_id,database_url,connect_factory,phase="finalize") as (cursor,preloaded_record):
+            row = preloaded_record
             if not row:
                 return {"success": False, "status": "not_found"}, 404
             current_status, metadata = row[0], row[1] or {}
@@ -3893,14 +3883,8 @@ def consume_final_agent_artifact(
     if tested_revision:
         artifact["tested_revision"] = tested_revision
     try:
-        with _ceo_core_review_cursor(mission_id,database_url,connect_factory) as cursor:
-            _verify_ceo_core_review_cursor(cursor,mission_id,phase="effect")
-            cursor.execute(
-                """select metadata_json from public.charlie_missions
-                   where mission_id = %(mission_id)s for update""",
-                {"mission_id": mission_id},
-            )
-            rows = cursor.fetchall()
+        with _ceo_core_review_cursor(mission_id,database_url,connect_factory,phase="effect") as (cursor,preloaded_record):
+            rows = preloaded_record
             if not rows:
                 return {"success": False, "status": "not_found", "mission_id": mission_id}, 404
             if any(key in dict(rows[0][0] or {}) for key in ("portfolio_classification", "manager_dependency_intake")):
@@ -6300,47 +6284,77 @@ def _claim_ceo_core_mission_vault(mission_id, metadata, *, owner_decision, notes
         return {"success":False,"status":"ceo_core_claim_unknown","error_type":type(exc).__name__},503
 
 
-def _ceo_core_review_cursor(mission_id,database_url,connect_factory):
+def _ceo_core_review_cursor(mission_id,database_url,connect_factory,*,phase="finalize"):
     from contextlib import contextmanager
+    if phase not in {"effect","finalize"}:
+        raise ValueError("ceo_core_review_phase_invalid")
     @contextmanager
     def owned():
+        # Reuse the caller's original lock/query on its established transport.
+        # Ordinary work keeps this same transaction; no CEO utility is acquired.
+        with _connect(database_url,connect_factory) as connection:
+            if getattr(connection,"autocommit",False) is not False:
+                raise ValueError("ceo_core_review_transaction_required")
+            with connection.cursor() as cursor:
+                if phase=="effect":
+                    cursor.execute('select metadata_json from public.charlie_missions\n                   where mission_id = %(mission_id)s for update',{"mission_id":mission_id})
+                    preloaded=cursor.fetchall()
+                    if not preloaded:
+                        yield cursor,preloaded
+                        return
+                    if len(preloaded)!=1 or len(preloaded[0])!=1:
+                        raise ValueError("ceo_core_finalization_classification_unknown")
+                    metadata=preloaded[0][0]
+                else:
+                    cursor.execute("\n                select status, coalesce(metadata_json, '{}'::jsonb)\n                from public.charlie_missions\n                where mission_id = %(mission_id)s\n                for update\n                ",{"mission_id":mission_id})
+                    preloaded=cursor.fetchone()
+                    if not preloaded:
+                        yield cursor,preloaded
+                        return
+                    if len(preloaded)!=2:
+                        raise ValueError("ceo_core_finalization_classification_unknown")
+                    metadata=preloaded[1]
+                if not isinstance(metadata,dict):
+                    raise ValueError("ceo_core_finalization_classification_unknown")
+                if "ceo_delegation" not in metadata:
+                    yield cursor,preloaded
+                    return
+                marker=metadata["ceo_delegation"]
+                if not isinstance(marker,dict) or marker.get("version")!="charlie_ceo_core_delegation_v1":
+                    raise ValueError("ceo_core_family_invalid")
+                expected_marker=json.loads(json.dumps(marker,sort_keys=True,separators=(",",":"),allow_nan=False))
+        # Classification has no DML and its context/row lock ends before the
+        # strict state/policy/command -> mission lock sequence begins.
         from modules.charlie.email_store import transaction
-        with transaction(read_only=True,repeatable_read=True,database_url=database_url,connect_factory=connect_factory) as snapshot:
-            snapshot.execute("select coalesce(metadata_json,'{}'::jsonb) from public.charlie_missions where mission_id=%s",(mission_id,))
-            row=snapshot.fetchone()
-            if not row or not isinstance(row[0],dict):
-                raise ValueError("ceo_core_finalization_classification_unknown")
-            metadata=row[0]
-        if "ceo_delegation" in metadata:
-            with transaction(database_url=database_url,connect_factory=connect_factory) as cursor:
-                yield cursor
-        else:
-            with _connect(database_url,connect_factory) as connection:
-                with connection.cursor() as cursor:
-                    yield cursor
+        with transaction(database_url=database_url,connect_factory=connect_factory) as cursor:
+            current=_verify_ceo_core_review_cursor(cursor,mission_id,phase=phase,expected_marker=expected_marker)
+            yield cursor,([(current[1],)] if phase=="effect" else current[:2])
     return owned()
 
 
-def _verify_ceo_core_review_cursor(cursor,mission_id,*,phase="finalize"):
+def _verify_ceo_core_review_cursor(cursor,mission_id,*,phase="finalize",expected_marker=None):
+    if not isinstance(expected_marker,dict) or expected_marker.get("version")!="charlie_ceo_core_delegation_v1":
+        raise ValueError("ceo_core_family_invalid")
     cursor.execute("select metadata_json from public.charlie_missions where mission_id=%s",(mission_id,))
     row=cursor.fetchone()
-    metadata=row[0] if row and isinstance(row[0],dict) else {}
-    if "ceo_delegation" not in metadata:
-        return
-    marker=metadata["ceo_delegation"]
-    if not isinstance(marker,dict) or marker.get("version")!="charlie_ceo_core_delegation_v1":
-        raise ValueError("ceo_core_family_invalid")
+    metadata=row[0] if row and isinstance(row[0],dict) else None
+    if metadata is None or metadata.get("ceo_delegation")!=expected_marker:
+        raise ValueError("ceo_core_review_family_changed")
     from modules.charlie.executive_store import verify_ceo_core_command_cursor
     from modules.charlie.execution_bridge import _ceo_core_runner_current
-    checked=verify_ceo_core_command_cursor(cursor,mission_id,marker.get("command_id"),phase=phase)
+    checked=verify_ceo_core_command_cursor(cursor,mission_id,expected_marker.get("command_id"),phase=phase)
     if checked.get("allowed") is not True:
         raise ValueError("ceo_core_finalization_authority_unavailable")
     cursor.execute("select status,metadata_json,clock_timestamp() from public.charlie_missions "
         "where mission_id=%s for update",(mission_id,))
     row=cursor.fetchone()
-    if not row or _ceo_core_runner_current({"mission_id":mission_id,"status":row[0],
+    if (not row or not isinstance(row[1],dict)
+            or row[1].get("ceo_delegation")!=expected_marker):
+        raise ValueError("ceo_core_review_family_changed")
+    if _ceo_core_runner_current({"mission_id":mission_id,"status":row[0],
             "metadata":row[1]},db_now=row[2]).get("allowed") is not True:
         raise ValueError("ceo_core_execution_lease_unavailable")
+    return row
 
 
 

@@ -782,3 +782,204 @@ def mark_core_worker_queued(binding_id, work_item_id, mission_id, *, worker_leas
             returning work_item_id""",{"binding":binding_id,"work":work_item_id,"command":command_id})
         if cursor.fetchone()!=(work_item_id,):raise ValueError("core_queue_link_commit_unproven")
         _ceo_command_guard(cursor,worker_lease)
+
+
+class _EmailFeedbackRefusal(Exception):
+    def __init__(self, status, code=409, **safe):
+        self.result = {"success": False, "status": status, **safe}
+        self.code = code
+
+
+def _email_feedback_identity(binding_id, chat_id, telegram_message_id, work_item_id, expected_version):
+    if (not isinstance(binding_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:@/-]{0,159}", binding_id)
+            or not isinstance(chat_id, str) or not re.fullmatch(r"[1-9][0-9]{0,23}", chat_id)
+            or type(telegram_message_id) not in (str, int)
+            or not re.fullmatch(r"[1-9][0-9]{0,19}", str(telegram_message_id))
+            or not isinstance(work_item_id, str) or not isinstance(expected_version, str)
+            or bool(work_item_id) != bool(expected_version)
+            or (work_item_id and (not WORK_ID.fullmatch(work_item_id)
+                or not re.fullmatch(r"[A-F0-9]{12}", expected_version)))):
+        raise _EmailFeedbackRefusal("email_feedback_identity_required", 400)
+    return {"binding": binding_id, "chat": chat_id, "telegram": str(telegram_message_id)}
+
+
+def _email_feedback_cursor(cursor, identity, work_item_id, expected_version, *, write=False):
+    from modules.charlie.email_store import email_feedback_items, email_feedback_version
+    cursor.execute("""select b.binding_id,t.thread_id,b.telegram_chat_id
+        from public.charlie_owner_bindings b
+        join public.charlie_conversation_threads t on t.binding_id=b.binding_id and t.status='active'
+        where b.binding_id=%(binding)s and b.telegram_chat_id=%(chat)s and b.status='active'"""
+        + (" for update of b,t" if write else ""), identity)
+    owner = cursor.fetchone()
+    if not owner or owner[0] != identity["binding"] or owner[2] != identity["chat"]:
+        raise _EmailFeedbackRefusal("email_feedback_owner_not_current", 403)
+    params = {**identity, "thread": owner[1]}
+    cursor.execute("""select payload_json->'email_items',payload_json->'delivery_receipt'
+        from public.charlie_notification_outbox
+        where status='sent' and event_type in ('private_email_admin','private_email_brief')
+          and channel='telegram' and recipient_key='owner'
+          and payload_json ? 'email_items'
+          and payload_json->'email_items' <> '[]'::jsonb
+          and payload_json->>'binding_id'=%(binding)s and payload_json->>'chat_id'=%(chat)s
+          and payload_json#>>'{delivery_receipt,telegram_message_id}'=%(telegram)s
+        union all
+        select metadata_json->'email_items',metadata_json->'delivery_receipt'
+        from public.charlie_conversation_messages
+        where thread_id=%(thread)s and role='charlie' and telegram_message_id=%(telegram)s
+          and metadata_json ? 'email_items'
+          and metadata_json->'email_items' <> '[]'::jsonb
+        limit 3""", params)
+    origins = cursor.fetchall()
+    if not origins:
+        raise _EmailFeedbackRefusal("email_feedback_not_target", 404)
+    if len(origins) >= 3:
+        raise _EmailFeedbackRefusal("email_feedback_origin_ambiguous")
+    descriptors = {}
+    canonical_origin = None
+    for raw_items, receipt in origins:
+        if (not isinstance(receipt, dict)
+                or set(receipt) != {"telegram_message_id", "telegram_chat_id", "telegram_date"}
+                or type(receipt.get("telegram_message_id")) is not int
+                or str(receipt["telegram_message_id"]) != identity["telegram"]
+                or type(receipt.get("telegram_chat_id")) not in (str, int)
+                or str(receipt["telegram_chat_id"]) != identity["chat"]
+                or type(receipt.get("telegram_date")) is not int or receipt["telegram_date"] <= 0):
+            raise _EmailFeedbackRefusal("email_feedback_delivery_unverified")
+        try:
+            items = email_feedback_items(raw_items)
+        except Exception:
+            raise _EmailFeedbackRefusal("email_feedback_descriptor_invalid") from None
+        if not items:
+            raise _EmailFeedbackRefusal("email_feedback_descriptor_invalid")
+        origin = (items, {**receipt, "telegram_chat_id": identity["chat"]})
+        if canonical_origin is not None and canonical_origin != origin:
+            raise _EmailFeedbackRefusal("email_feedback_origin_ambiguous")
+        canonical_origin = origin
+        for item in items:
+            descriptors[(item["work_item_id"], item["source_sha256"], item["version"])] = item
+    candidates = list(descriptors.values())
+    if work_item_id:
+        selected = [x for x in candidates if x["work_item_id"] == work_item_id]
+        if len(selected) != 1:
+            raise _EmailFeedbackRefusal("email_feedback_ambiguous", email_items=candidates)
+        descriptor = selected[0]
+        if descriptor["version"] != expected_version:
+            raise _EmailFeedbackRefusal("email_feedback_stale")
+    elif len(candidates) == 1:
+        descriptor = candidates[0]
+    else:
+        raise _EmailFeedbackRefusal("email_feedback_ambiguous", email_items=candidates)
+    if write:
+        # Match the connector's source-before-AWI lock order. Reading the AWI
+        # identity here does not lock it; the final query locks it only after s.
+        cursor.execute("""select s.source_sha256 from public.charlie_email_sources s
+            join public.charlie_admin_work_items w
+              on s.binding_id=w.binding_id and s.work_item_id=w.work_item_id
+            join public.charlie_conversation_messages m on m.message_id=w.source_message_id
+            where s.binding_id=%(binding)s and s.work_item_id=%(work)s and s.status='assessed'
+              and s.mailbox='charlnieuwendyk@gmail.com' and w.assigned_agent='charlie-admin'
+              and m.thread_id=%(thread)s and m.role='tool' and m.metadata_json->>'source'='gmail'
+              and m.metadata_json->>'mailbox'=s.mailbox and m.metadata_json->>'thread_id'=s.thread_id
+            for update of s""", {**params, "work": descriptor["work_item_id"]})
+        if cursor.fetchone() != (descriptor["source_sha256"],):
+            raise _EmailFeedbackRefusal("email_feedback_stale")
+    cursor.execute("""select w.work_item_id,w.status,w.updated_at,w.worker_run_id,
+            w.next_action,w.due_at,s.source_sha256,s.assessment,w.title
+        from public.charlie_admin_work_items w
+        join public.charlie_email_sources s on s.binding_id=w.binding_id and s.work_item_id=w.work_item_id
+        join public.charlie_conversation_messages m on m.message_id=w.source_message_id
+        where w.binding_id=%(binding)s and w.work_item_id=%(work)s and w.assigned_agent='charlie-admin'
+          and s.status='assessed' and s.mailbox='charlnieuwendyk@gmail.com'
+          and m.thread_id=%(thread)s and m.role='tool' and m.metadata_json->>'source'='gmail'
+          and m.metadata_json->>'mailbox'=s.mailbox and m.metadata_json->>'thread_id'=s.thread_id"""
+        + (" for update of w" if write else ""), {**params, "work": descriptor["work_item_id"]})
+    row = cursor.fetchone()
+    if (not row or row[0] != descriptor["work_item_id"] or row[6] != descriptor["source_sha256"]
+            or email_feedback_version(identity["binding"], row[0], row[6], row[1], row[2], row[3]) != descriptor["version"]):
+        raise _EmailFeedbackRefusal("email_feedback_stale")
+    assessment = row[7] if isinstance(row[7], dict) else {}
+    presentation = assessment.get("presentation")
+    retained = isinstance(presentation, dict) and presentation.get("version") == "email_presentation_v1"
+    def display(key, fallback):
+        value = presentation.get(key) if retained else None
+        return value if isinstance(value, str) and value else (key.title() + " not provided" if retained else fallback)
+    item = {"work_item_id": row[0], "status": row[1], "source_sha256": row[6],
+        "version": descriptor["version"], "title": str(row[8] or "")[:500],
+        "sender": display("sender", "Sender not retained"),
+        "subject": display("subject", "Subject not retained"),
+        "summary": str(assessment.get("summary") or "")[:2000],
+        "next_action": str(assessment.get("next_action") or row[4] or "")[:1000],
+        "due_at": row[5].isoformat() if hasattr(row[5], "isoformat") else row[5]}
+    return {"success": True, "status": "email_feedback_resolved", "item": item,
+            "email_items": [dict(descriptor)]}, owner[1]
+
+
+def resolve_email_feedback(binding_id, chat_id, telegram_message_id, *, work_item_id="", expected_version="",
+                           database_url=None, connect_factory=None):
+    """Resolve only an actual delivered email card; never infer a target from text."""
+    try:
+        identity = _email_feedback_identity(binding_id, chat_id, telegram_message_id, work_item_id, expected_version)
+    except _EmailFeedbackRefusal as exc:
+        return exc.result, exc.code
+    try:
+        from modules.charlie.email_store import transaction
+        with transaction(database_url=database_url, connect_factory=connect_factory,
+                         read_only=True, repeatable_read=True) as cursor:
+            result, _thread = _email_feedback_cursor(cursor, identity, work_item_id, expected_version)
+    except _EmailFeedbackRefusal as exc:
+        return exc.result, exc.code
+    except Exception:
+        return {"success": False, "status": "email_feedback_unavailable"}, 503
+    return result, 200
+
+
+def record_email_feedback(binding_id, chat_id, telegram_message_id, *, work_item_id, expected_version,
+                          owner_message_id, kind, note="", database_url=None, connect_factory=None):
+    """Append one owner assertion; no work/email/provider completion is implied."""
+    try:
+        identity = _email_feedback_identity(binding_id, chat_id, telegram_message_id, work_item_id, expected_version)
+        if (not work_item_id or not isinstance(owner_message_id, str)
+                or not re.fullmatch(r"MSG-[A-F0-9]{20}", owner_message_id)
+                or not isinstance(kind, str) or kind not in {"useful", "irrelevant", "note"} or not isinstance(note, str)
+                or len(note) > 1200 or "\x00" in note or (kind == "note" and not note.strip())
+                or (kind != "note" and note)):
+            raise _EmailFeedbackRefusal("email_feedback_assertion_required", 400)
+    except _EmailFeedbackRefusal as exc:
+        return exc.result, exc.code
+    try:
+        from modules.charlie.email_store import transaction
+        with transaction(database_url=database_url, connect_factory=connect_factory,
+                         read_only=False, repeatable_read=True) as cursor:
+            result, thread = _email_feedback_cursor(cursor, identity, work_item_id, expected_version, write=True)
+            if result["item"]["status"] in {"done", "cancelled"}:
+                raise _EmailFeedbackRefusal("email_feedback_terminal_item")
+            cursor.execute("""select message_id from public.charlie_conversation_messages
+                where message_id=%(message)s and thread_id=%(thread)s and role='owner'""",
+                {"message": owner_message_id, "thread": thread})
+            if cursor.fetchone() != (owner_message_id,):
+                raise _EmailFeedbackRefusal("email_feedback_owner_message_required", 403)
+            descriptor = result["email_items"][0]
+            args = {"work_item_id": work_item_id, "source_sha256": descriptor["source_sha256"],
+                    "version": expected_version, "kind": kind, "note": note}
+            intent_id = stable_id("INT", "email_feedback", binding_id, owner_message_id, work_item_id)
+            cursor.execute("""insert into public.charlie_owner_intents
+                (intent_id,thread_id,owner_message_id,intent_type,confidence,args_json,risk_flags_json,status,completed_at)
+                values (%(id)s,%(thread)s,%(message)s,'email_owner_feedback_v1',1,%(args)s::jsonb,'[]'::jsonb,'executed',now())
+                on conflict(intent_id) do nothing returning intent_id""",
+                {"id": intent_id, "thread": thread, "message": owner_message_id,
+                 "args": json.dumps(args, ensure_ascii=False, allow_nan=False)})
+            created = cursor.fetchone() is not None
+            cursor.execute("""select thread_id,owner_message_id,intent_type,args_json,status
+                from public.charlie_owner_intents where intent_id=%(id)s""", {"id": intent_id})
+            saved = cursor.fetchone()
+            if saved != (thread, owner_message_id, "email_owner_feedback_v1", args, "executed"):
+                raise _EmailFeedbackRefusal("email_feedback_identity_conflict")
+            result.update(status="email_feedback_recorded" if created else "email_feedback_already_recorded",
+                          feedback_intent_id=intent_id, created=created, kind=kind,
+                          work_status_changed=False, business_completed=False, email_action_performed=False)
+    except _EmailFeedbackRefusal as exc:
+        return exc.result, exc.code
+    except Exception:
+        return {"success": False, "status": "email_feedback_outcome_unknown",
+                "reconciliation_required": True, "retry_permitted": False}, 503
+    return result, 201 if created else 200

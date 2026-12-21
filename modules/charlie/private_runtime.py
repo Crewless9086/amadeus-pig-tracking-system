@@ -114,6 +114,10 @@ def _handle_message(payload, binding, store, sender, environ, *, event_sink=None
     owner_message, message_status = store.record_message(binding["thread_id"], "owner", text, update_id=update_id, telegram_message_id=str(message.get("message_id") or ""), media=media)
     if message_status >= 400:
         return owner_message, message_status
+    email_reply = _handle_email_reply(message, text, binding, owner_message, store,
+                                    sender, update_id, environ)
+    if email_reply is not None:
+        return email_reply
     context, context_status = store.recent_context(binding["thread_id"])
     if context_status >= 400 or not isinstance(context, dict) or context.get("success") is False:
         return _reply(binding, "I could not read your retained context safely. Your commitments and follow-ups are unchanged.",
@@ -208,7 +212,7 @@ def _handle_message(payload, binding, store, sender, environ, *, event_sink=None
             store.update_thread_context(binding["thread_id"], durable_context)
         reply = result.get("summary") or "I could not update your CHARLIE work list safely."
         return _reply(binding, reply, store, sender, update_id, [], environ, status_code=status,
-                      reply_markup=result.get("reply_markup"))
+                      reply_markup=result.get("reply_markup"), email_items=result.get("email_items"))
     if intent["type"].startswith("read_") or intent["type"] in {"investigate", "executive_brief"}:
         plan = build_executive_plan(text, intent, context)
         evidence = run_executive_plan(plan, intent_record["intent_id"], recorder=store.record_tool_execution, event_sink=event_sink,
@@ -255,6 +259,8 @@ def _handle_message(payload, binding, store, sender, environ, *, event_sink=None
 
 def _handle_callback(callback, binding, store, callback_answerer, sender, environ):
     data = str(callback.get("data") or "")
+    if data.startswith("ef:"):
+        return _handle_email_callback(callback, binding, store, callback_answerer, sender, environ)
     if data.startswith("aw:"):
         import re
         match = re.fullmatch(r"aw:(AWI-[A-F0-9]{20}):([A-F0-9]{12})", data)
@@ -301,6 +307,89 @@ def _handle_callback(callback, binding, store, callback_answerer, sender, enviro
     # Bundles deliberately record the decision. Red-zone execution remains outside this runtime.
     text = {"approve": "Decision approved and recorded. The protected action has not been executed automatically.", "reject": "Decision rejected and recorded.", "defer": "Decision deferred. I will leave it pending for your next review."}[parts[2]]
     return _reply(binding, text, store, sender, f"callback-{callback.get('id')}", [], environ)
+
+
+def _email_feedback_context(binding, message_id, owner_message_id=""):
+    return {"binding_id": binding.get("binding_id"),
+        "telegram_chat_id": str(binding.get("telegram_chat_id") or ""),
+        "telegram_message_id": message_id, "source_message_id": owner_message_id}
+
+
+def _email_feedback_failure(binding, result, status, store, sender, update_id, environ):
+    if result.get("status") == "email_feedback_ambiguous":
+        text = "That brief contains more than one email. Use the button for the email you want to discuss."
+    elif status >= 500:
+        text = "I could not save or verify this feedback safely. Please keep your note; I have not claimed it was saved."
+    else:
+        text = "That email card is out of date or unavailable. Ask for your latest email brief, then use its buttons."
+    return _reply(binding, text, store, sender, update_id, [], environ, status_code=status)
+
+
+def _handle_email_callback(callback, binding, store, callback_answerer, sender, environ):
+    """No parsed commands: four closed actions on one verified delivered email."""
+    import re
+    match = re.fullmatch(r"ef:(AWI-[A-F0-9]{20}):([A-F0-9]{12}):(details|useful|irrelevant|note)",
+                         str(callback.get("data") or ""))
+    origin_id = (callback.get("message") or {}).get("message_id")
+    if not match or type(origin_id) is not int or origin_id <= 0:
+        return {"success": False, "status": "private_callback_invalid"}, 400
+    update_id = f"callback-{callback.get('id')}"
+    args = {"work_item_id": match[1], "expected_version": match[2]}
+    context = _email_feedback_context(binding, origin_id)
+    resolved, status = execute_private_tool("read_email_feedback", args, context)
+    answer = callback_answerer or answer_private_callback
+    answer(str(callback.get("id") or ""), environ=environ)
+    if status >= 400 or resolved.get("success") is not True:
+        return _email_feedback_failure(binding, resolved, status, store, sender, update_id, environ)
+    from modules.charlie.email_store import render_email_card, email_feedback_keyboard
+    item, descriptors = resolved["item"], resolved["email_items"]
+    if match[3] == "details":
+        return _reply(binding, render_email_card(item), store, sender, update_id, [], environ,
+                      reply_markup=email_feedback_keyboard(descriptors), email_items=descriptors)
+    if match[3] == "note":
+        prompt = "FEEDBACK\nEmail: " + str(item.get("subject") or "Subject not retained")[:240]
+        prompt += "\n\nReply to this message with your feedback about this email."
+        return _reply(binding, prompt, store, sender, update_id, [], environ,
+            reply_markup={"force_reply": True, "selective": True,
+                "input_field_placeholder": "Your feedback about this email"}, email_items=descriptors)
+    kind = match[3]
+    owner_message, code = store.record_message(binding["thread_id"], "owner",
+        "Email feedback: " + ("useful" if kind == "useful" else "not relevant"), update_id=update_id,
+        metadata={"email_feedback": {**descriptors[0], "kind": kind}})
+    if code >= 400:
+        return owner_message, code
+    result, status = execute_private_tool("record_email_feedback", {**args, "kind": kind},
+        _email_feedback_context(binding, origin_id, owner_message["message_id"]))
+    if status >= 400 or result.get("success") is not True:
+        return _email_feedback_failure(binding, result, status, store, sender, update_id, environ)
+    text = ("Thanks — I’ve noted that this email was useful." if kind == "useful"
+            else "Noted — I’ve recorded that this email is not relevant to you.")
+    return _reply(binding, text, store, sender, update_id, [], environ)
+
+
+def _handle_email_reply(message, text, binding, owner_message, store, sender, update_id, environ):
+    """Only a unique delivered email reply becomes a note; other chat stays normal."""
+    origin_id = (message.get("reply_to_message") or {}).get("message_id")
+    if type(origin_id) is not int or origin_id <= 0:
+        return None
+    context = _email_feedback_context(binding, origin_id, owner_message["message_id"])
+    resolved, status = execute_private_tool("read_email_feedback", {}, context)
+    if status == 404 and resolved.get("status") == "email_feedback_not_target":
+        return None
+    if status >= 400 or resolved.get("success") is not True:
+        return _email_feedback_failure(binding, resolved, status, store, sender, update_id, environ)
+    if len(text) > 1200:
+        return _reply(binding, "Please keep this email feedback to 1,200 characters or less and reply to the email card again.",
+                      store, sender, update_id, [], environ, status_code=400)
+    target = resolved["email_items"][0]
+    result, status = execute_private_tool("record_email_feedback", {
+        "work_item_id": target["work_item_id"], "expected_version": target["version"],
+        "kind": "note", "note": text}, context)
+    if status >= 400 or result.get("success") is not True:
+        return _email_feedback_failure(binding, result, status, store, sender, update_id, environ)
+    subject = str(resolved["item"].get("subject") or "Subject not retained")[:240]
+    return _reply(binding, "Feedback saved\nEmail: " + subject + "\n\nI’ve kept your note with this email.",
+                  store, sender, update_id, [], environ)
 
 
 def _handle_mission_callback(callback, binding, store, callback_answerer, sender, environ):
@@ -368,12 +457,44 @@ def _bundle_keyboard(bundle):
     ]]}
 
 
-def _reply(binding, text, store, sender, update_id, media, environ, *, reply_markup=None, status_code=200, executive_packet=None):
+def _reply(binding, text, store, sender, update_id, media, environ, *, reply_markup=None, status_code=200, executive_packet=None, email_items=None):
     text = str(text or "")[:3900]
     packet = executive_packet or build_executive_response_packet(text, action_status_code=status_code)
+    descriptors = []
+    if email_items:
+        from modules.charlie.email_store import email_feedback_items
+        descriptors = email_feedback_items(email_items)
     send = sender or send_private_telegram_message
     sent, send_status = send(binding.get("telegram_chat_id") or "", text, reply_markup=reply_markup, environ=environ)
-    recorded, recorded_status = store.record_message(binding["thread_id"], "charlie", text, update_id=f"reply-{update_id}", media=media, metadata={"send_status": sent.get("status"), "executive_packet": packet})
+    metadata = {"send_status": sent.get("status"), "executive_packet": packet}
+    delivered_id = ""
+    receipt_ok = False
+    if descriptors:
+        receipt_ok = (send_status < 400 and sent.get("success") is True
+            and type(sent.get("telegram_message_id")) is int and sent["telegram_message_id"] > 0
+            and str(sent.get("telegram_chat_id")) == str(binding.get("telegram_chat_id"))
+            and type(sent.get("telegram_date")) is int and sent["telegram_date"] > 0)
+        if descriptors and receipt_ok:
+            metadata.update(email_items=descriptors, delivery_receipt={key: sent[key] for key in
+                ("telegram_message_id", "telegram_chat_id", "telegram_date")})
+            delivered_id = str(sent["telegram_message_id"])
+    try:
+        recorded, recorded_status = store.record_message(binding["thread_id"], "charlie", text, update_id=f"reply-{update_id}", media=media, metadata=metadata,
+                                                         **({"telegram_message_id": delivered_id} if delivered_id else {}))
+    except Exception:
+        if not descriptors:
+            raise
+        recorded, recorded_status = {"success": False}, 503
+    if descriptors and (not receipt_ok or recorded_status >= 400
+            or not isinstance(recorded, dict) or recorded.get("success") is not True
+            or not recorded.get("message_id")):
+        # A visible email card must not imply that its feedback target was saved.
+        # The provider action has already happened; uncertainty never resends it.
+        return {"success": False, "status": "email_reply_retention_unknown" if receipt_ok else "email_reply_delivery_unverified",
+            "action_status_code": status_code, "reply": text,
+            "provider_receipt_verified": receipt_ok,
+            "delivery_receipt": metadata.get("delivery_receipt"),
+            "reconciliation_required": True, "retry_permitted": False}, 503
     source = __import__("os").environ if environ is None else environ
     if (source.get("CHARLIE_CEO_WORKER_ENABLED") == "1" and recorded_status < 400
             and recorded.get("message_id") and hasattr(store, "request_private_ceo_wake")):

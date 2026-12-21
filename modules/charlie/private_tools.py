@@ -37,6 +37,8 @@ from modules.charlie.admin_work import (create_work_item, list_work_items, compl
 
 
 TOOL_FOR_INTENT = {
+    "read_email_feedback": "email_feedback_read",
+    "record_email_feedback": "email_feedback_record",
     "read_email_admin": "email_admin",
     "executive_brief": "executive_brief", "read_core_status": "core_status", "read_queue": "queue",
     "read_blocked": "blocked", "read_mission": "mission", "read_workforce": "workforce",
@@ -66,6 +68,8 @@ def execute_private_tool(intent_type, args, runtime_context=None):
     tool = TOOL_FOR_INTENT.get(intent_type)
     if not tool:
         return {"success": False, "status": "tool_not_available", "summary": "That action is not available through CHARLIE yet."}, 400
+    if tool in {"email_feedback_read", "email_feedback_record"}:
+        return _email_feedback(tool, args or {}, runtime_context)
     if tool == "farm_status":
         return _farm_status(args or {}, runtime_context=runtime_context)
     if tool == "pig":
@@ -100,6 +104,27 @@ def execute_private_tool(intent_type, args, runtime_context=None):
         result = email_brief(binding)
         return result, 200 if result.get("success") else 503
     return globals()[f"_{tool}"](args or {})
+
+
+def _email_feedback(tool, args, runtime_context):
+    """Fixed private email feedback, bound again to the delivered canonical card."""
+    context = runtime_context if isinstance(runtime_context, dict) else {}
+    if (not context.get("binding_id") or not context.get("telegram_chat_id")
+            or type(context.get("telegram_message_id")) is not int
+            or context["telegram_message_id"] <= 0):
+        return {"success": False, "status": "email_feedback_delivery_required"}, 403
+    from modules.charlie.admin_work import resolve_email_feedback, record_email_feedback
+    parameters = {"work_item_id": args.get("work_item_id") or "",
+        "expected_version": args.get("expected_version") or ""}
+    if tool == "email_feedback_record":
+        if not context.get("source_message_id"):
+            return {"success": False, "status": "email_feedback_owner_message_required"}, 403
+        return record_email_feedback(context["binding_id"], context["telegram_chat_id"],
+            context["telegram_message_id"], **parameters,
+            owner_message_id=context["source_message_id"],
+            kind=args.get("kind"), note=args.get("note") or "")
+    return resolve_email_feedback(context["binding_id"], context["telegram_chat_id"],
+        context["telegram_message_id"], **parameters)
 
 
 def _admin_work(tool, args, runtime_context=None):
