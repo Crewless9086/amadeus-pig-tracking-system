@@ -212,22 +212,187 @@ def recent_context(thread_id, limit=12, database_url=None, connect_factory=None)
     return {"success": True, "status": "ok", "summary": thread[0] or "", "open_context": thread[1] or {}, "preferences": preferences, "messages": messages}, 200
 
 
-def update_thread_context(thread_id, context, *, summary="", database_url=None, connect_factory=None):
-    """Persist the current executive goal, subject, plan, and follow-ups across restarts."""
+def update_thread_context(thread_id, context, *, summary="", append_scheduled_read=None, database_url=None, connect_factory=None):
+    """Merge conversation projection without replacing the owned follow-up lifecycle."""
     try:
         with _connect(_database_url(database_url), connect_factory) as connection:
             with connection.cursor() as cursor:
+                cursor.execute("""
+                    select binding_id,open_context_json from public.charlie_conversation_threads
+                    where thread_id=%(thread)s for update
+                """, {"thread": thread_id})
+                row = cursor.fetchone()
+                if not row:
+                    return {"success": False, "status": "thread_not_found"}, 404
+                current = dict(row[1] or {})
+                pending = current.get("scheduled_reads_v1") or []
+                if not isinstance(pending, list) or any(not isinstance(item, dict) for item in pending):
+                    return {"success": False, "status": "follow_up_context_invalid"}, 409
+                pending = [dict(item) for item in pending]
+                if append_scheduled_read is not None:
+                    if (not isinstance(append_scheduled_read, dict) or not append_scheduled_read.get("follow_up_id")
+                            or append_scheduled_read.get("binding_id") != row[0]):
+                        return {"success": False, "status": "follow_up_binding_required"}, 403
+                    existing = next((item for item in pending if item.get("follow_up_id") == append_scheduled_read["follow_up_id"]), None)
+                    if existing is not None and existing != append_scheduled_read:
+                        return {"success": False, "status": "follow_up_identity_conflict"}, 409
+                    if existing is None:
+                        if len(pending) >= 20:
+                            pending = _retire_delivered_reads(cursor, row[0], thread_id, pending)
+                        if len(pending) >= 20:
+                            return {"success": False, "status": "follow_up_capacity_reached"}, 409
+                        pending.append(dict(append_scheduled_read))
+                incoming = dict(context or {})
+                if "commitments" in incoming:
+                    old_items, new_items = current.get("commitments") or [], incoming["commitments"]
+                    if (not isinstance(old_items, list) or not isinstance(new_items, list)
+                            or any(not isinstance(item, dict) for item in old_items + new_items)):
+                        return {"success": False, "status": "commitment_context_invalid"}, 409
+                    merged = [dict(item) for item in old_items]
+                    for supplied in new_items:
+                        item = dict(supplied)
+                        item.pop("ceo_assessment", None)
+                        identity = (item.get("type"), item.get("mission_id") or item.get("work_item_id") or item.get("goal"))
+                        matches = [index for index, old in enumerate(merged)
+                            if (old.get("type"), old.get("mission_id") or old.get("work_item_id") or old.get("goal")) == identity]
+                        if not identity[1] or len(matches) > 1:
+                            return {"success": False, "status": "commitment_identity_required"}, 409
+                        if matches:
+                            old = merged[matches[0]]
+                            # Only the fenced reconciliation path updates this projection.
+                            assessment = old.get("ceo_assessment")
+                            merged[matches[0]] = {**old, **item}
+                            if assessment is not None:
+                                merged[matches[0]]["ceo_assessment"] = assessment
+                        else:
+                            merged.append(dict(item))
+                    if len(merged) > 500:
+                        return {"success": False, "status": "commitment_capacity_held_existing_preserved"}, 409
+                    incoming["commitments"] = merged
+                # Interactive stale contexts cannot replace the fenced portfolio result.
+                incoming.pop("ceo_portfolio_v1", None)
+                current.update(incoming)
+                current["scheduled_reads_v1"] = pending
                 cursor.execute("""
                     update public.charlie_conversation_threads
                     set open_context_json=%(context)s::jsonb,
                         summary=case when %(summary)s='' then summary else %(summary)s end,
                         updated_at=now()
                     where thread_id=%(thread)s returning thread_id
-                """, {"thread": thread_id, "context": json.dumps(context or {}, default=str), "summary": str(summary or "")[:1000]})
+                """, {"thread": thread_id, "context": json.dumps(current, default=str), "summary": str(summary or "")[:1000]})
                 found = bool(cursor.fetchall())
     except Exception as exc:
         return {"success": False, "status": "context_write_failed", "error_type": exc.__class__.__name__}, 503
     return {"success": found, "status": "context_updated" if found else "thread_not_found"}, 200 if found else 404
+
+
+def _retire_delivered_reads(cursor, binding_id, thread_id, entries):
+    """Free projection capacity only after preserving verified delivery history.
+
+    The existing command/result ledger retains the full typed lifecycle. A held,
+    failed, ambiguous or unverified delivery stays in the active projection.
+    The caller already owns this thread row; no model/provider call occurs here.
+    """
+    retained = []
+    for entry in entries:
+        if (entry.get("status") != "delivered" or entry.get("binding_id") != binding_id
+                or not all(isinstance(entry.get(k), str) and entry[k] for k in
+                           ("follow_up_id", "outbox_id", "command_id", "read_command_id"))):
+            retained.append(entry)
+            continue
+        # Lock command before inspecting terminal outbox data. This matches the
+        # producer/completer order while this caller already owns the thread.
+        cursor.execute("""select policy_id,payload_json,result_json from public.charlie_control_commands
+            where command_id=%(id)s and status='succeeded'
+              and command_type in ('read_email_admin','read_admin_work_items','read_admin_work_item')
+              and payload_json->>'binding_id'=%(binding)s for update""",
+            {"id": entry["read_command_id"], "binding": binding_id})
+        read_row = cursor.fetchone()
+        policy_id = read_row[0] if read_row else None
+        command = read_row[1] if read_row and isinstance(read_row[1], dict) else {}
+        result = read_row[2] if read_row and isinstance(read_row[2], dict) else {}
+        spec = entry.get("read_spec")
+        expected_subject = {"follow_up_id": entry["follow_up_id"],
+                            "source_message_id": entry.get("source_message_id"),
+                            "read_spec": spec, "due_at": entry.get("due_at"),
+                            "goal_id": command.get("goal_id")}
+        subject = hashlib.sha256(json.dumps(expected_subject, sort_keys=True, separators=(",", ":"),
+                                             ensure_ascii=False, allow_nan=False).encode()).hexdigest()
+        if (command.get("version") != "charlie_ceo_private_read_v1"
+                or not isinstance(spec, dict) or command.get("capability") != spec.get("intent_type")
+                or command.get("subject_sha256") != subject
+                or command.get("lease") != entry.get("claimed_lease")
+                or not isinstance(policy_id, str) or not policy_id
+                or command.get("resource_id") != ("gmail_mailbox:charlnieuwendyk@gmail.com"
+                    if spec.get("intent_type") == "read_email_admin" else "charlie_owner:" + binding_id)
+                or command.get("model_calls_forbidden") is not True or command.get("model_cost") != "0"
+                or result.get("read_succeeded") is not True):
+            retained.append(entry)
+            continue
+        cursor.execute("""select message_id from public.charlie_conversation_messages
+            where message_id=%(source)s and thread_id=%(thread)s and role='owner'""",
+            {"source": entry.get("source_message_id"), "thread": thread_id})
+        if cursor.fetchone() != (entry.get("source_message_id"),):
+            retained.append(entry)
+            continue
+        # Sent is a terminal application state. Read it without a row lock; the
+        # locked thread and exact command chain still fence projection removal.
+        cursor.execute("""select payload_json from public.charlie_notification_outbox
+            where outbox_id=%(id)s and event_type='private_ceo_follow_up' and status='sent'
+              and payload_json->>'binding_id'=%(binding)s
+              and payload_json->>'thread_id'=%(thread)s""",
+            {"id": entry["outbox_id"], "binding": binding_id, "thread": thread_id})
+        row = cursor.fetchone()
+        payload = row[0] if row and isinstance(row[0], dict) else {}
+        receipt = payload.get("delivery_receipt")
+        if (payload.get("version") != "charlie_private_ceo_outbox_v1"
+                or payload.get("follow_up_id") != entry["follow_up_id"]
+                or payload.get("command_id") != entry["command_id"]
+                or not isinstance(receipt, dict)
+                or set(receipt) != {"telegram_message_id", "telegram_chat_id", "telegram_date"}
+                or type(receipt.get("telegram_message_id")) is not int or receipt["telegram_message_id"] <= 0
+                or type(receipt.get("telegram_date")) is not int or receipt["telegram_date"] <= 0
+                or receipt.get("telegram_chat_id") != payload.get("chat_id")):
+            retained.append(entry)
+            continue
+        from modules.charlie.executive_store import private_ceo_subject_sha256
+        business_keys = ("version", "binding_id", "thread_id", "chat_id", "private_text",
+                         "cadence", "follow_up_id", "brief_slot", "command_id")
+        immutable = {key: payload[key] for key in business_keys if key in payload}
+        notify_subject = private_ceo_subject_sha256("private_ceo_follow_up", immutable)
+        cursor.execute("""select policy_id,payload_json from public.charlie_control_commands
+            where command_id=%(id)s and status='succeeded' and command_type='private_ceo_notify'
+              and payload_json->>'binding_id'=%(binding)s""",
+            {"id": entry["command_id"], "binding": binding_id})
+        notify_row = cursor.fetchone()
+        notify = notify_row[1] if notify_row and isinstance(notify_row[1], dict) else {}
+        if (not notify_row or notify_row[0] != policy_id
+                or notify.get("version") != "charlie_ceo_private_read_v1"
+                or notify.get("capability") != "private_ceo_notify"
+                or notify.get("resource_id") != "telegram_private:" + payload["chat_id"]
+                or notify.get("goal_id") != command.get("goal_id")
+                or notify.get("subject_sha256") != notify_subject):
+            retained.append(entry)
+            continue
+        cursor.execute("""update public.charlie_control_commands
+            set result_json=coalesce(result_json,'{}'::jsonb) ||
+                jsonb_build_object('scheduled_read_lifecycle',%(lifecycle)s::jsonb)
+            where command_id=%(command)s and status='succeeded'
+              and command_type in ('read_email_admin','read_admin_work_items','read_admin_work_item')
+              and payload_json->>'binding_id'=%(binding)s
+              and (not (coalesce(result_json,'{}'::jsonb) ? 'scheduled_read_lifecycle')
+                   or result_json->'scheduled_read_lifecycle'=%(lifecycle)s::jsonb)
+            returning command_id""", {"command": entry["read_command_id"], "binding": binding_id,
+                                       "lifecycle": json.dumps(entry, allow_nan=False)})
+        if not cursor.fetchone():
+            retained.append(entry)
+    return retained
+
+
+def request_private_ceo_wake(binding_id):
+    """After a committed owner conversation; never a new action grant."""
+    from modules.charlie.executive_store import request_ceo_wake
+    return request_ceo_wake(binding_id, reason="owner_request")
 
 
 def record_intent(thread_id, owner_message_id, intent, database_url=None, connect_factory=None):
@@ -373,3 +538,21 @@ def private_owner_snapshot(limit=30, database_url=None, connect_factory=None):
         "preferences": [{"key": row[0], "value": row[1], "updated_at": row[2].isoformat()} for row in preferences],
         "evaluation": {"tool_runs": tool_counts[0], "tool_successes": tool_counts[1], "tool_failures": tool_counts[2], "intents": intent_counts[0], "clarifications": intent_counts[1]},
     }, 200
+
+
+
+def qualify_private_scheduled_read(binding_id, descriptor, source_message_id, *, goal_id=None):
+    """Current canonical policy qualification; no action/command is reserved here."""
+    if (not isinstance(descriptor, dict) or descriptor.get("binding_id") != binding_id
+            or not isinstance(source_message_id, str) or not source_message_id):
+        return {"allowed": False, "status": "scheduled_read_source_required"}, 403
+    try:
+        from modules.charlie.executive_store import qualify_ceo_scheduled_read
+        result = qualify_ceo_scheduled_read(binding_id, capability=descriptor.get("capability"),
+            resource_id=descriptor.get("resource_id"), subject_sha256=descriptor.get("subject_sha256"),
+            goal_id=goal_id, source_message_id=source_message_id)
+    except Exception:
+        return {"allowed": False, "status": "scheduled_read_qualification_unavailable"}, 503
+    if not isinstance(result, dict):
+        return {"allowed": False, "status": "scheduled_read_qualification_unknown"}, 503
+    return result, 200 if result.get("allowed") is True else 403

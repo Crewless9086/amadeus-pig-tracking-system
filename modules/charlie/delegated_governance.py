@@ -48,6 +48,9 @@ def delegated_review_assessment(mission, *, pr_state=None, dependency_states=Non
 
 def queue_candidate_assessment(mission):
     mission = mission if isinstance(mission, dict) else {}
+    metadata = mission.get("metadata") if isinstance(mission.get("metadata"), dict) else {}
+    if "ceo_delegation" in metadata:
+        return _decision(False, "typed_ceo_requires_scoped_pickup")
     if mission.get("status") != "new":
         return _decision(False, "mission_not_new")
     flags = mission_risk_flags(mission)

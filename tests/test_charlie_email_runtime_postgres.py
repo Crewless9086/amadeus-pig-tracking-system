@@ -72,7 +72,11 @@ def test_actual_cycle_delegates_retains_same_item_on_later_reply_and_reports_cov
     assert later["assessed"][0]["work_item_id"] == first_item
     brief = email_store.email_brief("OWNER", database_url=URL)
     assert brief["open_total"] == 1 and brief["source_counts"] == {"assessed": 1}
-    assert first_item in brief["summary"]
+    assert brief["items"][0]["work_item_id"] == first_item
+    assert all(label in brief["summary"] for label in (
+        "EMAIL DIGEST", "From:", "Subject:", "Summary:", "Suggested next step:"))
+    assert first_item not in brief["summary"]
+    assert "https://mail.google.com/" not in brief["summary"]
     assert len(model_requests) == 2
     assert all(r.method == "GET" or r.full_url == "https://oauth2.googleapis.com/token" for r in api_requests)
     with psycopg.connect(URL) as db:

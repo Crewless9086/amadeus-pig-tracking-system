@@ -2,8 +2,77 @@
 
 Lifecycle: active implementation reference; selected Vault doctrine governs authority.
 
-Status: Phase One successor under local qualification; shared release and live
-acceptance remain pending. Source preparation is not an operational outcome.
+Status: full CEO programme source under qualification. The previously accepted
+read-only Gmail/Telegram slice is separate. This successor has not established
+CEO activation or the required natural 72-hour operational proof.
+
+
+## Full CEO programme successor — 20 December 2026
+
+The owner-approved successor reuses the hosted private worker, canonical goals,
+Admin work, missions, commands, model-budget ledger and outbox. It adds no
+second case board or external automation platform. The earlier first-release
+and migration notes below are historical lineage, not current release grants.
+
+- A current owner charter, allowed goal set, capabilities and exact resources
+  bound each action. Conversation confidence and incoming metadata cannot grant
+  authority, forge a verified assessment or close a typed responsibility.
+- Canonical goals, commitments and typed follow-ups survive conversation/context
+  updates. A scheduled promise requires an active worker and a qualified exact
+  read target; otherwise the reply explains that no automatic check was promised.
+- A committed source or owner event wakes the existing worker. A 15-minute
+  fallback reconciles the portfolio, with bounded continuation over remaining
+  sources. Its own bookkeeping and lease heartbeats do not invalidate that
+  continuation. An optional wake failure cannot replace a known committed Gmail
+  result or repeat its cycle finalizer.
+- The private cadence is 07:00 and 17:30 SAST, with a combined Monday morning
+  review. The database activation time prevents catch-up from before activation.
+  Existing Gmail and legacy subscriptions keep distinct identities; activation
+  must explicitly qualify consumer/subscription handoff to prevent duplicates.
+- The fixed read surface includes existing Admin/Gmail/CORE, farm, order, sales
+  and Beacon readers under current scope. Each managed read has a total deadline,
+  strict TLS, read-only repeatable snapshot, effective SQL caps and bounded rows.
+  SAM conversation evidence is retained canonical evidence with an as-of time;
+  it is not represented as a fresh provider fetch. No new Sheets/provider scope
+  is implied. Reports distinguish current verification, retained observations,
+  incomplete coverage and accountable waits.
+- A policy-bound read-only GitHub task stays on the registered specialist path.
+  A typed engineering task may originate from an actual owner message or an
+  approved canonical goal/template. It binds exact repository, paths, acceptance
+  criteria and cost limit before creating one durable command and NEW mission.
+  Its dedicated pickup claims the same current source and CORE generation;
+  ordinary legacy mission order and authority remain separate.
+- Typed engineering retains the required CORE stage workflow. Managed patch/test
+  utilities and real command receipts provide evidence; a model cannot fabricate
+  test execution. Native isolated tests require their existing qualified Linux
+  boundary. Unsupported host/model conditions remain visible waits.
+- The configured supported priced model must reserve the existing daily ledger
+  and per-command lifetime ceiling before a paid request. An uncertain request,
+  usage or settlement retains its reservation and suppresses automatic paid
+  retries or fallback. This source changes no approved model or budget ceiling.
+- Delivery requires the current private recipient/notification command and an
+  actual provider receipt. Uncertain delivery stays held. A brief, PR, patch,
+  test result or HTTP health check cannot complete an engineering responsibility;
+  its producer-bound canonical outcome and handover gate must pass.
+
+The hosted entry remains opt-in and disabled by default. Keep global executive
+mode `observe`, ROOTLINE settings/duties and the completed read-only mailbox
+workflow intact. Render does not start a local CORE runner. Before activation,
+qualify the installed CORE source/generation and prove old pickup/watchdog/direct
+bridge generations stopped; deploying Render alone does not update those hosts.
+
+Release still uses exact-head functional/native qualification, the protected
+normal merge/deployment route, the closed ordinal-26 migration runner and its
+independent readback. Only then bind the approved owner/policy, source, service,
+scopes and activation time. Do not copy old admissions, consumed operations or
+trial clocks. New account scopes, mail sends, publication, spend expansions and
+protected operations retain their owning gates.
+
+Start the natural 72-hour proving clock only after actual activation and host
+qualification. Observe real automatic sweeps, due briefs, source-driven work,
+verified delegation/outcome closure, later cycles, restart/duplicate/uncertainty
+recovery and preservation of ROOTLINE/Gmail. Tests, one brief and activation are
+not a full CEO outcome. The deleted desktop reminder remains deleted.
 
 ## What CHARLIE is for
 

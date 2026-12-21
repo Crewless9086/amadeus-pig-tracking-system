@@ -709,14 +709,14 @@ def record_beacon_manual_post_evidence(payload, database_url=None):
     }, 201 if created_count else 200
 
 
-def list_beacon_manual_post_evidence(limit=25, publish_packet_id="", database_url=None):
+def list_beacon_manual_post_evidence(limit=25, publish_packet_id="", database_url=None, connect_factory=None):
     try:
         limit = max(1, min(int(limit), 100))
     except (TypeError, ValueError):
         limit = 25
     publish_packet_id = _clean_text(publish_packet_id)[:120]
     database_url = (database_url if database_url is not None else os.getenv(DATABASE_URL_ENV, "")).strip()
-    if not database_url:
+    if not database_url and connect_factory is None:
         return _manual_post_unavailable("not_configured", configured=False), 503
     try:
         import psycopg
@@ -725,7 +725,7 @@ def list_beacon_manual_post_evidence(limit=25, publish_packet_id="", database_ur
 
     where = "where publish_packet_id = %(publish_packet_id)s" if publish_packet_id else ""
     try:
-        with psycopg.connect(database_url, connect_timeout=10) as connection:
+        with (connect_factory(database_url) if connect_factory is not None else psycopg.connect(database_url, connect_timeout=10)) as connection:
             with connection.cursor() as cursor:
                 cursor.execute(
                     f"""
@@ -861,7 +861,7 @@ def build_beacon_boost_recommendation_packet(payload=None):
     return _boost_packet(params)
 
 
-def list_beacon_campaign_performance_events(limit=25, publish_packet_id="", manual_post_event_id="", database_url=None):
+def list_beacon_campaign_performance_events(limit=25, publish_packet_id="", manual_post_event_id="", database_url=None, connect_factory=None):
     try:
         limit = max(1, min(int(limit), 100))
     except (TypeError, ValueError):
@@ -869,7 +869,7 @@ def list_beacon_campaign_performance_events(limit=25, publish_packet_id="", manu
     publish_packet_id = _clean_text(publish_packet_id)[:120]
     manual_post_event_id = _clean_text(manual_post_event_id)[:120]
     database_url = (database_url if database_url is not None else os.getenv(DATABASE_URL_ENV, "")).strip()
-    if not database_url:
+    if not database_url and connect_factory is None:
         return _performance_unavailable("not_configured", configured=False), 503
     try:
         import psycopg
@@ -883,7 +883,7 @@ def list_beacon_campaign_performance_events(limit=25, publish_packet_id="", manu
         where = "where publish_packet_id = %(publish_packet_id)s"
 
     try:
-        with psycopg.connect(database_url, connect_timeout=10) as connection:
+        with (connect_factory(database_url) if connect_factory is not None else psycopg.connect(database_url, connect_timeout=10)) as connection:
             with connection.cursor() as cursor:
                 cursor.execute(
                     f"""
@@ -1688,14 +1688,14 @@ def _readback_facebook_page_post(post_id, params, environ=None, expected_media_i
             "provider_media_ids":sorted(set(returned)),"created_time":payload.get("created_time","")}, 200
 
 
-def list_beacon_facebook_post_execution_events(limit=25, publish_packet_id="", database_url=None):
+def list_beacon_facebook_post_execution_events(limit=25, publish_packet_id="", database_url=None, connect_factory=None):
     try:
         limit = max(1, min(int(limit), 100))
     except (TypeError, ValueError):
         limit = 25
     publish_packet_id = _clean_text(publish_packet_id)[:120]
     database_url = (database_url if database_url is not None else os.getenv(DATABASE_URL_ENV, "")).strip()
-    if not database_url:
+    if not database_url and connect_factory is None:
         return _facebook_post_unavailable("not_configured", False), 503
     try:
         import psycopg
@@ -1703,7 +1703,7 @@ def list_beacon_facebook_post_execution_events(limit=25, publish_packet_id="", d
         return _facebook_post_unavailable("dependency_missing", True), 500
     where = "where publish_packet_id = %(publish_packet_id)s" if publish_packet_id else ""
     try:
-        with psycopg.connect(database_url, connect_timeout=10) as connection:
+        with (connect_factory(database_url) if connect_factory is not None else psycopg.connect(database_url, connect_timeout=10)) as connection:
             with connection.cursor() as cursor:
                 cursor.execute(
                     f"""

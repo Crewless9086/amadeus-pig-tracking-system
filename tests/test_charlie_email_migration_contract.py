@@ -10,6 +10,10 @@ from scripts import charlie_email_contract as email
 from scripts import run_render_production_migrations as rail
 from tests.test_charlie_email_postgres import URL, schema, setup
 
+GMAIL_INDEX, = (index for index, item in enumerate(rail.ALLOWLIST)
+                if item.migration_id == email.MIGRATION_ID)
+GMAIL_ALLOWLIST = rail.ALLOWLIST[:GMAIL_INDEX + 1]
+
 pytestmark = pytest.mark.skipif(not URL, reason="explicit disposable CHARLIE_EMAIL_TEST_DATABASE_URL required")
 
 @pytest.fixture
@@ -29,21 +33,21 @@ def fresh(setup):
 
 
 def test_frozen_prior24_prefix_sql_and_three_new_relations_plus_private_custody():
-    assert len(rail.ALLOWLIST) == 25
-    assert rail.ALLOWLIST[-1].migration_id == email.MIGRATION_ID
-    assert rail.ALLOWLIST[-2].migration_id == rail.accounting_index.NOTIFICATION_CANDIDATE_MIGRATION_ID
-    assert rail.ALLOWLIST[-3].migration_id == rail.accounting_index.DELIVERED_MIGRATION_ID
-    assert rail._json_sha256(rail._allowlist_payload(rail.ALLOWLIST[:-2])) == '6fd217bdf9d66db2eaa8a47b4c26a3b6ec65a9f41f9c7e5a029c3565cbb81fac'
+    assert len(GMAIL_ALLOWLIST) == 25
+    assert GMAIL_ALLOWLIST[-1].migration_id == email.MIGRATION_ID
+    assert GMAIL_ALLOWLIST[-2].migration_id == rail.accounting_index.NOTIFICATION_CANDIDATE_MIGRATION_ID
+    assert GMAIL_ALLOWLIST[-3].migration_id == rail.accounting_index.DELIVERED_MIGRATION_ID
+    assert rail._json_sha256(rail._allowlist_payload(GMAIL_ALLOWLIST[:-2])) == '6fd217bdf9d66db2eaa8a47b4c26a3b6ec65a9f41f9c7e5a029c3565cbb81fac'
     assert email.PRIOR_PREFIX_SHA256 == "c7dcc6f6c4db581a9eb54baac0a80e64288d1a58d2a958d25bbf764d2c384285"
-    assert rail._json_sha256(rail._allowlist_payload(rail.ALLOWLIST[:-1])) == email.PRIOR_PREFIX_SHA256
+    assert rail._json_sha256(rail._allowlist_payload(GMAIL_ALLOWLIST[:-1])) == email.PRIOR_PREFIX_SHA256
     assert sha256((rail.REPO_ROOT / "supabase/migrations" / email.FILENAME).read_bytes()).hexdigest() == email.SQL_SHA256
-    assert rail._rootline_catalog_scope(rail.ALLOWLIST)[0] == rail._rootline_catalog_scope(rail.ALLOWLIST[:-1])[0] + list(email.RELATIONS)
+    assert rail._rootline_catalog_scope(GMAIL_ALLOWLIST)[0] == rail._rootline_catalog_scope(GMAIL_ALLOWLIST[:-1])[0] + list(email.RELATIONS)
     assert email.MIGRATION_ID not in (*rail.BASELINE_ELIGIBLE_IDS, *rail.LEGACY_ADOPTION_RECEIPT_IDS)
 
 
 def test_exact_first_apply_keeps_every_parent_row_and_non_delta_catalogue(fresh):
     before = email.prepare(fresh, rail._catalog_snapshot)
-    fresh.execute(rail._load_sql(rail.ALLOWLIST[-1]))
+    fresh.execute(rail._load_sql(GMAIL_ALLOWLIST[-1]))
     proof = email.verify(fresh, rail._catalog_snapshot, before=before)
     assert proof["parent_history_preserved_this_attempt"] is True
     assert proof["public_client_access"] is False
@@ -100,7 +104,7 @@ def test_actual_nonfixture_builtin_owner_first_apply_and_readback(fresh):
     _set_builtin_owner(fresh)
     before = email.prepare(fresh, rail._catalog_snapshot)
     assert {item["owner"] for item in before["builtins"].values()} == {"gmail23_builtin_owner"}
-    fresh.execute(rail._load_sql(rail.ALLOWLIST[-1]))
+    fresh.execute(rail._load_sql(GMAIL_ALLOWLIST[-1]))
     assert email.verify(fresh, rail._catalog_snapshot, before=before)["parent_history_preserved_this_attempt"] is True
     assert email.verify(fresh, rail._catalog_snapshot)["migration_log_present"] is True
     # fresh rolls back the function/role changes together with the fixture.
@@ -108,7 +112,7 @@ def test_actual_nonfixture_builtin_owner_first_apply_and_readback(fresh):
 
 def test_builtin_owner_change_during_apply_is_not_accepted(fresh):
     before = email.prepare(fresh, rail._catalog_snapshot)
-    fresh.execute(rail._load_sql(rail.ALLOWLIST[-1]))
+    fresh.execute(rail._load_sql(GMAIL_ALLOWLIST[-1]))
     _set_builtin_owner(fresh)
     with pytest.raises(RuntimeError, match="parent_history_or_builtins_changed"):
         email.verify(fresh, rail._catalog_snapshot, before=before)
@@ -124,7 +128,7 @@ def test_builtin_owner_change_during_apply_is_not_accepted(fresh):
 ])
 def test_actual_effective_acl_schema_or_trigger_drift_is_rejected(fresh, sql):
     before = email.prepare(fresh, rail._catalog_snapshot)
-    fresh.execute(rail._load_sql(rail.ALLOWLIST[-1]))
+    fresh.execute(rail._load_sql(GMAIL_ALLOWLIST[-1]))
     fresh.execute(sql)
     with pytest.raises(RuntimeError):
         email.verify(fresh, rail._catalog_snapshot, before=before)
@@ -132,7 +136,7 @@ def test_actual_effective_acl_schema_or_trigger_drift_is_rejected(fresh, sql):
 
 def test_changed_owner_history_and_default_acl_cannot_hide_behind_correct_schema(fresh):
     before = email.prepare(fresh, rail._catalog_snapshot)
-    fresh.execute(rail._load_sql(rail.ALLOWLIST[-1]))
+    fresh.execute(rail._load_sql(GMAIL_ALLOWLIST[-1]))
     fresh.execute("update public.charlie_owner_bindings set last_seen_at=now()+interval '1 second'")
     with pytest.raises(RuntimeError, match="parent_history"):
         email.verify(fresh, rail._catalog_snapshot, before=before)
@@ -153,7 +157,7 @@ def test_replay_checkpoint_contains_full_grantor_role_and_default_custody(setup)
 def test_existing_private_rail_rls_and_residual_access_must_close(fresh, table):
     import psycopg
     before = email.prepare(fresh, rail._catalog_snapshot)
-    fresh.execute(rail._load_sql(rail.ALLOWLIST[-1]))
+    fresh.execute(rail._load_sql(GMAIL_ALLOWLIST[-1]))
     assert email.verify(fresh, rail._catalog_snapshot, before=before)["public_client_access"] is False
     fresh.execute(psycopg.sql.SQL("grant maintain on table {} to authenticated").format(psycopg.sql.Identifier(*table.split("."))))
     with pytest.raises(RuntimeError, match="effective_access"):
@@ -163,14 +167,14 @@ def test_existing_private_rail_rls_and_residual_access_must_close(fresh, table):
 def test_pg17_table_revoke_also_removes_matching_direct_column_grants(fresh):
     fresh.execute("grant select(content) on public.charlie_conversation_messages to anon")
     before = email.prepare(fresh, rail._catalog_snapshot)
-    fresh.execute(rail._load_sql(rail.ALLOWLIST[-1]))
+    fresh.execute(rail._load_sql(GMAIL_ALLOWLIST[-1]))
     assert email.verify(fresh, rail._catalog_snapshot, before=before)["public_client_access"] is False
 
 
 def test_nonpublic_acl_and_all_existing_private_history_retained(fresh):
     fresh.execute("grant select on public.charlie_notification_outbox to service_role")
     before = email.prepare(fresh, rail._catalog_snapshot)
-    fresh.execute(rail._load_sql(rail.ALLOWLIST[-1]))
+    fresh.execute(rail._load_sql(GMAIL_ALLOWLIST[-1]))
     email.verify(fresh, rail._catalog_snapshot, before=before)
     fresh.execute("revoke select on public.charlie_notification_outbox from service_role")
     with pytest.raises(RuntimeError, match="nonpublic_or_column_acl"):
@@ -183,7 +187,7 @@ def test_residual_inherited_column_access_rejects_whole_transaction(fresh):
     fresh.execute("grant gmail23_inherited_reader to anon")
     fresh.execute("grant select(content) on public.charlie_conversation_messages to gmail23_inherited_reader")
     before = email.prepare(fresh, rail._catalog_snapshot)
-    fresh.execute(rail._load_sql(rail.ALLOWLIST[-1]))
+    fresh.execute(rail._load_sql(GMAIL_ALLOWLIST[-1]))
     with pytest.raises(RuntimeError, match="effective_access"):
         email.verify(fresh, rail._catalog_snapshot, before=before)
 
@@ -192,7 +196,7 @@ def test_residual_inherited_column_access_rejects_whole_transaction(fresh):
 def test_each_existing_private_rail_requires_rls_even_without_public_grants(fresh, table):
     import psycopg
     before = email.prepare(fresh, rail._catalog_snapshot)
-    fresh.execute(rail._load_sql(rail.ALLOWLIST[-1]))
+    fresh.execute(rail._load_sql(GMAIL_ALLOWLIST[-1]))
     fresh.execute(psycopg.sql.SQL("alter table {} disable row level security").format(psycopg.sql.Identifier(*table.split("."))))
     with pytest.raises(RuntimeError, match="private_rails_rls_required"):
         email.verify(fresh, rail._catalog_snapshot, before=before)
@@ -200,7 +204,7 @@ def test_each_existing_private_rail_requires_rls_even_without_public_grants(fres
 
 def test_role_membership_change_does_not_hide_behind_zero_public_acl(fresh):
     before = email.prepare(fresh, rail._catalog_snapshot)
-    fresh.execute(rail._load_sql(rail.ALLOWLIST[-1]))
+    fresh.execute(rail._load_sql(GMAIL_ALLOWLIST[-1]))
     fresh.execute("alter role service_role bypassrls")
     with pytest.raises(RuntimeError, match="role_or_default_acl_changed"):
         email.verify(fresh, rail._catalog_snapshot, before=before)

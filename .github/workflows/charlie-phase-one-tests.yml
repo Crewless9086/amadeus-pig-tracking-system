@@ -5,7 +5,22 @@ on:
       - 'modules/charlie/**'
       - 'modules/agents/charlie_release_auditor.py'
       - 'supabase/migrations/*charlie_admin*'
+      - 'supabase/migrations/*charlie_executive_worker*'
       - 'tests/test_charlie_admin*'
+      - 'tests/test_charlie_hosted*'
+      - 'tests/test_charlie_followup*'
+      - 'tests/test_charlie_bounded_context.py'
+      - 'tests/test_charlie_ceo_worker_postgres.py'
+      - 'tests/test_charlie_ceo_*_unit.py'
+      - 'tests/test_charlie_ceo_core_runner.py'
+      - 'tests/test_charlie_ceo_runner_fidelity.py'
+      - 'tests/test_charlie_ceo_delegation_fidelity.py'
+      - 'tests/test_charlie_ceo_executive_loop.py'
+      - 'tests/test_charlie_ceo_bounded_reads.py'
+      - 'tests/fixtures/charlie_ceo_delegation_checks.py'
+      - 'scripts/charlie_ceo_worker_contract.py'
+      - 'scripts/charlie_ceo_worker_catalog.json'
+      - 'scripts/run_render_production_migrations.py'
       - '.github/workflows/charlie-phase-one-tests.yml'
   workflow_dispatch:
 permissions:
@@ -40,3 +55,12 @@ jobs:
           tests.test_charlie_admin_work_completion tests.test_charlie_private_runtime
           tests.test_charlie_private_tools tests.test_charlie_private_planner
           tests.test_charlie_private_policy tests.test_charlie_agent_runtime
+          tests.test_charlie_admin_typed_tasks tests.test_charlie_admin_current_fence
+          tests.test_charlie_admin_recovery_and_ingress tests.test_charlie_followup_lifecycle
+          tests.test_charlie_followup_retirement tests.test_charlie_hosted_work
+          tests.test_charlie_hosted_ceo_runtime tests.test_charlie_hosted_admin
+          tests.test_charlie_hosted_delivery tests.test_charlie_bounded_context
+          tests.test_charlie_ceo_worker_postgres
+          tests.test_charlie_ceo_worker_contract_unit tests.test_charlie_ceo_migration_rail_unit
+          tests.test_charlie_ceo_core_runner tests.test_charlie_ceo_runner_fidelity tests.test_charlie_ceo_delegation_fidelity
+          tests.test_charlie_ceo_executive_loop tests.test_charlie_ceo_bounded_reads

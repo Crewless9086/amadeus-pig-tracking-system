@@ -11,6 +11,7 @@ import subprocess
 import time
 from types import SimpleNamespace
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextvars import ContextVar, copy_context
 from urllib import request as url_request
 from urllib.parse import urlparse
 from urllib.error import URLError
@@ -335,6 +336,14 @@ def run_codex_execution_bridge(
     run_subprocess=None,
     admission_runtime=None,
 ):
+    # The monolithic Codex CLI has no priced per-attempt transport contract.
+    current, current_status, current_error = _load_execution_mission(mission_id=mission_id,
+        status=status, database_url=database_url, connect_factory=connect_factory)
+    if current_status >= 400:
+        return current_error, current_status
+    if _ceo_core_typed(current) and execute_codex:
+        return {"success": False, "status": "configured_model_cost_reservation_unavailable",
+                "mission_id": current["mission_id"], "retry_permitted": False}, 423
     prepared, status_code = prepare_codex_execution(
         mission_id=mission_id,
         status=status,
@@ -462,6 +471,36 @@ def run_agent_execution_bridge_v2(
     if status_code >= 400:
         return error, status_code
 
+    if _ceo_core_typed(mission) and (run_subprocess is not None or codex_command is not None):
+        return {"success": False, "status": "configured_model_cost_reservation_unavailable",
+                "mission_id": mission["mission_id"], "retry_permitted": False}, 423
+    if _ceo_core_typed(mission):
+        if not execute_codex:
+            return {"success":True,"status":"ceo_core_preparation_dry_run","mission_id":mission["mission_id"],
+                "will_execute_codex":False,"business_completion_claim":False},200
+        preparation=_CEO_PREPARATION_CONTEXT.get()
+        if preparation is None:
+            try:
+                prepared,prepared_code=_ceo_core_prepare_workspace(mission,database_url=database_url,connect_factory=connect_factory)
+            except Exception as exc:
+                return {"success":False,"status":"ceo_core_workspace_dependency_unknown","error_type":type(exc).__name__,"reconciliation_required":True},503
+            if prepared_code>=400:
+                return prepared,prepared_code
+            root_token=_CEO_EXECUTION_ROOT.set(prepared["worktree"])
+            prepare_token=_CEO_PREPARATION_CONTEXT.set(prepared)
+            try:
+                return run_agent_execution_bridge_v2(mission_id=mission_id,status=status,execute_codex=execute_codex,
+                    output_dir=prepared["directory"]/"stages",timeout_seconds=timeout_seconds,
+                    database_url=database_url,connect_factory=connect_factory,
+                    artifact_consumer=artifact_consumer,admission_runtime=admission_runtime)
+            except Exception as exc:
+                return {"success":False,"status":"ceo_core_governed_execution_unknown",
+                    "error_type":type(exc).__name__,"reconciliation_required":True,"retry_permitted":False},503
+            finally:
+                _CEO_PREPARATION_CONTEXT.reset(prepare_token)
+                _CEO_EXECUTION_ROOT.reset(root_token)
+        if preparation.get("command_id")!=mission["metadata"]["ceo_delegation"].get("command_id") or _execution_root()!=preparation["worktree"]:
+            return {"success":False,"status":"ceo_core_workspace_binding_unknown","reconciliation_required":True},503
     mission = _ensure_execution_governance(
         mission,
         database_url=database_url,
@@ -504,11 +543,13 @@ def run_agent_execution_bridge_v2(
         run_subprocess or _run_agent_model_process,
         admission_runtime,
     )
+    runner = _ceo_core_bound_model_runner(runner, mission, execution_id,
+        database_url=database_url, connect_factory=connect_factory)
     command_base = codex_command or [
         _codex_executable(),
         "exec",
         "--cd",
-        str(REPO_ROOT),
+        str(_execution_root()),
         "--sandbox",
         "workspace-write",
     ]
@@ -525,7 +566,7 @@ def run_agent_execution_bridge_v2(
     backflow_counts = {agent: 0 for agent in agent_sequence}
     contract_retry_used = {}
     contract_reminder_pending = set()
-    parallel_agents = _parallel_read_only_prefix(agent_queue)
+    parallel_agents = [] if _ceo_core_typed(mission) else _parallel_read_only_prefix(agent_queue)
     if parallel_agents:
         parallel_result = _run_parallel_read_only_agents(
             mission=mission,
@@ -549,6 +590,10 @@ def run_agent_execution_bridge_v2(
         ledger["parallel_planning_execution"] = parallel_result.get("parallel_execution", {})
         _write_agent_ledger(output_dir, execution_id, ledger)
     while agent_queue:
+        if _ceo_core_typed(mission):
+            current_role=_ceo_core_execution_gate(mission,phase="effect",database_url=database_url,connect_factory=connect_factory)
+            if current_role.get("allowed") is not True:
+                return {"success":False,**current_role,"business_completion_claim":False},423
         agent = agent_queue.pop(0)
         stage_attempts[agent] = int(stage_attempts.get(agent, 0)) + 1
         _record_execution_stage(
@@ -658,7 +703,7 @@ def run_agent_execution_bridge_v2(
             completed = runner(
                 command,
                 input=prompt,
-                cwd=str(REPO_ROOT),
+                cwd=str(_execution_root()),
                 timeout_seconds=min(int(timeout_seconds or DEFAULT_TIMEOUT_SECONDS), AGENT_NO_PROGRESS_TIMEOUT_SECONDS),
                 stdout_path=stage_paths["stdout_path"],
                 stderr_path=stage_paths["stderr_path"],
@@ -668,6 +713,13 @@ def run_agent_execution_bridge_v2(
             )
         except (subprocess.TimeoutExpired, OSError) as exc:
             completed = _completed_process_from_stage_exception(command, exc, stage_paths)
+        if _ceo_core_typed(mission) and completed.returncode != 0:
+            # No contract retry, fallback, packaging or final artifact promotion
+            # may follow an unproven typed paid effect.
+            return {"success": False, "status": "ceo_core_model_attempt_held",
+                "mission_id": mission["mission_id"], "retry_permitted": False,
+                "wait":(_CEO_PREPARATION_CONTEXT.get() or {}).get("last_wait"),
+                "business_completion_claim": False}, 503
         _write_process_text(stage_paths["stdout_path"], completed.stdout or "")
         _write_process_text(stage_paths["stderr_path"], completed.stderr or "")
         final_message = _read_text(stage_paths["final_path"]) or (completed.stdout or "").strip()
@@ -821,6 +873,9 @@ def run_agent_execution_bridge_v2(
         quality = _agent_quality_gate(agent, artifact)
         if not quality["passed"]:
             governance_decision = evaluate_quality_failure(mission, agent, artifact, quality)
+            if _ceo_core_typed(mission) and governance_decision.get("route")=="continue_with_followups":
+                governance_decision={**governance_decision,"route":"owner_block",
+                    "reason":"Typed quality blockers require a separately admitted scoped correction; no ordinary follow-up mission was created."}
             artifact["mission_governance_decision"] = governance_decision
             if governance_decision["route"] == "continue_with_followups":
                 followups = _record_discovered_followups(
@@ -1088,6 +1143,11 @@ def recover_pending_final_agent_artifact(mission_id="", database_url=None, conne
     mission_id = str(mission_id or heartbeat_mission).strip()
     if not mission_id or (heartbeat_mission and mission_id != heartbeat_mission):
         return {"success": True, "status": "no_matching_pending_final_artifact"}, 200
+    canonical,canonical_code=get_mission(mission_id,database_url=database_url,connect_factory=connect_factory)
+    if canonical_code>=400:
+        return {"success":False,"status":"ceo_core_recovery_authority_unknown","reconciliation_required":True},503
+    if _ceo_core_typed(canonical.get("mission") or {}):
+        return {"success":False,"status":"ceo_core_qualified_context_reconciliation_required","reconciliation_required":True},423
     path = Path(str(status.get("execution_artifact") or "").strip())
     if not path.is_absolute():
         path = REPO_ROOT / path
@@ -1243,6 +1303,16 @@ def complete_codex_execution_from_artifact(
     mission_id = str(mission_id or "").strip()
     if not mission_id:
         return {"success": False, "status": "mission_id_required"}, 400
+    loaded, loaded_status = get_mission(mission_id, database_url=database_url, connect_factory=connect_factory)
+    if loaded_status >= 400 or not isinstance(loaded.get("mission"), dict):
+        return {"success": False, "status": "canonical_mission_authority_unknown", "mission_id": mission_id}, 503
+    canonical = loaded["mission"]
+    gate = _ceo_core_execution_gate(canonical, phase="finalize", database_url=database_url, connect_factory=connect_factory)
+    if gate.get("allowed") is not True:
+        return {"success": False, **gate}, 423
+    if _ceo_core_typed(canonical):
+        return {"success": False, "status": "ceo_core_candidate_bound_finalization_required",
+                "mission_id": mission_id, "retry_permitted": False}, 423
     artifact = _resolve_execution_artifact(
         mission_id=mission_id,
         execution_id=execution_id,
@@ -2230,6 +2300,9 @@ def _record_pre_builder_plan_resolution(mission, architect_artifact, database_ur
 
 def _pause_decomposed_parent(mission, database_url=None, connect_factory=None):
     """Turn an oversized parent into a coordinator; only its ordered children execute."""
+    if _ceo_core_typed(mission) and (mission.get("metadata",{}).get("pre_builder_scope") or {}).get("split_required"):
+        return {"success":False,"status":"ceo_core_exact_task_scope_requires_separate_admission",
+            "business_completion_claim":False,"owner_action_required":False}
     mission = mission if isinstance(mission, dict) else {}
     metadata = mission.get("metadata") if isinstance(mission.get("metadata"), dict) else {}
     family = metadata.get("mission_family") if isinstance(metadata.get("mission_family"), dict) else {}
@@ -2305,6 +2378,8 @@ def _pause_decomposed_parent(mission, database_url=None, connect_factory=None):
 
 
 def _record_scope_children(mission, scope_analysis, database_url=None, connect_factory=None):
+    if _ceo_core_typed(mission):
+        return []  # A separate canonical typed admission is required for every child.
     recorded = []
     for child in build_scope_child_missions(mission, scope_analysis):
         result, status_code = record_mission(
@@ -2344,6 +2419,8 @@ def _record_acceptance_progress(mission, agent, artifact, passed, database_url=N
 
 
 def _record_discovered_followups(mission, agent, decision, database_url=None, connect_factory=None):
+    if _ceo_core_typed(mission):
+        return []  # Findings remain in the consumed artifact, never an untyped executor escape.
     recorded = []
     for child in build_followup_missions(mission, decision.get("followup_findings", [])):
         result, status_code = record_mission(
@@ -2513,7 +2590,7 @@ def _materialize_inline_image_reference(mission_id, reference):
     if not target.exists():
         target.write_bytes(raw)
     try:
-        return target.relative_to(REPO_ROOT).as_posix()
+        return target.relative_to(_execution_root()).as_posix()
     except ValueError:
         return str(target)
 
@@ -3241,7 +3318,7 @@ def _retry_parallel_contract_failure(
         retry_completed = runner(
             command,
             input=prompt,
-            cwd=str(REPO_ROOT),
+            cwd=str(_execution_root()),
             timeout_seconds=min(int(timeout_seconds or DEFAULT_TIMEOUT_SECONDS), AGENT_NO_PROGRESS_TIMEOUT_SECONDS),
             stdout_path=retry_paths["stdout_path"],
             stderr_path=retry_paths["stderr_path"],
@@ -3361,10 +3438,10 @@ def _run_parallel_read_only_agents(
                 attempt=stage_attempts[agent],
             )
             futures[executor.submit(
-                runner,
+                copy_context().run, runner,
                 command,
                 input=prompt,
-                cwd=str(REPO_ROOT),
+                cwd=str(_execution_root()),
                 timeout_seconds=min(int(timeout_seconds or DEFAULT_TIMEOUT_SECONDS), AGENT_NO_PROGRESS_TIMEOUT_SECONDS),
                 stdout_path=stage_paths["stdout_path"],
                 stderr_path=stage_paths["stderr_path"],
@@ -6360,6 +6437,21 @@ def _is_reviewer_adjacent_follow_up(agent, artifact, value):
 
 
 def _auto_package_builder_changes(mission, artifact, runner=None):
+    gate = _ceo_core_execution_gate(mission, phase="effect")
+    if _ceo_core_typed(mission):
+        preparation=_CEO_PREPARATION_CONTEXT.get()
+        if not isinstance(preparation,dict) or _execution_root()!=preparation.get("worktree"):
+            return {**(artifact if isinstance(artifact,dict) else {}),"errors":["ceo_core_workspace_binding_unknown"]}
+        scoped = _ceo_core_file_scope_current(mission, preparation.get("changed_files") or [])
+        if scoped.get("allowed") is not True:
+            gate = scoped
+        else:
+            return {**(artifact if isinstance(artifact,dict) else {}), "git_packaging": {
+                "attempted": False, "status": "ceo_core_private_preparation_no_publication"}}
+    if gate.get("allowed") is not True:
+        return {**(artifact if isinstance(artifact, dict) else {}),
+            "errors": [gate.get("status", "ceo_core_authority_unknown")],
+            "git_packaging": {"attempted": False, "status": "ceo_core_packaging_held"}}
     artifact = artifact if isinstance(artifact, dict) else {}
     runner = runner or subprocess.run
     local_changed_files = [path for path in _changed_files() if not _runner_generated_path(path)]
@@ -6396,6 +6488,10 @@ def _auto_package_builder_changes(mission, artifact, runner=None):
     }
 
     def run(command):
+        current = _ceo_core_execution_gate(mission, phase="effect")
+        if current.get("allowed") is not True:
+            return {"command": "", "returncode": 78, "stdout": "",
+                    "stderr": current.get("status", "ceo_core_authority_unknown")}
         try:
             completed = runner(
                 command,
@@ -6403,7 +6499,7 @@ def _auto_package_builder_changes(mission, artifact, runner=None):
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                cwd=str(REPO_ROOT),
+                cwd=str(_execution_root()),
                 timeout=180,
                 check=False,
             )
@@ -6553,7 +6649,7 @@ def _reconcile_builder_pr_reference(mission, artifact, runner, command_recorder=
             text=True,
             encoding="utf-8",
             errors="replace",
-            cwd=str(REPO_ROOT),
+            cwd=str(_execution_root()),
             timeout=180,
             check=False,
         )
@@ -6611,7 +6707,7 @@ def _reconcile_builder_pr_reference(mission, artifact, runner, command_recorder=
             text=True,
             encoding="utf-8",
             errors="replace",
-            cwd=str(REPO_ROOT),
+            cwd=str(_execution_root()),
             timeout=180,
             check=False,
         )
@@ -6639,7 +6735,7 @@ def _builder_concurrency_admission(mission, artifacts, execution_id):
     """Fail closed before Builder can touch a workspace or source file."""
     declared_files = declared_source_files(mission, artifacts)
     return build_admission(
-        REPO_ROOT,
+        _execution_root(),
         str((mission or {}).get("mission_id") or ""),
         declared_files,
         holder=f"execution:{execution_id}:builder",
@@ -6798,7 +6894,7 @@ def _git_head_revision(run_subprocess=None):
             text=True,
             encoding="utf-8",
             errors="replace",
-            cwd=str(REPO_ROOT),
+            cwd=str(_execution_root()),
             timeout=10,
             check=False,
         )
@@ -7356,6 +7452,12 @@ def _blocked_review_summary(agent, blocked_reason, ledger, artifact):
 
 
 def _complete_agent_execution_v2(mission, execution_id, ledger, artifacts, output_dir, started_at, database_url=None, connect_factory=None):
+    gate = _ceo_core_execution_gate(mission, phase="finalize", database_url=database_url, connect_factory=connect_factory)
+    if gate.get("allowed") is not True:
+        return {"success": False, **gate, "business_completion_claim": False}, 423
+    if _ceo_core_typed(mission):
+        return _ceo_core_finish_preparation(mission,execution_id,ledger,artifacts,
+            database_url=database_url,connect_factory=connect_factory)
     ledger["status"] = "complete"
     ledger["completed_at"] = datetime.now(timezone.utc).isoformat()
     ledger_path = _write_agent_ledger(output_dir, execution_id, ledger)
@@ -8329,9 +8431,9 @@ def _missing_agent_doctrine(agent_sequence):
         if not path_text:
             missing.append({"agent": clean_agent, "path": ""})
             continue
-        path = (REPO_ROOT / path_text).resolve()
+        path = (_execution_root() / path_text).resolve()
         try:
-            path.relative_to(REPO_ROOT)
+            path.relative_to(_execution_root())
         except ValueError:
             missing.append({"agent": clean_agent, "path": path_text})
             continue
@@ -8837,6 +8939,9 @@ def _load_execution_mission(mission_id="", status="in_progress", database_url=No
                 "mission_status": mission.get("status", ""),
                 "required_status": "in_progress",
             }
+        gate = _ceo_core_execution_gate(mission, phase="effect", database_url=database_url, connect_factory=connect_factory)
+        if gate.get("allowed") is not True:
+            return None, 423, {"success": False, **gate}
         return mission, 200, {}
     loaded, status_code = list_missions(status=status, limit=50, database_url=database_url, connect_factory=connect_factory)
     if status_code >= 400:
@@ -8844,7 +8949,11 @@ def _load_execution_mission(mission_id="", status="in_progress", database_url=No
     missions = [mission for mission in (loaded.get("missions") or []) if mission_runtime_eligible(mission)]
     if not missions:
         return None, 404, {"success": False, "status": "no_execution_mission_available", "missions": []}
-    return missions[0], 200, {}
+    mission = missions[0]
+    gate = _ceo_core_execution_gate(mission, phase="effect", database_url=database_url, connect_factory=connect_factory)
+    if gate.get("allowed") is not True:
+        return None, 423, {"success": False, **gate}
+    return mission, 200, {}
 
 
 def _load_release_mission(mission_id="", database_url=None, connect_factory=None):
@@ -8854,6 +8963,8 @@ def _load_release_mission(mission_id="", database_url=None, connect_factory=None
         if status_code >= 400:
             return None, status_code, loaded
         mission = loaded.get("mission") or {}
+        if _ceo_core_typed(mission):
+            return None,423,{"success":False,"status":"ceo_core_release_requires_separate_authority","mission_id":mission_id}
         if not mission_runtime_eligible(mission):
             return None, 409, {"success": False, "status": "portfolio_classified_mission_ineligible", "mission_id": mission_id}
         if mission.get("status") != "release_approved":
@@ -8868,7 +8979,7 @@ def _load_release_mission(mission_id="", database_url=None, connect_factory=None
     loaded, status_code = list_missions(status="release_approved", limit=50, database_url=database_url, connect_factory=connect_factory)
     if status_code >= 400:
         return None, status_code, loaded
-    missions = [mission for mission in (loaded.get("missions") or []) if mission_runtime_eligible(mission)]
+    missions = [mission for mission in (loaded.get("missions") or []) if mission_runtime_eligible(mission) and not _ceo_core_typed(mission)]
     if not missions:
         return None, 404, {"success": False, "status": "no_release_approved_mission_available", "missions": []}
     return missions[0], 200, {}
@@ -9026,7 +9137,7 @@ def _changed_files():
             capture_output=True,
             check=False,
             text=True,
-            cwd=str(REPO_ROOT),
+            cwd=str(_execution_root()),
             timeout=10,
             **background_run_kwargs(),
         )
@@ -9042,7 +9153,7 @@ def _staged_changed_files():
             capture_output=True,
             check=False,
             text=True,
-            cwd=str(REPO_ROOT),
+            cwd=str(_execution_root()),
             timeout=10,
             **background_run_kwargs(),
         )
@@ -9252,7 +9363,7 @@ def _capture_visual_review_media(
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                cwd=str(REPO_ROOT),
+                cwd=str(_execution_root()),
                 timeout=30,
                 check=False,
             )
@@ -9460,7 +9571,7 @@ def _resolve_local_visual_evidence_path(candidate):
             raw = str(_review_media_path(parts[-2]) / parts[-1])
     path = Path(raw)
     if not path.is_absolute():
-        path = REPO_ROOT / raw
+        path = _execution_root() / raw
     try:
         resolved = path.resolve()
     except OSError:
@@ -9981,6 +10092,8 @@ def _run_agent_model_process(
             model_assignment=model_assignment,
             **kwargs,
         )
+        if kwargs.get("ceo_core_context") is not None:
+            return completed  # A typed attempt never falls back to unmetered CLI.
         if completed.returncode == 0:
             return completed
         write_runner_heartbeat({
@@ -10088,6 +10201,7 @@ def _run_anthropic_agent_process(
         input,
         model=model_assignment.get("runtime_model", ""),
         timeout_seconds=min(int(timeout_seconds or DEFAULT_TIMEOUT_SECONDS), AGENT_NO_PROGRESS_TIMEOUT_SECONDS),
+        ceo_core_context=_kwargs.get("ceo_core_context"),
     )
     elapsed = int(time.monotonic() - started)
     if status_code < 400 and result.get("success"):
@@ -10115,6 +10229,11 @@ def _run_anthropic_agent_process(
         "error": result.get("error", ""),
         "error_type": result.get("error_type", ""),
     }, indent=2)
+    if _kwargs.get("ceo_core_context") is not None:
+        controlled=json.loads(stderr)
+        controlled.update(reconciliation_required=result.get("reconciliation_required") is True,
+            budget_or_provider_outcome_uncertain=result.get("budget_or_provider_outcome_uncertain") is True)
+        stderr=json.dumps(controlled,indent=2)
     _write_process_text(stdout_path, "")
     _write_process_text(stderr_path, stderr)
     write_runner_heartbeat({
@@ -10165,7 +10284,7 @@ def _run_codex_process(
         if admission_runtime is not None:
             guard_server, guard_thread, launch_runtime = start_admission_guard_server(
                 admission_runtime,
-                repo_root=Path(cwd or REPO_ROOT),
+                repo_root=Path(cwd or _execution_root()),
             )
         process = subprocess.Popen(
             command,
@@ -10568,3 +10687,561 @@ def _format_workflow(workflow):
 
 def _truncate(value, max_len):
     return str(value or "").strip()[:max_len]
+
+
+
+def _ceo_core_typed(mission):
+    metadata = mission.get("metadata") if isinstance(mission,dict) else None
+    return isinstance(metadata,dict) and "ceo_delegation" in metadata
+
+
+def _ceo_core_runner_current(mission, *, db_now=None, require_lease=True):
+    if not _ceo_core_typed(mission):
+        return {"allowed": True, "status": "legacy_untyped"}
+    try:
+        from scripts.charlie_mission_pickup import _runtime_pickup_authorized
+        import socket
+        allowed, reason = _runtime_pickup_authorized()
+        if not allowed:
+            return {"allowed": False, "status": reason}
+        if require_lease:
+            lease = mission["metadata"].get("execution_lease")
+            if not isinstance(lease,dict) or not lease.get("lease_id"):
+                raise ValueError()
+            expires = datetime.fromisoformat(str(lease["expires_at"]).replace("Z", "+00:00"))
+            now = db_now or datetime.now(timezone.utc)
+            if (expires.tzinfo is None or now >= expires
+                    or lease.get("mission_id") != mission.get("mission_id")
+                    or lease.get("holder") != socket.gethostname() + ":" + str(os.getpid())):
+                raise ValueError()
+        return {"allowed": True, "status": "ceo_core_runner_current"}
+    except Exception:
+        return {"allowed": False, "status": "ceo_core_execution_lease_unavailable"}
+
+
+def _ceo_core_model_configuration(mission):
+    try:
+        from modules.charlie.anthropic_provider import ceo_core_anthropic_contract
+        agents = _mission_agent_sequence(mission)
+        if not agents:
+            raise ValueError()
+        for agent in agents:
+            selected = choose_agent_model(agent=agent, mission_type=mission.get("mission_type", ""),
+                risk_level="high" if _ui_quality_contract_for_mission(mission).get("ui_related") else "medium")
+            if (selected.get("runtime_provider") != "anthropic"
+                    or ceo_core_anthropic_contract(selected.get("runtime_model")).get("allowed") is not True):
+                raise ValueError()
+        return {"allowed": True, "status": "configured_anthropic_reservation_contract"}
+    except Exception:
+        return {"allowed": False, "status": "configured_model_cost_reservation_unavailable"}
+
+
+def _ceo_core_execution_gate(mission, *, phase, database_url=None, connect_factory=None):
+    if not _ceo_core_typed(mission):
+        return {"allowed": True, "status": "legacy_untyped"}
+    marker = mission["metadata"].get("ceo_delegation")
+    if not isinstance(marker,dict) or marker.get("version") != "charlie_ceo_core_delegation_v1":
+        return {"allowed": False, "status": "ceo_core_family_invalid"}
+    try:
+        from modules.charlie.executive_store import verify_ceo_core_mission
+        checked = verify_ceo_core_mission(mission, phase=phase,
+            database_url=database_url, connect_factory=connect_factory)
+        if not isinstance(checked,dict) or checked.get("allowed") is not True:
+            return checked if isinstance(checked,dict) else {"allowed": False,"status":"ceo_core_authority_unknown"}
+        current_mission,db_now=_ceo_core_current_runner_mission(mission["mission_id"],database_url=database_url,connect_factory=connect_factory)
+        runner = _ceo_core_runner_current(current_mission, db_now=db_now, require_lease=phase != "claim")
+        if runner.get("allowed") is not True:
+            return runner
+        if phase in {"claim", "effect", "model_reservation"}:
+            priced = _ceo_core_model_configuration(mission)
+            if priced.get("allowed") is not True:
+                return priced
+        return checked
+    except Exception:
+        return {"allowed": False, "status": "ceo_core_authority_unknown", "reconciliation_required": True}
+
+
+def _ceo_core_context_current(context, *, phase):
+    if (not isinstance(context,dict) or set(context) != {"mission_id","command_id","execution_id","agent","attempt"}
+            or type(context.get("attempt")) is not int or context["attempt"] < 1):
+        return {"allowed":False,"status":"ceo_core_model_context_invalid"}
+    try:
+        from modules.charlie.email_store import transaction
+        from modules.charlie.executive_store import verify_ceo_core_command_cursor
+        with transaction() as cursor:
+            checked=verify_ceo_core_command_cursor(cursor,context["mission_id"],context["command_id"],phase=phase)
+            if checked.get("allowed") is not True:
+                return checked
+            cursor.execute("select status,metadata_json,clock_timestamp() from public.charlie_missions "
+                "where mission_id=%s for update",(context["mission_id"],))
+            row=cursor.fetchone()
+            if not row or not isinstance(row[1],dict):
+                return {"allowed":False,"status":"ceo_core_authority_unknown","reconciliation_required":True}
+            mission={"mission_id":context["mission_id"],"status":row[0],"metadata":row[1]}
+            if _ceo_core_runner_current(mission,db_now=row[2]).get("allowed") is not True:
+                return {"allowed":False,"status":"ceo_core_execution_lease_unavailable"}
+            lease=dict(row[1]["execution_lease"])
+            ttl=lease.get("ttl_seconds")
+            if type(ttl) is not int or not 1<=ttl<=86400:
+                return {"allowed":False,"status":"ceo_core_execution_lease_unavailable"}
+            from datetime import timedelta
+            lease.update(heartbeat_at=row[2].isoformat(),expires_at=(row[2]+timedelta(seconds=ttl)).isoformat())
+            cursor.execute("update public.charlie_missions set metadata_json=jsonb_set(metadata_json,"
+                "'{execution_lease}',%s::jsonb) where mission_id=%s and metadata_json->'execution_lease'->>'lease_id'=%s "
+                "returning mission_id",(json.dumps(lease),context["mission_id"],lease["lease_id"]))
+            if not cursor.fetchone():
+                return {"allowed":False,"status":"ceo_core_execution_lease_unavailable"}
+            return checked
+    except Exception:
+        return {"allowed":False,"status":"ceo_core_authority_unknown","reconciliation_required":True}
+
+
+def _ceo_core_bound_model_runner(runner, mission, execution_id, *, database_url=None, connect_factory=None):
+    if not _ceo_core_typed(mission):
+        return runner
+    def typed_runner(*args, **kwargs):
+        gate = _ceo_core_execution_gate(mission, phase="effect", database_url=database_url,connect_factory=connect_factory)
+        selected = kwargs.get("model_assignment")
+        agent = selected.get("agent") if isinstance(selected,dict) else None
+        name = Path(kwargs.get("final_path", "")).name
+        match = re.fullmatch(re.escape(execution_id) + r"\.([a-z0-9_]+)(?:\.attempt([0-9]+))?\.final\.md",name)
+        if (gate.get("allowed") is not True or not match or agent != match.group(1)
+                or selected.get("runtime_provider") != "anthropic" or selected.get("runtime_model") != "claude-sonnet-5"):
+            return subprocess.CompletedProcess(args[0] if args else [],78,"","ceo_core_model_effect_held")
+        preparation=_CEO_PREPARATION_CONTEXT.get()
+        if not isinstance(preparation,dict) or preparation.get("command_id")!=mission["metadata"]["ceo_delegation"]["command_id"]:
+            return subprocess.CompletedProcess(args[0] if args else [],78,"","ceo_core_workspace_binding_unknown")
+        kwargs["ceo_core_context"] = {"mission_id":mission["mission_id"],
+            "command_id":mission["metadata"]["ceo_delegation"]["command_id"],
+            "execution_id":execution_id,"agent":agent,"attempt":int(match.group(2) or 1)}
+        return _ceo_core_run_governed_stage(runner,args,kwargs,mission,preparation,agent,
+            int(match.group(2) or 1),database_url=database_url,connect_factory=connect_factory)
+    return typed_runner
+
+
+
+def _ceo_core_file_scope_current(mission, paths, *, database_url=None, connect_factory=None):
+    if not _ceo_core_typed(mission):
+        return {"allowed":True,"status":"legacy_untyped"}
+    checked = _ceo_core_execution_gate(mission,phase="effect",database_url=database_url,connect_factory=connect_factory)
+    if checked.get("allowed") is not True:
+        return checked
+    try:
+        from pathlib import PurePosixPath
+        from modules.charlie.delegated_governance import PROTECTED_PATH_MARKERS
+        requested=checked["task"]["arguments"]["requested_paths"]
+        if not isinstance(paths,list) or not paths:
+            raise ValueError()
+        for path in paths:
+            if (not isinstance(path,str) or str(PurePosixPath(path)) != path or "\\" in path
+                    or PurePosixPath(path).is_absolute() or ".." in PurePosixPath(path).parts
+                    or path not in requested or any(marker in path.lower() for marker in PROTECTED_PATH_MARKERS)):
+                raise ValueError()
+        return {"allowed":True,"status":"ceo_core_requested_paths_current"}
+    except Exception:
+        return {"allowed":False,"status":"ceo_core_file_scope_denied"}
+
+
+
+def _ceo_core_structured_patch(text, *, revision, requested_paths):
+    value=json.loads(text)
+    if (not isinstance(value,dict) or set(value)!={"version","input_revision","requested_paths","unified_diff","summary","artifact"}
+            or value.get("version")!="charlie_ceo_core_patch_v1" or value.get("input_revision")!=revision
+            or value.get("requested_paths")!=requested_paths
+            or not isinstance(value.get("unified_diff"),str) or not value["unified_diff"]
+            or len(value["unified_diff"].encode("utf-8"))>200000
+            or not isinstance(value.get("artifact"),dict)
+            or not isinstance(value.get("summary"),str) or len(value["summary"])>2000):
+        raise ValueError("ceo_core_structured_patch_invalid")
+    return value
+
+
+
+
+_CEO_EXECUTION_ROOT = ContextVar("charlie_ceo_execution_root",default=None)
+_CEO_PREPARATION_CONTEXT = ContextVar("charlie_ceo_preparation_context",default=None)
+
+
+def _execution_root():
+    selected=_CEO_EXECUTION_ROOT.get()
+    return REPO_ROOT if selected is None else selected
+
+
+
+def _ceo_core_prepare_workspace(mission, *, database_url=None, connect_factory=None):
+    from modules.charlie.native_runner.execution import NativeAuthorization,NativeWorktree,validate_primary_repository,run_argv
+    gate=_ceo_core_execution_gate(mission,phase="effect",database_url=database_url,connect_factory=connect_factory)
+    if gate.get("allowed") is not True:
+        return {"success":False,**gate},423
+    try:
+        task=gate["task"];paths=task["arguments"]["requested_paths"]
+        if len(paths)>20:
+            return {"success":False,"status":"ceo_core_native_context_file_limit"},423
+        tests=[path for path in paths if re.fullmatch(r"tests/test_[A-Za-z0-9_./-]+\.py",path)]
+        if not 1<=len(tests)<=8:
+            return {"success":False,"status":"ceo_core_fixed_test_scope_required"},423
+        command_id=gate["command_id"];token=hashlib.sha256(command_id.encode()).hexdigest()
+        repository,base,revision=validate_primary_repository(REPO_ROOT,REPO_ROOT.parent/".charlie_runner"/"ceo-preparations")
+        status=run_argv(["git","status","--porcelain"],cwd=repository)
+        if status.returncode or status.stdout.strip():
+            raise ValueError("ceo_core_clean_primary_required")
+        directory=base/token;worktree=directory/"candidate"
+        baseline_tests=_ceo_core_static_test_ids(repository,tests)
+        contract={"version":"charlie_ceo_core_workspace_v1","command_id":command_id,"mission_id":mission["mission_id"],
+            "task_sha256":hashlib.sha256(json.dumps(task,sort_keys=True,separators=(",",":"),allow_nan=False).encode()).hexdigest(),
+            "scope_hash":gate["scope_hash"],"base_revision":revision,"requested_paths":paths,"baseline_test_ids":baseline_tests}
+        if directory.exists():
+            if directory.is_symlink() or any(directory.glob("*.pending.json")):
+                raise ValueError("ceo_core_prior_attempt_reconciliation_required")
+            previous=json.loads((directory/"admission.json").read_text(encoding="utf-8"))
+            if previous!=contract:raise ValueError("ceo_core_workspace_source_changed")
+        else:
+            directory.mkdir(mode=0o700,parents=True,exist_ok=False)
+            with (directory/"admission.json").open("x",encoding="utf-8") as handle:
+                handle.write(json.dumps(contract,sort_keys=True)+"\n");handle.flush();os.fsync(handle.fileno())
+        authorization=NativeAuthorization.from_mapping({"mission_id":mission["mission_id"],"generation":gate["scope_hash"],
+            "native_execution_id":"HNX-"+token.upper(),"native_attempt":1,"repository":task["arguments"]["repository"],
+            "starting_main_sha":revision,"branch":"charlie/ceo-core-"+token[:24],
+            "worktree_digest":hashlib.sha256(str(worktree.resolve(strict=False)).encode()).hexdigest(),
+            "owner_instruction_digest":contract["task_sha256"],"allowed_files":paths,
+            "allowed_commands":["fixed git apply/check/diff/add/commit","fixed isolated pytest"],
+            "allowed_effects":["private_patch","private_commit"],"forbidden_effects":["publish","merge","deploy","farm_write","messages"],
+            "expires_at":mission["metadata"]["execution_lease"]["expires_at"],"status":"valid"})
+        NativeWorktree(repository,worktree,authorization).ensure()
+        current=run_argv(["git","rev-parse","HEAD"],cwd=worktree)
+        changed=run_argv(["git","diff","--name-only",revision,"HEAD","--"],cwd=worktree)
+        clean=run_argv(["git","status","--porcelain"],cwd=worktree)
+        if current.returncode or not re.fullmatch(r"[a-f0-9]{40}",current.stdout.strip()) or changed.returncode or clean.returncode or clean.stdout.strip():
+            raise ValueError("ceo_core_workspace_recovery_unknown")
+        actual=[item for item in changed.stdout.splitlines() if item]
+        if actual and _ceo_core_file_scope_current(mission,actual,database_url=database_url,connect_factory=connect_factory).get("allowed") is not True:
+            raise ValueError("ceo_core_workspace_recovery_scope_changed")
+        return {**contract,"directory":directory,"worktree":worktree,"primary":repository,
+            "task":task,"test_paths":tests,"changed_files":actual,"tests":None},200
+    except Exception as exc:
+        return {"success":False,"status":"ceo_core_workspace_reconciliation_required","error_type":type(exc).__name__,
+            "reconciliation_required":True,"retry_permitted":False},503
+
+
+def _ceo_core_run_governed_stage(runner,args,kwargs,mission,preparation,agent,attempt,*,database_url=None,connect_factory=None):
+    from modules.charlie.native_runner.execution import ContextBroker,PatchValidator,run_argv
+    from modules.charlie.anthropic_provider import run_anthropic_prompt
+    directory=preparation["directory"];worktree=preparation["worktree"];paths=preparation["requested_paths"]
+    pending=directory/("stage-"+agent+"-"+str(attempt)+".pending.json")
+    try:
+        gate=_ceo_core_execution_gate(mission,phase="effect",database_url=database_url,connect_factory=connect_factory)
+        if gate.get("allowed") is not True or gate.get("task")!=preparation["task"] or _execution_root()!=worktree:
+            raise ValueError("ceo_core_stage_authority_changed")
+        if pending.exists() or pending.with_suffix(".settled.json").exists():
+            raise ValueError("ceo_core_stage_attempt_reconciliation_required")
+        context=ContextBroker(worktree,paths,max_bytes=70000).read(paths)
+        doctrine=AGENT_DOCTRINE_PATHS.get(agent)
+        if not isinstance(doctrine,str) or not doctrine.startswith("docs/09-vault-brain/"):
+            raise ValueError("ceo_core_role_doctrine_required")
+        doctrine_context=ContextBroker(worktree,[doctrine],max_bytes=70000).read([doctrine])
+        branch=run_argv(["git","branch","--show-current"],cwd=worktree)
+        expected_branch="charlie/ceo-core-"+hashlib.sha256(preparation["command_id"].encode()).hexdigest()[:24]
+        if branch.returncode or branch.stdout.strip()!=expected_branch:
+            raise ValueError("ceo_core_stage_branch_unknown")
+        head=run_argv(["git","rev-parse","HEAD"],cwd=worktree)
+        if head.returncode or not re.fullmatch(r"[a-f0-9]{40}",head.stdout.strip()):
+            raise ValueError("ceo_core_stage_revision_unknown")
+        revision=head.stdout.strip()
+        if agent=="tester":
+            preparation["tests"]=_ceo_core_fixed_tests(preparation)
+            if preparation["tests"].get("returncode")!=0 or not preparation["tests"].get("verified"):
+                raise ValueError("ceo_core_functional_verification_required")
+        actual_receipts=[{"operation":"git rev-parse HEAD","returncode":0,"revision":revision},
+            {"operation":"git branch --show-current","returncode":0,"branch_name":branch.stdout.strip()}]
+        supplied={"current_revision":revision,"requested_paths":paths,"candidate_source":context,"role_doctrine":doctrine_context,
+            "actual_fixed_tests":preparation.get("tests"),"no_model_tools":True,
+            "instruction":"Preserve this role's existing mandatory schema and gates. Do not invent commands, test executions, source reads or review evidence. Only supplied actual test receipts prove execution."}
+        prompt=kwargs["input"]+"\n\nACTUAL TYPED PRIVATE CANDIDATE CONTEXT:\n"+json.dumps(supplied,sort_keys=True,ensure_ascii=False)
+        if agent=="builder":
+            prompt+="\nReturn only JSON with exact keys version,input_revision,requested_paths,unified_diff,summary,artifact. version=charlie_ceo_core_patch_v1; bind actual current_revision and exact requested_paths. artifact must satisfy the existing Builder schema above. Existing-file unified diff only; no commands/tools/publishing."
+        with pending.open("x",encoding="utf-8") as handle:
+            handle.write(json.dumps({"command_id":preparation["command_id"],"execution_id":kwargs["ceo_core_context"]["execution_id"],
+                "agent":agent,"attempt":attempt,"input_revision":revision},sort_keys=True)+"\n")
+            handle.flush();os.fsync(handle.fileno())
+        if agent=="builder":
+            response,code=run_anthropic_prompt(prompt,model=kwargs["model_assignment"]["runtime_model"],
+                timeout_seconds=kwargs["timeout_seconds"],attempts=1,ceo_core_context=kwargs["ceo_core_context"])
+            if code>=400 or response.get("success") is not True or response.get("ceo_core_budget_settled") is not True:
+                known=_ceo_core_known_unspent_wait(pending,response.get("status"),reconciliation_required=response.get("reconciliation_required") is True)
+                preparation["last_wait"]={"status":response.get("status") if known else "ceo_core_model_attempt_unknown",
+                    "known_unspent":known,"reconciliation_required":response.get("reconciliation_required") is True,"stage":agent,"attempt":attempt}
+                raise ValueError("ceo_core_model_attempt_held")
+            patch=_ceo_core_structured_patch(response["text"],revision=revision,requested_paths=paths)
+            current=_ceo_core_execution_gate(mission,phase="effect",database_url=database_url,connect_factory=connect_factory)
+            clean=run_argv(["git","status","--porcelain"],cwd=worktree);fresh=run_argv(["git","rev-parse","HEAD"],cwd=worktree)
+            if current.get("allowed") is not True or current.get("task")!=preparation["task"] or clean.returncode or clean.stdout.strip() or fresh.returncode or fresh.stdout.strip()!=revision:
+                raise ValueError("ceo_core_preapply_identity_changed")
+            validator=PatchValidator(worktree,paths);expected=validator.validate(patch["unified_diff"])
+            if _ceo_core_file_scope_current(mission,list(expected),database_url=database_url,connect_factory=connect_factory).get("allowed") is not True:
+                raise ValueError("ceo_core_file_scope_denied")
+            actual=validator.apply(patch["unified_diff"])
+            if tuple(actual)!=tuple(expected):raise ValueError("ceo_core_partial_apply_unknown")
+            current=_ceo_core_execution_gate(mission,phase="effect",database_url=database_url,connect_factory=connect_factory)
+            if current.get("allowed") is not True:raise ValueError("ceo_core_precommit_authority_changed")
+            added=run_argv(["git","add","--",*actual],cwd=worktree)
+            if added.returncode:raise ValueError("ceo_core_private_add_unknown")
+            committed=run_argv(["git","commit","-m","Private scoped CHARLIE preparation "+preparation["command_id"]],cwd=worktree)
+            candidate=run_argv(["git","rev-parse","HEAD"],cwd=worktree)
+            if committed.returncode or candidate.returncode or not re.fullmatch(r"[a-f0-9]{40}",candidate.stdout.strip()):
+                raise ValueError("ceo_core_private_commit_unknown")
+            preparation["changed_files"]=list(actual);preparation["tests"]=None
+            artifact=patch["artifact"]
+            _ceo_core_validate_model_artifact(artifact,tests_known=False)
+            actual_receipts.extend([
+                {"operation":"PatchValidator.validate/apply","changed_files":list(actual),"patch_sha256":hashlib.sha256(patch["unified_diff"].encode()).hexdigest()},
+                {"operation":"git add -- exact changed paths","returncode":added.returncode,"paths":list(actual)},
+                {"operation":"git commit private preparation","returncode":committed.returncode,"commit_sha":candidate.stdout.strip()}])
+            artifact.update(changed_files=list(actual),source_revision=candidate.stdout.strip(),candidate_revision=candidate.stdout.strip(),
+                expected_revision=candidate.stdout.strip(),ceo_core_patch_sha256=hashlib.sha256(patch["unified_diff"].encode()).hexdigest())
+            _ceo_core_project_actual_receipts(artifact,context+doctrine_context,actual_receipts,
+                branch=branch.stdout.strip(),revision=candidate.stdout.strip())
+            raw=json.dumps(artifact,sort_keys=True)
+            for key in ("final_path","stdout_path"):_write_process_text(kwargs[key],raw)
+            _write_process_text(kwargs["stderr_path"],"")
+            completed=subprocess.CompletedProcess(args[0],0,raw,"")
+        else:
+            kwargs["input"]=prompt;completed=runner(*args,**kwargs)
+            if completed.returncode:
+                try:
+                    failure=json.loads(completed.stderr or "{}")
+                    code_record=failure.get("status")
+                except Exception:
+                    failure={"reconciliation_required":True};code_record=None
+                known=_ceo_core_known_unspent_wait(pending,code_record,reconciliation_required=failure.get("reconciliation_required") is True)
+                preparation["last_wait"]={"status":code_record if known else "ceo_core_model_attempt_unknown",
+                    "known_unspent":known,"reconciliation_required":failure.get("reconciliation_required") is True,"stage":agent,"attempt":attempt}
+                raise ValueError("ceo_core_model_attempt_held")
+            artifact=_extract_json_object(_read_text(kwargs["final_path"]))
+            _ceo_core_validate_model_artifact(artifact,tests_known=bool(preparation.get("tests") and preparation["tests"].get("verified")))
+            artifact.update(source_revision=revision,candidate_revision=revision,expected_revision=revision)
+            if preparation.get("tests") and preparation["tests"].get("verified"):
+                artifact["test_evidence"]=[{"status":"passed","source":"fixed_native_isolated_tests",
+                    "receipt_sha256":preparation["tests"]["receipt_sha256"],"tested_revision":revision}]
+                artifact["tested_revision"]=revision
+                actual_receipts.append({"operation":"fixed native isolated pytest","receipt_sha256":preparation["tests"]["receipt_sha256"],"tested_revision":revision})
+            _ceo_core_project_actual_receipts(artifact,context+doctrine_context,actual_receipts,
+                branch=branch.stdout.strip(),revision=revision)
+            raw=json.dumps(artifact,sort_keys=True)
+            _write_process_text(kwargs["final_path"],raw);_write_process_text(kwargs["stdout_path"],raw)
+            completed=subprocess.CompletedProcess(args[0],0,raw,"")
+        pending.rename(pending.with_suffix(".settled.json"))
+        return completed
+    except Exception as exc:
+        wait=preparation.get("last_wait") or {"status":"ceo_core_stage_outcome_unknown","known_unspent":False,
+            "reconciliation_required":True,"stage":agent,"attempt":attempt}
+        preparation["last_wait"]=wait
+        _ceo_core_record_wait(mission,preparation,wait,database_url=database_url,connect_factory=connect_factory)
+        return subprocess.CompletedProcess(args[0] if args else [],78,"",json.dumps(wait,sort_keys=True))
+
+
+def _ceo_core_fixed_tests(preparation):
+    from modules.charlie.native_runner.execution import run_argv
+    from modules.charlie.native_runner.test_sandbox import run_isolated_tests
+    from modules.charlie.native_runner.engineering_service import stage_tree
+    import tempfile
+    paths=preparation["test_paths"]
+    head=run_argv(["git","rev-parse","HEAD"],cwd=preparation["worktree"])
+    clean=run_argv(["git","status","--porcelain"],cwd=preparation["worktree"])
+    if head.returncode or not re.fullmatch(r"[a-f0-9]{40}",head.stdout.strip()) or clean.returncode or clean.stdout.strip():
+        raise ValueError("ceo_core_test_revision_unknown")
+    revision=head.stdout.strip()
+    expected=_ceo_core_static_test_ids(preparation["worktree"],paths)
+    if not set(preparation["baseline_test_ids"]).issubset(expected):
+        raise ValueError("ceo_core_prior_test_ids_removed")
+    identity={"version":"charlie_ceo_core_fixed_tests_v1","command_id":preparation["command_id"],
+        "candidate_revision":revision,"test_paths":paths,"expected_test_ids":expected}
+    receipt=preparation["directory"]/("test-"+revision+".result.json")
+    pending=preparation["directory"]/("test-"+revision+".pending.json")
+    if receipt.exists():
+        if receipt.is_symlink() or pending.exists():raise ValueError("ceo_core_test_receipt_reconciliation_required")
+        saved=json.loads(receipt.read_text(encoding="utf-8"))
+        projection=saved.get("result")
+        if (set(saved)!={"identity","result"} or saved.get("identity")!=identity or not isinstance(projection,dict)
+                or set(projection)!={"returncode","verified","candidate_revision","receipt_sha256","test_paths",
+                    "expected_test_ids","collected","outcomes","collection_errors","all_passed"}
+                or projection.get("candidate_revision")!=revision or projection.get("test_paths")!=paths
+                or projection.get("expected_test_ids")!=expected
+                or not re.fullmatch(r"[a-f0-9]{64}",str(projection.get("receipt_sha256","")))
+                or type(projection.get("verified")) is not bool
+                or (projection["verified"] and (projection.get("returncode")!=0 or projection.get("all_passed") is not True
+                    or projection.get("collection_errors")!=0 or projection.get("collected")!=expected))):
+            raise ValueError("ceo_core_test_receipt_identity_changed")
+        return projection
+    if pending.exists():raise ValueError("ceo_core_test_attempt_reconciliation_required")
+    with pending.open("x",encoding="utf-8") as handle:
+        handle.write(json.dumps(identity,sort_keys=True)+"\n");handle.flush();os.fsync(handle.fileno())
+    with tempfile.TemporaryDirectory(prefix="ceo-core-tests-",dir="/tmp") as temporary:
+        scratch=Path(temporary);scratch.chmod(0o711)
+        source=stage_tree(preparation["worktree"],preparation["directory"]/("test-source-"+revision),"")
+        placeholder=source/"tests/test_core_immutable_acceptance.py"
+        if placeholder.read_bytes()!=b"":raise ValueError("ceo_core_test_source_projection_unknown")
+        placeholder.unlink()
+        result=run_isolated_tests(source,paths,scratch,timeout=120,expected_test_ids=expected)
+    completion=result.get("completion") or {}
+    collected=completion.get("collected")
+    verified=(result.get("returncode")==0 and (result.get("containment") or {}).get("verified") is True
+        and completion.get("verified") is True and completion.get("all_passed") is True
+        and completion.get("expected_passed") is True and completion.get("collection_errors")==0
+        and isinstance(collected,list) and bool(collected) and set(collected)==set(expected)
+        and all(any(node.startswith(path+"::") for node in collected) for path in paths))
+    projection={"returncode":result.get("returncode"),"verified":verified,"candidate_revision":revision,
+        "receipt_sha256":hashlib.sha256(json.dumps(result,sort_keys=True,allow_nan=False).encode()).hexdigest(),
+        "test_paths":paths,"expected_test_ids":expected,"collected":sorted(collected) if isinstance(collected,list) else collected,"outcomes":completion.get("outcomes"),
+        "collection_errors":completion.get("collection_errors"),"all_passed":completion.get("all_passed")}
+    with receipt.open("x",encoding="utf-8") as handle:
+        handle.write(json.dumps({"identity":identity,"result":projection},sort_keys=True,allow_nan=False)+"\n")
+        handle.flush();os.fsync(handle.fileno())
+    pending.rename(pending.with_suffix(".settled.json"))
+    return projection
+
+
+def _ceo_core_finish_preparation(mission,execution_id,ledger,artifacts,*,database_url=None,connect_factory=None):
+    preparation=_CEO_PREPARATION_CONTEXT.get()
+    if not isinstance(preparation,dict) or not preparation.get("tests") or not preparation["tests"].get("verified"):
+        return {"success":False,"status":"ceo_core_functional_verification_required","business_completion_claim":False},423
+    from modules.charlie.native_runner.execution import run_argv
+    head=run_argv(["git","rev-parse","HEAD"],cwd=preparation["worktree"])
+    clean=run_argv(["git","status","--porcelain"],cwd=preparation["worktree"])
+    scope=_ceo_core_file_scope_current(mission,preparation["changed_files"],database_url=database_url,connect_factory=connect_factory)
+    if (head.returncode or not re.fullmatch(r"[a-f0-9]{40}",head.stdout.strip()) or clean.returncode or clean.stdout.strip()
+            or preparation["tests"].get("candidate_revision")!=head.stdout.strip() or scope.get("allowed") is not True):
+        return {"success":False,"status":"ceo_core_final_candidate_identity_changed","business_completion_claim":False},423
+    sequence=_mission_agent_sequence(mission)
+    if any(agent not in artifacts for agent in sequence):
+        return {"success":False,"status":"ceo_core_mandatory_workflow_incomplete","business_completion_claim":False},423
+    from modules.charlie.email_store import transaction
+    from modules.charlie.executive_store import verify_ceo_core_command_cursor
+    result={"version":"charlie_ceo_core_preparation_v1","command_id":preparation["command_id"],
+        "mission_id":mission["mission_id"],"execution_id":execution_id,"worktree":str(preparation["worktree"]),
+        "candidate_revision":head.stdout.strip(),"changed_files":preparation["changed_files"],"tests":preparation["tests"],"governed_stages":sequence,
+        "status":"governed_preparation_complete_pending_source_admission","published":False,"merged":False,"deployed":False,
+        "business_completion_claim":False,"source_admission_complete":False}
+    try:
+        with transaction(database_url=database_url,connect_factory=connect_factory) as cursor:
+            checked=verify_ceo_core_command_cursor(cursor,mission["mission_id"],preparation["command_id"],phase="finalize")
+            if checked.get("allowed") is not True:raise ValueError("ceo_core_final_authority_changed")
+            cursor.execute("update public.charlie_missions set metadata_json=coalesce(metadata_json,'{}'::jsonb)"
+                "||jsonb_build_object('ceo_core_preparation',%s::jsonb),updated_at=clock_timestamp() "
+                "where mission_id=%s and status='in_progress' returning mission_id",(json.dumps(result,sort_keys=True),mission["mission_id"]))
+            if not cursor.fetchone():raise ValueError("ceo_core_preparation_record_unknown")
+        return {"success":True,"status":result["status"],"preparation":result,"business_completion_claim":False},200
+    except Exception:
+        return {"success":False,"status":"ceo_core_preparation_record_unknown","reconciliation_required":True,"business_completion_claim":False},503
+
+
+
+def _ceo_core_current_runner_mission(mission_id,*,database_url=None,connect_factory=None):
+    from modules.charlie.email_store import transaction
+    with transaction(read_only=True,database_url=database_url,connect_factory=connect_factory) as cursor:
+        cursor.execute("select status,metadata_json,clock_timestamp() from public.charlie_missions where mission_id=%s",(mission_id,))
+        row=cursor.fetchone()
+        if not row or not isinstance(row[1],dict):raise ValueError("ceo_core_execution_lease_unavailable")
+        return {"mission_id":mission_id,"status":row[0],"metadata":row[1]},row[2]
+
+
+def _ceo_core_static_test_ids(worktree,test_paths):
+    """Only statically named pytest functions/direct unittest or pytest classes.
+
+    Dynamic/parametrized collection is an explicit unsupported-scope wait. IDs
+    come from the real source AST, never from a model or a fabricated test count.
+    """
+    from modules.charlie.native_runner.execution import ContextBroker
+    files=ContextBroker(worktree,test_paths,max_bytes=70000).read(test_paths)
+    expected=[]
+    for item in files:
+        tree=ast.parse(item["content"])
+        found=[]
+        for node in tree.body:
+            if isinstance(node,(ast.FunctionDef,ast.AsyncFunctionDef)) and node.name.startswith("test_"):
+                if node.decorator_list:raise ValueError("ceo_core_dynamic_test_ids_unsupported")
+                found.append(item["path"]+"::"+node.name)
+            elif isinstance(node,ast.ClassDef):
+                direct_unittest=any((isinstance(base,ast.Attribute) and isinstance(base.value,ast.Name)
+                    and base.value.id=="unittest" and base.attr=="TestCase") or (isinstance(base,ast.Name)
+                    and base.id=="TestCase") for base in node.bases)
+                pytest_class=node.name.startswith("Test") and not node.bases
+                methods=[child for child in node.body if isinstance(child,(ast.FunctionDef,ast.AsyncFunctionDef)) and child.name.startswith("test_")]
+                if methods:
+                    if not (direct_unittest or pytest_class) or node.decorator_list or any(child.decorator_list for child in methods):
+                        raise ValueError("ceo_core_dynamic_test_ids_unsupported")
+                    found.extend(item["path"]+"::"+node.name+"::"+child.name for child in methods)
+        if not found:raise ValueError("ceo_core_nonzero_test_collection_required")
+        expected.extend(found)
+    if not expected or len(set(expected))!=len(expected):raise ValueError("ceo_core_test_ids_invalid")
+    return sorted(expected)
+
+
+
+def _ceo_core_known_unspent_wait(pending,status,*,reconciliation_required=False):
+    # These are source-owned pre-HTTP denials, not arbitrary provider text.
+    if not reconciliation_required and status in {"farm_model_daily_budget_exhausted","ceo_core_model_task_budget_exhausted",
+            "ceo_core_model_cost_prerequisite_denied","configured_model_cost_reservation_unavailable",
+            "anthropic_api_key_missing"}:
+        pending.rename(pending.with_suffix(".waiting.json"))
+        return True
+    return False
+
+
+
+def _ceo_core_validate_model_artifact(artifact,*,tests_known):
+    if not isinstance(artifact,dict) or artifact.get("commands_run") not in (None,[]):
+        raise ValueError("ceo_core_model_command_claim_denied")
+    links=artifact.get("links") or {}
+    if (artifact.get("pr_url") or (isinstance(links,dict) and links.get("pr"))
+            or any(artifact.get(k) is True for k in ("published","merged","deployed","business_completed"))):
+        raise ValueError("ceo_core_model_publication_claim_denied")
+    if not tests_known and (artifact.get("test_evidence") or artifact.get("tests_passed") is True):
+        raise ValueError("ceo_core_model_test_claim_unproven")
+
+
+
+def _ceo_core_record_wait(mission,preparation,wait,*,database_url=None,connect_factory=None):
+    """Record only source-owned technical wait truth, not business completion."""
+    try:
+        from modules.charlie.email_store import transaction
+        from modules.charlie.executive_store import verify_ceo_core_command_cursor,request_ceo_wake
+        with transaction(database_url=database_url,connect_factory=connect_factory) as cursor:
+            checked=verify_ceo_core_command_cursor(cursor,mission["mission_id"],preparation["command_id"],phase="effect")
+            if checked.get("allowed") is not True:return
+            cursor.execute("select status,metadata_json,clock_timestamp() from public.charlie_missions where mission_id=%s for update",(mission["mission_id"],))
+            row=cursor.fetchone()
+            if not row or _ceo_core_runner_current({"mission_id":mission["mission_id"],"status":row[0],"metadata":row[1]},db_now=row[2]).get("allowed") is not True:return
+            cursor.execute("update public.charlie_missions set metadata_json=coalesce(metadata_json,'{}'::jsonb)"
+                "||jsonb_build_object('ceo_core_execution_wait',%s::jsonb),updated_at=clock_timestamp() "
+                "where mission_id=%s and status='in_progress' returning mission_id",(json.dumps(wait,sort_keys=True),mission["mission_id"]))
+            if not cursor.fetchone():return
+            binding=row[1]["ceo_delegation"]["binding_id"]
+        try:request_ceo_wake(binding,reason="source_changed")
+        except Exception:pass
+    except Exception:
+        pass  # Owned pending artifact and durable model reservation remain authoritative.
+
+
+def _ceo_core_project_actual_receipts(artifact, actual_sources, actual_operations, *, branch, revision):
+    """Project only executor-observed facts after rejecting model execution claims.
+
+    This is evidence for the unchanged role gate, not a bypass of that gate.
+    ContextBroker supplied the source bytes and run_argv/utility operations have
+    already completed on the exact owned private candidate in this call path.
+    """
+    if (not isinstance(artifact,dict) or not actual_sources or not actual_operations
+            or not re.fullmatch(r"[a-f0-9]{40}",revision) or not branch.startswith("charlie/ceo-core-")):
+        raise ValueError("ceo_core_actual_role_receipts_required")
+    sources=[]
+    for item in actual_sources:
+        if not isinstance(item,dict) or set(item)!={"path","content"} or not isinstance(item["content"],str):
+            raise ValueError("ceo_core_actual_source_receipt_invalid")
+        sources.append({"operation":"ContextBroker.read","path":item["path"],
+            "sha256":hashlib.sha256(item["content"].encode("utf-8")).hexdigest()})
+    receipts=sources+[dict(item) for item in actual_operations]
+    artifact["commands_run"]=["SERVER_OBSERVED "+json.dumps(item,sort_keys=True,separators=(",",":"),allow_nan=False) for item in receipts]
+    artifact["files_inspected"]=list(dict.fromkeys(item["path"] for item in sources))
+    artifact["vault_sources_used"]=[path for path in artifact["files_inspected"] if path.startswith("docs/09-vault-brain/")]
+    artifact["ceo_core_actual_receipts"]=receipts
+    artifact["branch_name"]=branch
+    artifact["commit_sha"]=revision

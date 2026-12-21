@@ -1,5 +1,32 @@
 # Vault Brain Changelog
 
+## 2026-12-20 - Full CEO programme source fidelity
+
+Extend the existing hosted programme with a durable current-goal charter,
+portfolio reconciliation and semantic paging, qualified fixed readers, precise
+retained-evidence reporting, committed Gmail wakes and canonical owner/goal
+engineering delegation. Bind paid calls to the existing daily and lifetime
+budget ledger, exact CORE generation and actual patch/test/outcome evidence.
+Keep uncertain reservations, sends and execution visibly held without replay.
+
+The existing implementation guide and source map describe the added paths and
+owning test selectors. Source, synthetic tests and isolated native qualification
+do not establish activation, an installed CORE generation, live business closure
+or the natural 72-hour result. Preserve the completed Gmail/Telegram slice,
+ROOTLINE controls, approved models/ceilings and the deleted reminder's state.
+
+## 2026-12-20 - Hosted private CEO follow-through source
+
+Prepare the approved hosted CEO programme on the existing private conversation,
+Admin work, policy/command, event and outbox rails. Add disabled per-owner worker
+coordination, typed follow-ups, deterministic private reporting, bounded PR
+metadata delegation and fenced delivery/recovery. Preserve existing Gmail,
+Telegram, ROOTLINE, model/budget, local CORE startup and protected release gates.
+
+The generated migration filename and source tests do not establish production
+DDL, enabled policy, deployment, provider delivery or a 72-hour unattended result.
+Those require separate actual revision, activation and operational receipts.
+
 ## 2026-12-12 - Focused ROOTLINE notification-candidate index
 
 Prepare one ordered partial index for the existing eight equipment-transition

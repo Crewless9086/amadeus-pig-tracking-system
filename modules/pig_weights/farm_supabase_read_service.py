@@ -44,6 +44,31 @@ def _connect(connect_factory=None):
 
 
 def _fetch_all(sql, params=(), connect_factory=None):
+    managed = getattr(connect_factory, "ceo_managed_read", False) is True
+    if managed:
+        limit = getattr(connect_factory, "ceo_max_rows", None)
+        cursor_name = getattr(connect_factory, "ceo_cursor_name", None)
+        if (getattr(connect_factory, "transaction_managed", False) is not True
+                or type(limit) is not int or not 1 <= limit <= 2000 or not callable(cursor_name)
+                or not isinstance(sql, str) or ";" in sql or not sql.lstrip().lower().startswith(("select", "with"))):
+            raise ValueError("ceo_fixed_read_scope_required")
+        name = cursor_name()
+        if (not isinstance(name, str) or not name.startswith("ceo_read_") or len(name) > 63
+                or any(not ch.isascii() or not (ch.isalnum() or ch == "_") for ch in name)):
+            raise ValueError("ceo_owned_cursor_required")
+        with _connect(connect_factory=connect_factory) as connection:
+            # A named server cursor fetches only the bounded portal batch;
+            # libpq never buffers an unbounded client-side result here.
+            with connection.cursor(name=name) as cursor:
+                cursor.execute(sql, params)
+                rows = cursor.fetchmany(limit + 1)
+                if len(rows) > limit:
+                    overflow = getattr(connect_factory, "ceo_overflow", None)
+                    if callable(overflow):
+                        overflow()
+                    raise ValueError("ceo_read_row_scope_exceeded")
+                columns = [column.name for column in cursor.description]
+                return [dict(zip(columns, row)) for row in rows]
     if not farm_supabase_reads_available() and connect_factory is None:
         raise RuntimeError(f"{DATABASE_URL_ENV} is not configured.")
     with _connect(connect_factory=connect_factory) as connection:
@@ -53,6 +78,7 @@ def _fetch_all(sql, params=(), connect_factory=None):
             cursor.execute(sql, params)
             columns = [column.name for column in cursor.description]
             return [dict(zip(columns, row)) for row in cursor.fetchall()]
+
 
 
 def _fetch_one(sql, params=(), connect_factory=None):

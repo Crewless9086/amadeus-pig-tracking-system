@@ -1080,6 +1080,10 @@ def execute_codex_for_mission(mission_id, notify=False, timeout_seconds=DEFAULT_
         }, 423
     loaded, _load_status = get_mission(mission_id) if mission_id else ({}, 400)
     mission = loaded.get("mission") if isinstance(loaded, dict) and isinstance(loaded.get("mission"), dict) else {}
+    from modules.charlie.execution_bridge import _ceo_core_execution_gate
+    family_gate = _ceo_core_execution_gate(mission, phase="effect")
+    if family_gate.get("allowed") is not True:
+        return {"success":False, **family_gate, "mission_id":mission_id, "retry_permitted":False}, 423
     preflight = runner_environment_preflight(require_browser=_mission_requires_browser_preflight(mission))
     if not preflight["success"]:
         preflight["mission_id"] = mission_id
@@ -1254,6 +1258,11 @@ def pick_up_next_mission(status="approved", limit=10, dry_run=False, notify=Fals
         }, status_code
 
     missions = loaded.get("missions") or []
+    if clean_status == "approved" and not dry_run:
+        mixed,mixed_status=_ceo_core_fair_candidates(missions,limit=limit)
+        if mixed_status>=400:
+            return mixed,mixed_status
+        missions=mixed["missions"]
     if not missions:
         return {
             "success": True,
@@ -1261,10 +1270,11 @@ def pick_up_next_mission(status="approved", limit=10, dry_run=False, notify=Fals
             "mission_count": 0,
         }, 200
 
-    if clean_status == "approved" and executive_mode() == "active":
+    if clean_status == "approved" and executive_mode() == "active" and not any("ceo_delegation" in (item.get("metadata") or {}) for item in missions):
         missions = sorted(missions, key=lambda item: (-portfolio_priority(item), str(item.get("created_at") or ""), str(item.get("mission_id") or "")))
     mission = missions[0]
     mission_id = mission.get("mission_id", "")
+    claim_status="new" if "ceo_delegation" in (mission.get("metadata") or {}) else clean_status
     codex_chat_preview = _codex_chat_content(mission)
     if dry_run:
         return {
@@ -1320,6 +1330,10 @@ def pick_up_next_mission(status="approved", limit=10, dry_run=False, notify=Fals
                 "codex_chat_written": False,
                 "next_action": "Keep the mission blocked until packet and exact workflow binding are durably readable.",
             }, 409
+    from modules.charlie.execution_bridge import _ceo_core_execution_gate, _ceo_core_typed
+    family_gate = _ceo_core_execution_gate(mission, phase="claim")
+    if family_gate.get("allowed") is not True:
+        return {"success":False, **family_gate, "mission_id":mission_id, "codex_chat_written":False}, 423
     codex_chat_preview = _codex_chat_content(mission)
 
     authorized, reason = _runtime_pickup_authorized()
@@ -1337,11 +1351,12 @@ def pick_up_next_mission(status="approved", limit=10, dry_run=False, notify=Fals
     execution_lease = _execution_lease_packet(mission_id)
     updated, update_status = update_mission_vault(
         mission_id,
-        {"execution_lease": execution_lease},
+        {"execution_lease": execution_lease, **(
+            {"ceo_delegation": mission["metadata"]["ceo_delegation"]} if _ceo_core_typed(mission) else {})},
         status="in_progress",
         owner_decision="Codex picked up this approved CHARLIE mission for execution under CODEX_CHAT rules.",
         notes="CHARLIE runner atomically claimed mission status and execution lease before pickup preparation.",
-        expected_status=clean_status,
+        expected_status=claim_status,
     )
     if update_status >= 400:
         return {
@@ -1353,18 +1368,24 @@ def pick_up_next_mission(status="approved", limit=10, dry_run=False, notify=Fals
         }, update_status
     refresh = _refresh_core_plan_for_pickup(mission)
     if refresh.get("blocked"):
-        rollback, rollback_status = update_mission_status(
-            mission_id,
-            clean_status,
-            owner_decision="",
-            event_type="status_changed",
-            notes="CHARLIE returned the mission to its pre-claim state because adaptive orchestration refresh was blocked before execution.",
-            metadata={
-                "claim_rollback_reason": refresh.get("reason", "orchestration_binding_invalid"),
-                "claim_rollback_lease_id": execution_lease.get("lease_id", ""),
-            },
-            expected_status="in_progress",
-        )
+        if _ceo_core_typed(mission):
+            from modules.charlie.mission_store import rollback_ceo_core_pickup_claim
+            rollback,rollback_status=rollback_ceo_core_pickup_claim(mission_id,
+                lease_id=execution_lease["lease_id"],receipt_sha256=updated.get("claim_rollback_receipt_sha256"),
+                reason=refresh.get("reason","orchestration_binding_invalid"))
+        else:
+            rollback, rollback_status = update_mission_status(
+                mission_id,
+                clean_status,
+                owner_decision="",
+                event_type="status_changed",
+                notes="CHARLIE returned the mission to its pre-claim state because adaptive orchestration refresh was blocked before execution.",
+                metadata={
+                    "claim_rollback_reason": refresh.get("reason", "orchestration_binding_invalid"),
+                    "claim_rollback_lease_id": execution_lease.get("lease_id", ""),
+                },
+                expected_status="in_progress",
+            )
         return {
             "success": False,
             "status": "adaptive_orchestration_refresh_blocked",
@@ -1437,6 +1458,8 @@ def pick_up_next_mission(status="approved", limit=10, dry_run=False, notify=Fals
         "mission_status": "in_progress",
         "execution_lease": lease,
         "workflow_refresh": refresh,
+        **({"scoped_status":"core_mission_ready_for_scoped_pickup"}
+           if _ceo_core_typed(mission) else {}),
         "branch_restore": branch_restore,
     }, 200
 
@@ -2265,38 +2288,166 @@ def _send_notification(level, title, message, mission_id=""):
 
 
 def _deliver_executive_outbox():
+    import uuid
+
     policy = private_policy()
     if policy.get("enabled"):
         queue_due_private_briefs()
         queue_due_private_followups()
-    claimed, status_code = claim_pending_outbox(limit=10)
+    claimed, status_code = claim_pending_outbox(
+        limit=10, owner_chat_id=policy.get("owner_chat_id"),
+    )
     if status_code >= 400:
         return claimed
     delivered = []
+    ceo_events = {
+        "private_ceo_follow_up", "private_ceo_brief", "private_ceo_weekly_review",
+    }
     for item in claimed.get("items", []):
+        event_type = str(item.get("event_type") or "")
+        if event_type in ceo_events:
+            delivered.append({
+                "outbox_id": item.get("outbox_id"), "sent": False,
+                "provider_verified": False, "transport_acknowledged": False,
+                "completion_accepted": False, "uncertain": False,
+                "status": "dedicated_ceo_consumer_required",
+            })
+            continue
+        attempt = item.get("attempt_count")
+        claim_id = item.get("claim_id")
+        try:
+            claim_valid = (
+                type(attempt) is int and attempt > 0
+                and isinstance(claim_id, str)
+                and str(uuid.UUID(claim_id)) == claim_id.lower()
+            )
+        except (ValueError, TypeError, AttributeError):
+            claim_valid = False
+        if not claim_valid:
+            delivered.append({
+                "outbox_id": item.get("outbox_id"), "sent": False,
+                "provider_verified": False, "transport_acknowledged": False,
+                "completion_accepted": False, "uncertain": False,
+                "status": "outbox_claim_fence_invalid",
+            })
+            continue
         payload = item.get("payload") if isinstance(item.get("payload"), dict) else {}
         private_text = payload.get("private_text")
+        private_item = event_type.startswith("private_") or "private_text" in payload
         reply_markup = None
-        if not private_text and item.get("event_type") != "private_executive_brief":
+        if not private_item and not private_text and event_type != "private_executive_brief":
             mission_id = str(payload.get("mission_id") or "")
             loaded, loaded_status = get_mission(mission_id) if mission_id else ({}, 404)
             mission = loaded.get("mission") if loaded_status < 400 and isinstance(loaded.get("mission"), dict) else {}
             private_text = _executive_owner_decision_text(payload, mission)
             reply_markup = _executive_owner_decision_keyboard(payload, mission)
-        if policy.get("enabled") and private_text:
-            _send_result, send_status = send_private_telegram_message(
-                policy.get("owner_chat_id"), private_text, reply_markup=reply_markup,
-            )
-            exit_code = 0 if send_status < 400 else 1
+        private_text_valid = isinstance(private_text, str) and bool(private_text.strip())
+        current_policy = private_policy()
+        owner_chat = str(current_policy.get("owner_chat_id") or "").strip()
+        canonical_chat = str(item.get("canonical_chat_id") or "").strip()
+        canonical_binding = str(item.get("canonical_binding_id") or "").strip()
+        owner_verified = (
+            item.get("private_owner_verified") is True
+            and bool(canonical_binding) and bool(owner_chat)
+            and canonical_chat == owner_chat
+            and (payload.get("chat_id") is None or str(payload["chat_id"]).strip() == owner_chat)
+            and (payload.get("binding_id") is None or str(payload["binding_id"]).strip() == canonical_binding)
+        )
+        sent = False
+        provider_verified = False
+        transport_acknowledged = False
+        send_attempted = False
+        uncertain = False
+        receipt = None
+        error = ""
+        if private_item and (not current_policy.get("enabled") or not owner_verified or not private_text_valid):
+            error = "private_owner_or_payload_not_ready"
+        elif current_policy.get("enabled") and owner_verified and private_text_valid:
+            send_attempted = True
+            try:
+                send_result, send_status = send_private_telegram_message(
+                    owner_chat, private_text, reply_markup=reply_markup,
+                )
+                message_id = send_result.get("telegram_message_id") if isinstance(send_result, dict) else None
+                telegram_date = send_result.get("telegram_date") if isinstance(send_result, dict) else None
+                telegram_chat = send_result.get("telegram_chat_id") if isinstance(send_result, dict) else None
+                provider_verified = (
+                    type(send_status) is int and send_status == 200
+                    and isinstance(send_result, dict)
+                    and send_result.get("success") is True
+                    and send_result.get("status") == "private_telegram_sent"
+                    and type(message_id) is int and message_id > 0
+                    and type(telegram_date) is int and telegram_date > 0
+                    and type(telegram_chat) in (str, int)
+                    and str(telegram_chat) == owner_chat
+                )
+                if provider_verified:
+                    sent = True
+                    receipt = {
+                        "telegram_message_id": message_id,
+                        "telegram_chat_id": owner_chat,
+                        "telegram_date": telegram_date,
+                    }
+                elif (
+                    isinstance(send_result, dict) and send_result.get("success") is False
+                    and type(send_status) is int
+                    and (send_status, send_result.get("status")) in {
+                        (502, "private_telegram_rejected"),
+                        (503, "private_charlie_not_ready"),
+                    }
+                ):
+                    error = send_result["status"]
+                else:
+                    uncertain = True
+                    error = "private_provider_receipt_unknown"
+            except Exception:
+                uncertain = True
+                error = "private_provider_send_unknown"
         else:
-            exit_code = _send_notification(
-                "needs_owner_approval",
-                "CHARLIE needs an owner decision",
-                str(payload.get("reason") or payload.get("block_class") or "A genuine owner decision is required."),
-                mission_id=payload.get("mission_id", ""),
+            send_attempted = True
+            try:
+                exit_code = _send_notification(
+                    "needs_owner_approval",
+                    "CHARLIE needs an owner decision",
+                    str(payload.get("reason") or payload.get("block_class") or "A genuine owner decision is required."),
+                    mission_id=payload.get("mission_id", ""),
+                )
+                transport_acknowledged = type(exit_code) is int and exit_code == 0
+                sent = transport_acknowledged
+                if not transport_acknowledged:
+                    uncertain = True
+                    error = f"notify_exit_{exit_code}" if type(exit_code) is int else "legacy_transport_result_invalid"
+            except Exception:
+                uncertain = True
+                error = "legacy_transport_unknown"
+        completion_accepted = False
+        completion_status = "outbox_completion_unknown"
+        try:
+            completed, completed_status = complete_outbox(
+                item.get("outbox_id"), sent=sent, error=error,
+                uncertain=uncertain, delivery_receipt=receipt,
+                expected_attempt=attempt, expected_claim_id=claim_id,
             )
-        complete_outbox(item.get("outbox_id"), sent=exit_code == 0, error="" if exit_code == 0 else f"notify_exit_{exit_code}")
-        delivered.append({"outbox_id": item.get("outbox_id"), "sent": exit_code == 0})
+            completion_accepted = (
+                isinstance(completed, dict) and completed.get("success") is True
+                and type(completed_status) is int and completed_status < 400
+                and completed.get("status") in ({"sent"} if sent else {"failed", "dead_letter"})
+            )
+            if completion_accepted:
+                completion_status = completed["status"]
+            else:
+                completion_status = "outbox_completion_not_accepted"
+        except Exception:
+            completion_status = "outbox_completion_unknown"
+        delivered.append({
+            "outbox_id": item.get("outbox_id"),
+            "sent": sent and completion_accepted,
+            "provider_verified": provider_verified,
+            "transport_acknowledged": transport_acknowledged,
+            "completion_accepted": completion_accepted,
+            "uncertain": uncertain or (send_attempted and not completion_accepted),
+            "status": completion_status,
+        })
     return {"success": True, "status": "outbox_delivery_complete", "delivered": delivered}
 
 
@@ -2399,3 +2550,99 @@ def _run_domain_observers(environ=None):
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+
+
+def _ceo_core_fair_candidates(ordinary, *, limit):
+    """Merge bounded typed NEW into the same queue; preserve ordinary order."""
+    from modules.charlie.execution_bridge import _ceo_core_execution_gate
+    from modules.charlie.mission_store import list_ceo_core_pickup_candidates, record_ceo_core_pickup_observation
+    loaded,code=list_ceo_core_pickup_candidates(limit=50)
+    if code>=400:
+        return {"success":False,"status":"ceo_core_candidate_observation_unknown","reconciliation_required":True},503
+    candidate=None
+    # SQL orders oldest actual observations first, then existing typed priority.
+    # Inspect the bounded page in that order; never leap over an unknown.
+    for observed in loaded.get("missions",[]):
+        checked=_ceo_core_execution_gate(observed,phase="claim")
+        if checked.get("allowed") is True:
+            candidate=observed
+            break
+        if checked.get("reconciliation_required") is True or checked.get("status") in {"ceo_core_authority_unknown","ceo_core_current_authority_unknown"}:
+            return {"success":False,**checked,"status":checked.get("status","ceo_core_candidate_observation_unknown"),"reconciliation_required":True},503
+        recorded,record_code=record_ceo_core_pickup_observation(observed,reason=checked.get("status","ceo_core_candidate_not_eligible"))
+        if record_code>=400 or recorded.get("success") is not True:
+            return {"success":False,**recorded,"reconciliation_required":True},503
+    if candidate is None:
+        return {"missions":ordinary,"typed_scope_held":bool(loaded.get("missions")),
+            "typed_observation_complete":len(loaded.get("missions",[]))<50},200
+    if not ordinary:
+        return {"missions":[candidate]},200
+    last=_ceo_core_last_pickup_class()
+    if last.get("status")=="unknown":
+        return {"success":False,"status":"ceo_core_fairness_observation_unknown"},503
+    previous=last.get("pickup_class")
+    if previous is None:
+        # Explicit initial ordering; absence is never invented as a prior class.
+        first=ordinary[0]
+        typed_turn=(-portfolio_priority(candidate),str(candidate.get("created_at") or ""),str(candidate.get("mission_id") or "")) < (
+            -portfolio_priority(first),str(first.get("created_at") or ""),str(first.get("mission_id") or ""))
+    else:
+        typed_turn=previous=="ordinary"
+    return {"missions":([candidate]+ordinary if typed_turn else ordinary[:1]+[candidate]+ordinary[1:]),
+        "fairness_status":last["status"]},200
+
+
+def _ceo_core_last_pickup_class():
+    try:
+        from modules.charlie.email_store import transaction
+        with transaction(read_only=True) as cursor:
+            cursor.execute("""select e.mission_id,e.metadata_json,m.metadata_json
+                from public.charlie_mission_events e join public.charlie_missions m using(mission_id)
+                where e.event_type='status_changed'
+                  and e.metadata_json->'pickup_claim'->>'producer'='charlie_pickup_claim_v1'
+                order by e.created_at desc,e.event_id desc limit 1""")
+            row=cursor.fetchone()
+        if not row:
+            return {"status":"no_prior_qualified_pickup","pickup_class":None}
+        event=row[1];proof=event.get("pickup_claim") if isinstance(event,dict) else None
+        if (not isinstance(proof,dict) or set(proof)!={"producer","pickup_class","mission_id","lease_id","source_revision","command_id"}
+                or proof.get("producer")!="charlie_pickup_claim_v1" or proof.get("mission_id")!=row[0]
+                or proof.get("pickup_class") not in {"ordinary","ceo_core"}
+                or not re.fullmatch(r"charlie-lease-[a-f0-9]{16}",str(proof.get("lease_id","")))
+                or not re.fullmatch(r"[a-f0-9]{40}",str(proof.get("source_revision","")))
+                or event.get("status")!="in_progress"):
+            raise ValueError()
+        typed=proof["pickup_class"]=="ceo_core"
+        if (set(event)!=( {"status","expected_status","ceo_core_command_id","pickup_claim","ceo_claim_rollback"} if typed else
+                {"status","expected_status","owner_decision","vault_keys","pickup_claim"})
+                or event.get("expected_status")!=("new" if typed else "approved")):
+            raise ValueError()
+        marker=(row[2] or {}).get("ceo_delegation")
+        if typed:
+            if (not isinstance(marker,dict) or marker.get("version")!="charlie_ceo_core_delegation_v1"
+                    or marker.get("command_id")!=proof["command_id"] or event.get("ceo_core_command_id")!=proof["command_id"]):
+                raise ValueError()
+        elif marker is not None or proof["command_id"] is not None or event.get("vault_keys")!=["execution_lease"]:
+            raise ValueError()
+        return {"status":"qualified_actual_pickup","pickup_class":proof["pickup_class"]}
+    except Exception:
+        return {"status":"unknown","pickup_class":None}
+
+
+def _ceo_core_pickup_identity():
+    """Project one actually validated generation packet, not an unchecked reread."""
+    if _runtime_pickup_authorized()[0] is not True:
+        return {"allowed":False,"status":"ceo_core_supervisor_unavailable"}
+    packet=_read_json(SUPERVISOR_PATH)
+    expected={"generation":str(os.getenv("CHARLIE_SUPERVISOR_GENERATION") or ""),
+        "supervisor_startup_nonce":str(os.getenv("CHARLIE_STARTUP_NONCE") or ""),
+        "runner_startup_nonce":str(os.getenv("CHARLIE_RUNNER_STARTUP_NONCE") or ""),
+        "revision":str(os.getenv("CHARLIE_INTENDED_EXECUTION_REVISION") or ""),"runner_pid":str(os.getpid())}
+    acknowledgement=packet.get("controller_final_acknowledgement")
+    if (not all(expected.values()) or packet.get("generation")!=expected["generation"]
+            or packet.get("status")!="operational_authorized" or not isinstance(acknowledgement,dict)
+            or any(str(acknowledgement.get(key) or "")!=value for key,value in expected.items())
+            or _validate_final_packet_live(packet).get("success") is not True):
+        return {"allowed":False,"status":"ceo_core_supervisor_identity_unknown"}
+    return {"allowed":True,"identity":expected}

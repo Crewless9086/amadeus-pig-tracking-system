@@ -287,7 +287,7 @@ def upload_bytes_to_supabase_storage(bucket, storage_path, data, content_type, e
     }, 201
 
 
-def list_beacon_media_assets(limit=50, approval_status="", media_type="", database_url=None):
+def list_beacon_media_assets(limit=50, approval_status="", media_type="", database_url=None, connect_factory=None):
     try:
         limit = max(1, min(int(limit), 100))
     except (TypeError, ValueError):
@@ -295,7 +295,7 @@ def list_beacon_media_assets(limit=50, approval_status="", media_type="", databa
     approval_status = _approval_status_or_blank(approval_status)
     media_type = _media_type_or_blank(media_type)
     database_url = _database_url(database_url)
-    if not database_url:
+    if not database_url and connect_factory is None:
         return _unavailable("not_configured", configured=False), 503
     try:
         import psycopg
@@ -312,7 +312,7 @@ def list_beacon_media_assets(limit=50, approval_status="", media_type="", databa
         params["media_type"] = media_type
     where = "where " + " and ".join(filters) if filters else ""
     try:
-        with psycopg.connect(database_url, connect_timeout=10) as connection:
+        with (connect_factory(database_url) if connect_factory is not None else psycopg.connect(database_url, connect_timeout=10)) as connection:
             with connection.cursor() as cursor:
                 cursor.execute(
                     f"""

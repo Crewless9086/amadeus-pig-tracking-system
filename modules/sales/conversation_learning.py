@@ -392,14 +392,14 @@ def record_sales_conversation_learning_event(payload, database_url=None):
     }, 201 if created_count else 200
 
 
-def list_sales_conversation_learning_events(limit=50, lead_id="", database_url=None):
+def list_sales_conversation_learning_events(limit=50, lead_id="", database_url=None, connect_factory=None):
     try:
         limit = max(1, min(int(limit), 1000))
     except (TypeError, ValueError):
         limit = 50
     lead_id = _clean(lead_id, 120)
     database_url = (database_url if database_url is not None else os.getenv(DATABASE_URL_ENV, "")).strip()
-    if not database_url:
+    if not database_url and connect_factory is None:
         return _unavailable("not_configured", configured=False), 503
     try:
         import psycopg
@@ -408,7 +408,7 @@ def list_sales_conversation_learning_events(limit=50, lead_id="", database_url=N
 
     where = "where lead_id = %(lead_id)s" if lead_id else ""
     try:
-        with psycopg.connect(database_url, connect_timeout=10) as connection:
+        with (connect_factory(database_url) if connect_factory is not None else psycopg.connect(database_url, connect_timeout=10)) as connection:
             with connection.cursor() as cursor:
                 cursor.execute(
                     f"""
@@ -570,10 +570,10 @@ def summarize_sales_conversation_learning(events):
     return summary
 
 
-def live_stock_learning_scorecard(database_url=None, limit=500):
+def live_stock_learning_scorecard(database_url=None, limit=500, connect_factory=None):
     from modules.sales.sam_live_stock_evaluation import owner_learning_scorecard
 
-    payload, status_code = list_sales_conversation_learning_events(limit=limit, database_url=database_url)
+    payload, status_code = list_sales_conversation_learning_events(limit=limit, database_url=database_url, connect_factory=connect_factory)
     if status_code >= 400:
         return payload, status_code
     return {

@@ -75,6 +75,52 @@
   the separate PR1500 dependency and the closed Render migration-rail gap.
   No migration application or shared-service release is inferred.
 
+## CHARLIE hosted CEO follow-through
+
+- `executive_runtime.py` owns the default-disabled hosted entry and current tick
+  supervision. `app.py` starts only that opt-in entry, never a local CORE runner.
+- `executive_store.py` owns per-owner coordination, current policy/command gates,
+  safe status counters and dedicated CEO delivery fences on the existing outbox.
+  `20261220151442_charlie_executive_worker_state.sql` prepares private supervision
+  metadata without seeded activation or permissions. Its filename was produced
+  by the pinned Supabase CLI; source presence does not establish application.
+- `scripts/charlie_ceo_worker_contract.py` and the existing production migration
+  runner prepare ordinal26 after the unchanged25-entry prefix. Its expected
+  structural catalogue is captured on the owned native fixture and bound as
+  source DATA; an unbound catalogue refuses production verification. The runner
+  owns the transaction containing DDL, migration log and receipt/checkpoint.
+- `private_runtime.py`, `private_store.py`, `private_executive.py` and
+  `private_briefing.py` retain typed target identity, source/queue/delivery state,
+  approved cadence and unknown outcomes. New CEO events have isolated statuses
+  so an older generic consumer cannot claim them.
+- `private_planner.py`, `private_tools.py`, `admin_work.py` and the existing
+  release-auditor agent provide semantic capture plus fixed-repository,
+  positive-PR metadata reads. Current policy/goal/resource checks remain backend
+  authority; semantic confidence is not an action grant.
+- The full programme successor adds canonical charter/portfolio reconciliation,
+  current-policy typed follow-ups, semantic source paging and explicit retained
+  evidence/as-of reporting. `private_tools.py` reuses fixed scoped readers;
+  `email_store.py` owns the non-finalizing managed read transaction seam.
+- `admin_work.py`, `executive_store.py`, `mission_store.py`, `execution_bridge.py`
+  and `scripts/charlie_mission_pickup.py` bind typed owner/goal engineering work to
+  its current command, NEW mission, exact local CORE generation and strong
+  canonical outcome gate. Ordinary mission paths remain separately governed.
+- `anthropic_provider.py` and `modules/oom_sakkie/model_budget.py` use the existing
+  farm ledger for reserve-before-request daily and task-lifetime limits. Unknown
+  charge/settlement is held; no model/budget expansion or free fallback is implied.
+- Gmail's optional committed-source wake preserves its existing cycle result.
+  The existing bounded reader modules own SQL/business interpretation; no new
+  Sheets or live Chatwoot permission is introduced. Native Linux test containment
+  and the actual installed CORE generation require separate qualification.
+- `tests/test_charlie_ceo_core_runner.py`, `test_charlie_ceo_runner_fidelity.py`,
+  `test_charlie_ceo_delegation_fidelity.py`, `test_charlie_ceo_executive_loop.py`,
+  `test_charlie_ceo_bounded_reads.py` and `test_charlie_ceo_email_wake.py` own the
+  added source boundaries. The delegation fixture is reached through its unittest
+  wrapper; the Gmail wake file uses pytest. Existing workflows select each style.
+- Owning hosted-runtime, follow-up, Admin and PostgreSQL tests distinguish source
+  qualification from live activation, confirmed delivery and the later natural
+  72-hour operational proof. The completed Gmail slice remains independent.
+
 ## ROOTLINE provider economy and input-health visibility — 20 November 2026
 
 - Owner authority: ROOTLINE Water And Energy Rules, provider economy and visible

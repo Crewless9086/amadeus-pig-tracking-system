@@ -77,13 +77,21 @@ class CharliePrivateExecutiveTests(unittest.TestCase):
 
     @patch("modules.charlie.private_executive.execute_private_tool")
     def test_plan_uses_all_read_evidence_and_composes_direct_answer(self, execute):
-        execute.side_effect = lambda intent_type, _args: {
+        execute.side_effect = lambda intent_type, _args, _context: {
             "read_core_status": ({"success": True, "summary": "CORE has one active mission.", "active_missions": [{"mission_id": "M-12345678", "title": "Build runtime"}]}, 200),
             "read_blocked": ({"success": True, "missions": [{"mission_id": "B-12345678", "title": "Fix test", "owner_required": False}]}, 200),
             "read_decisions": ({"success": True, "items": []}, 200),
         }[intent_type]
         plan = build_executive_plan("What is happening with CORE?", {"type": "read_core_status", "args": {}, "risk_flags": []}, {})
-        evidence = run_executive_plan(plan, "INTENT-1")
+        runtime_context = {"binding_id": "OWNER-1", "source_message_id": "MSG-1"}
+        evidence = run_executive_plan(plan, "INTENT-1", runtime_context=runtime_context)
+        for call in execute.call_args_list:
+            self.assertEqual(len(call.args), 3)
+            self.assertEqual(call.kwargs, {})
+            self.assertEqual(call.args[2], {
+                **runtime_context, "intent_id": "INTENT-1", "recorder": None, "event_sink": None,
+                "owner_question": plan["goal"], "subject": plan.get("subject") or {},
+            })
         reply = compose_executive_reply(plan, evidence)
         self.assertIn("one active mission", reply)
         self.assertIn("1 is CORE-recoverable", reply)
