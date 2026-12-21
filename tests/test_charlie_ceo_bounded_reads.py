@@ -195,6 +195,8 @@ class BoundedReadTests(unittest.TestCase):
         def summary(**kwargs):
             borrowed = kwargs["connect_factory"]
             self.assertTrue(borrowed.nonfinalizing)
+            self.assertIs(borrowed.transaction_managed, True)
+            self.assertIs(borrowed.ceo_managed_read, True)
             with borrowed("ignored-by-borrower") as connection: self.assertIs(connection, self.connection)
             return {"success": True, "counts": {"approved": 2}}, 200
         self.tools["mission_status_summary"] = summary
@@ -235,7 +237,8 @@ class BoundedReadTests(unittest.TestCase):
                 overflow = []
                 @contextlib.contextmanager
                 def borrowed(_url): yield connection
-                borrowed.transaction_managed = True; borrowed.ceo_max_rows = 2
+                borrowed.transaction_managed = True; borrowed.ceo_managed_read = True
+                borrowed.ceo_max_rows = 2
                 borrowed.ceo_cursor_name = lambda: "ceo_read_321_1"
                 borrowed.ceo_overflow = lambda: overflow.append(True)
                 ns = load(module, {"_connect": lambda connect_factory=None: connect_factory("ignored")}, {"_fetch_all"})
@@ -335,6 +338,60 @@ class BoundedReadTests(unittest.TestCase):
         self.assertEqual((self.connection.entered, self.connection.commits, self.connection.rollbacks, self.connection.closes), (0, 0, 0, 0))
         self.assertFalse(any(query.lower().lstrip().startswith("set") for _, query, _ in self.connection.statements))
         self.assertEqual(self.connect_calls, [])
+
+    def test_legacy_managed_factories_do_not_require_ceo_portal_attributes(self):
+        query = "select value from public.fixed_canonical_source order by value"
+        for module in ("orders", "farm"):
+            with self.subTest(module=module):
+                connection = NativeConnection(); connection.rows = [(1,), (2,), (3,)]
+                @contextlib.contextmanager
+                def managed(_url): yield connection
+                managed.transaction_managed = True
+                ns = load(module, {"_connect": lambda connect_factory=None: connect_factory("ignored"),
+                    "farm_supabase_reads_available": lambda: False,
+                    "supabase_order_reads_available": lambda: False}, {"_fetch_all"})
+                result = ns["_fetch_all"](query, connect_factory=managed)
+                self.assertEqual(result, [{"value": 1}, {"value": 2}, {"value": 3}])
+                self.assertEqual(connection.fetch_counts, [])
+                self.assertTrue(all(name is None for name, _query, _params in connection.statements))
+                self.assertEqual([sql for _name, sql, _params in connection.statements],
+                    ["set transaction read only", query] if module == "orders" else [query])
+                self.assertEqual(connection.entered + connection.closes + connection.commits + connection.rollbacks, 0)
+
+    def test_ceo_marker_requires_exact_transaction_ownership_before_acquisition(self):
+        for module in ("orders", "farm"):
+            for ownership in (None, False, 1, "true"):
+                with self.subTest(module=module, ownership=ownership):
+                    calls = []
+                    def borrowed(_url): self.fail("unowned_factory_must_not_be_entered")
+                    borrowed.ceo_managed_read = True
+                    borrowed.transaction_managed = ownership
+                    borrowed.ceo_max_rows = 2
+                    borrowed.ceo_cursor_name = lambda: "ceo_read_321_1"
+                    def acquire(connect_factory=None):
+                        calls.append(True); self.fail("unowned_connection_must_not_be_acquired")
+                    ns = load(module, {"_connect": acquire,
+                        "farm_supabase_reads_available": lambda: False,
+                        "supabase_order_reads_available": lambda: False}, {"_fetch_all"})
+                    with self.assertRaisesRegex(ValueError, "ceo_fixed_read_scope_required"):
+                        ns["_fetch_all"]("select value from public.fixed_canonical_source", connect_factory=borrowed)
+                    self.assertEqual(calls, [])
+
+    def test_ceo_tagged_success_keeps_named_portal_and_parent_ownership(self):
+        query = "select value from public.fixed_canonical_source order by value"
+        for module in ("orders", "farm"):
+            with self.subTest(module=module):
+                connection = NativeConnection(); connection.rows = [(1,), (2,)]
+                @contextlib.contextmanager
+                def borrowed(_url): yield connection
+                borrowed.transaction_managed = True; borrowed.ceo_managed_read = True
+                borrowed.ceo_max_rows = 2
+                borrowed.ceo_cursor_name = lambda: "ceo_read_321_1"
+                ns = load(module, {"_connect": lambda connect_factory=None: connect_factory("ignored")}, {"_fetch_all"})
+                self.assertEqual(ns["_fetch_all"](query, connect_factory=borrowed), [{"value": 1}, {"value": 2}])
+                self.assertEqual(connection.fetch_counts, [3])
+                self.assertEqual(connection.statements, [("ceo_read_321_1", query, ())])
+                self.assertEqual(connection.entered + connection.closes + connection.commits + connection.rollbacks, 0)
 
     def test_business_bundle_cannot_bypass_an_unqualified_child_resource(self):
         context = self.context("read_business_status", "business_portfolio:amadeus")

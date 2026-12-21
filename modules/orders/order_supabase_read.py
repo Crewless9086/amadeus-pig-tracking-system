@@ -17,11 +17,12 @@ def _connect(connect_factory=None):
 
 
 def _fetch_all(sql, params=(), connect_factory=None):
-    managed = getattr(connect_factory, "transaction_managed", False) is True
+    managed = getattr(connect_factory, "ceo_managed_read", False) is True
     if managed:
         limit = getattr(connect_factory, "ceo_max_rows", None)
         cursor_name = getattr(connect_factory, "ceo_cursor_name", None)
-        if (type(limit) is not int or not 1 <= limit <= 2000 or not callable(cursor_name)
+        if (getattr(connect_factory, "transaction_managed", False) is not True
+                or type(limit) is not int or not 1 <= limit <= 2000 or not callable(cursor_name)
                 or not isinstance(sql, str) or ";" in sql or not sql.lstrip().lower().startswith(("select", "with"))):
             raise ValueError("ceo_fixed_read_scope_required")
         name = cursor_name()

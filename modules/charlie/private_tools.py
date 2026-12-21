@@ -926,6 +926,7 @@ def _execute_ceo_bounded_read(intent_type, args, context):
                 counter[0] += 1
                 return "ceo_read_" + str(before[0]) + "_" + str(counter[0])
             borrowed.transaction_managed = True
+            borrowed.ceo_managed_read = True
             borrowed.owned_connection = connection
             borrowed.nonfinalizing = True
             borrowed.ceo_max_rows = 1000
