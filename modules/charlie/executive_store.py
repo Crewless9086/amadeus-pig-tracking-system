@@ -55,6 +55,114 @@ def upsert_executive_goal(goal, database_url=None, connect_factory=None):
     return {"success": bool(row), "status": "executive_goal_recorded", "goal_id": row[0] if row else str(goal["goal_id"])}, 200
 
 
+def append_executive_goal_engineering_constraint(goal_id=None, entry=None, *,
+        expected_updated_at=None, expected_version=None, actor_id=None, source_ref=None,
+        request_id=None, database_url=None):
+    """Append one typed rule under a locked full-row preimage; never grant execution.
+
+    Version: SHA256 of canonical _goal_row JSON, UTF-8/sorted keys/comma-colon,
+    ensure_ascii=False/allow_nan=False, with created_at/updated_at UTC ISO strings.
+    Expected time and version are mandatory. Caller attribution is not authentication.
+    The API owns its normal connection context, with no borrowed connection/factory.
+    """
+    import re
+    def version(row):
+        value = _goal_row(row)
+        for key in ("created_at", "updated_at"):
+            value[key] = _ceo_time(value[key]).astimezone(timezone.utc).isoformat()
+        return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"),
+            ensure_ascii=False, allow_nan=False).encode()).hexdigest()
+    if (not _ceo_identifier(goal_id) or not _ceo_identifier(actor_id)
+            or not isinstance(source_ref, str) or not 1 <= len(source_ref) <= 512
+            or source_ref != source_ref.strip() or any(ord(c) < 32 or ord(c) == 127 for c in source_ref)
+            or not isinstance(request_id, str) or not re.fullmatch(r"[0-9a-f]{32}", request_id)
+            or not isinstance(expected_version, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_version)):
+        return {"success": False, "status": "executive_goal_constraint_fields_required", "retry_permitted": False}, 400
+    try:
+        expected_time = _ceo_time(expected_updated_at)
+        if not isinstance(entry, dict) or set(entry) != {"ceo_engineering"}:
+            raise ValueError("entry")
+        entry = json.loads(json.dumps(entry, sort_keys=True, ensure_ascii=False, allow_nan=False))
+        rule = _ceo_core_goal_rule([entry])
+    except (TypeError, ValueError, OverflowError):
+        return {"success": False, "status": "executive_goal_engineering_constraint_invalid", "retry_permitted": False}, 400
+    write_attempted = False
+    try:
+        from modules.charlie.operational_events import build_event
+        from modules.charlie.mission_store import _insert_operational_event
+        with _ceo_bounded_connection(_database_url(database_url), read_only=False, repeatable_read=False) as connection:
+            if connection.autocommit is not False:
+                raise ValueError("goal_constraint_transaction_required")
+            with connection.cursor() as cursor:
+                cursor.execute("""select goal_id,title,objective,business_area,priority,status,
+                    success_metrics_json,constraints_json,created_by,created_at,updated_at
+                    from public.charlie_executive_goals where goal_id=%(goal_id)s for update""", {"goal_id": goal_id})
+                before = cursor.fetchone()
+                if not before:
+                    return {"success": False, "status": "executive_goal_not_found", "retry_permitted": False}, 404
+                if len(before) != 11 or before[0] != goal_id or not isinstance(before[6], list) or not isinstance(before[7], list):
+                    return {"success": False, "status": "executive_goal_constraint_preimage_invalid", "retry_permitted": False}, 409
+                if before[5] != "active":
+                    return {"success": False, "status": "executive_goal_not_active", "retry_permitted": False}, 409
+                before_version = version(before)
+                if _ceo_time(before[10]) != expected_time or before_version != expected_version:
+                    return {"success": False, "status": "executive_goal_constraint_version_changed", "retry_permitted": False}, 409
+                if any(isinstance(value, dict) and "ceo_engineering" in value for value in before[7]):
+                    return {"success": False, "status": "executive_goal_engineering_constraint_present", "retry_permitted": False}, 409
+                try:
+                    _ceo_core_arguments({"repository": _CEO_CORE_REPOSITORY,
+                        "title": rule.get("title", str(before[1] or "").strip()[:160]),
+                        "instructions": rule.get("instructions", before[2]),
+                        "requested_paths": rule.get("allowed_paths"),
+                        "acceptance_criteria": rule.get("acceptance_criteria"),
+                        "model_cost_limit": rule.get("model_cost_limit")})
+                    if "source_message_id" in rule and (not isinstance(rule["source_message_id"], str)
+                            or not re.fullmatch(r"MSG-[0-9A-F]{20}", rule["source_message_id"])):
+                        raise ValueError("source")
+                except (TypeError, ValueError, OverflowError):
+                    return {"success": False, "status": "executive_goal_engineering_constraint_invalid", "retry_permitted": False}, 400
+                appended = before[7] + [entry]
+                write_attempted = True
+                cursor.execute("""update public.charlie_executive_goals
+                    set constraints_json=%(constraints)s::jsonb,updated_at=clock_timestamp()
+                    where goal_id=%(goal_id)s and status='active' and updated_at=%(expected_updated_at)s
+                    returning goal_id,title,objective,business_area,priority,status,
+                        success_metrics_json,constraints_json,created_by,created_at,updated_at""",
+                    {"goal_id": goal_id, "constraints": json.dumps(appended, ensure_ascii=False, allow_nan=False),
+                     "expected_updated_at": expected_time})
+                after = cursor.fetchone()
+                if (not after or len(after) != 11 or after[:7] != before[:7]
+                        or after[8:10] != before[8:10] or after[7] != appended):
+                    raise ValueError("goal_constraint_update_unverified")
+                after_version = version(after)
+                rule_hash = hashlib.sha256(json.dumps(entry, sort_keys=True, separators=(",", ":"),
+                    ensure_ascii=False, allow_nan=False).encode()).hexdigest()
+                observed = _ceo_time(after[10]).astimezone(timezone.utc).isoformat()
+                ready = build_event({"event_type": "charlie_executive_goal_engineering_constraint_appended",
+                    "domain": "missions", "aggregate_type": "charlie_executive_goal", "aggregate_id": goal_id,
+                    "source_system": "charlie_executive_goal_api", "source_record_id": request_id,
+                    "authority_tier": "observe", "privacy_class": "owner_private", "actor_type": "system",
+                    "actor_id": actor_id, "correlation_id": request_id,
+                    "idempotency_key": "charlie-goal-engineering:" + goal_id + ":" + request_id,
+                    "occurred_at": observed,
+                    "payload": {"actor_id": actor_id, "source_ref": source_ref, "request_id": request_id,
+                        "before_version": before_version, "after_version": after_version, "rule_sha256": rule_hash},
+                    "provenance": {"source_ref": source_ref}}, recorded_at=observed)
+                if ready.get("accepted") is not True or not _insert_operational_event(cursor, ready["event"]):
+                    raise ValueError("goal_constraint_audit_unverified")
+                event_id = ready["event"]["event_id"]
+        if connection.closed is not True or cursor.closed is not True:
+            raise ValueError("goal_constraint_cleanup_unverified")
+        return {"success": True, "status": "executive_goal_engineering_constraint_appended", "goal_id": goal_id,
+            "before_version": before_version, "version": after_version, "updated_at": observed,
+            "rule_sha256": rule_hash, "event_id": event_id, "retry_permitted": False,
+            "authority_or_dispatch_created": False}, 200
+    except Exception as exc:
+        return {"success": False, "status": "executive_goal_constraint_write_uncertain" if write_attempted
+            else "executive_goal_constraint_unavailable", "error_type": type(exc).__name__,
+            "reconciliation_required": write_attempted, "retry_permitted": False}, 503
+
+
 def load_executive_context(database_url=None, connect_factory=None):
     database_url = _database_url(database_url)
     if not database_url and connect_factory is None:

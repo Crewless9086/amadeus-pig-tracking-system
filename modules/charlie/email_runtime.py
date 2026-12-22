@@ -56,6 +56,7 @@ def reconcile_email(*, environ=None, http_open=None, db=None):
         client = GmailClient(access, http_open=http_open)
         profile = client.profile()  # actual account checked on every fresh cycle
         checkpoint = claimed["checkpoint"] or new_checkpoint(profile)
+        unavailable = set()
         try:
             if claimed["checkpoint"] and checkpoint["phase"] == "initial":
                 live = live_history_during_backfill(client, checkpoint)
@@ -64,7 +65,12 @@ def reconcile_email(*, environ=None, http_open=None, db=None):
                     page = live
                 else:
                     store.finish_page(binding, lease, live, **db)
-                    page = read_page(client, checkpoint)
+                    unavailable.update(row["thread_id"] for row in live["held"]
+                                       if row["reason"] == "gmail_thread_unavailable")
+                    if unavailable:
+                        page = read_page(client, checkpoint, already_unavailable=frozenset(unavailable))
+                    else:
+                        page = read_page(client, checkpoint)
             else:
                 page = read_page(client, checkpoint)
         except GmailError as exc:
@@ -74,8 +80,12 @@ def reconcile_email(*, environ=None, http_open=None, db=None):
             page = read_page(client, new_checkpoint(profile))
             page["coverage"]["resync_reason"] = "provider_history_expired"
         store.finish_page(binding, lease, page, **db)
+        unavailable.update(row["thread_id"] for row in page["held"]
+                           if row["reason"] == "gmail_thread_unavailable")
         assessed, held = [], []
         for thread_id in store.pending_threads(binding, lease, **db):
+            if thread_id in unavailable:
+                continue  # Leave this committed hold eligible for a later cycle.
             try:
                 snapshot = extract_thread(client.thread(thread_id))
                 packet, code = delegate_to_agent("charlie-admin", {

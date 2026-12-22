@@ -251,3 +251,93 @@ def test_held_retries_rotate_without_losing_new_pending_priority(setup):
         for thread in chosen:
             store.hold_thread("OWNER",lease,thread,"synthetic_remains_held",database_url=URL)
     assert seen=={f"held-{i}" for i in range(4)}
+
+
+def test_thread_404_page_custody_rollback_and_same_source_recovery(setup):
+    import psycopg
+    from modules.charlie.email_sync import read_page
+    from tests.test_charlie_email_sync import Client, message
+
+    class Mixed(Client):
+        def thread(self, tid):
+            if tid in {"t1", "missing"}:
+                raise GmailError("google_http_error", status=404)
+            return super().thread(tid)
+
+    def connection_state(db):
+        return db.execute("""select checkpoint,last_coverage,lease_id,last_error_code,last_completed_at
+            from app_private.charlie_gmail_connections where binding_id='OWNER'""").fetchone()
+
+    def sources(db):
+        return dict(db.execute("""select thread_id,to_jsonb(s) from public.charlie_email_sources s
+            where binding_id='OWNER'""").fetchall())
+
+    def history(db):
+        return (db.execute("select to_jsonb(m) from public.charlie_conversation_messages m").fetchall(),
+                db.execute("select to_jsonb(i) from public.charlie_owner_intents i").fetchall(),
+                db.execute("select to_jsonb(t) from public.charlie_tool_executions t").fetchall())
+
+    lease = store.claim_cycle("OWNER", setup, database_url=URL)["lease_id"]
+    known = snapshot()
+    seed = page(known)
+    seed["checkpoint"]["phase"] = "history"
+    store.finish_page("OWNER", lease, seed, database_url=URL)
+    saved = store.save_assessment("OWNER", lease, known, packet(known), database_url=URL)
+    with psycopg.connect(URL) as db:
+        original, before, evidence = connection_state(db), sources(db), history(db)
+        work = db.execute("select to_jsonb(w) from public.charlie_admin_work_items w").fetchall()
+    assert len(work) == 1 and work[0][0]["work_item_id"] == saved["work_item_id"]
+    assert all(len(rows) == 1 for rows in evidence)
+    entries = [{"message": {"id": mid, "threadId": tid}}
+               for mid, tid in [("m1", "t1"), ("mx", "missing"), ("m2", "t2")]]
+    mixed = read_page(Mixed([{"historyId": "201", "history": [{"messagesAdded": entries}]}],
+                            {"t2": {"id": "t2", "messages": [message("m2", "t2")]}}), original[0])
+    assert mixed["checkpoint"]["history_id"] == "201"
+    with pytest.raises(GmailError, match="lease_lost"):
+        store.finish_page("OWNER", "lost", mixed, database_url=URL)
+    broken = copy.deepcopy(mixed)
+    broken["held"].append({"thread_id": None, "reason": "synthetic_failure"})
+    with pytest.raises(psycopg.errors.NotNullViolation):
+        store.finish_page("OWNER", lease, broken, database_url=URL)
+    with psycopg.connect(URL) as db:
+        assert connection_state(db) == original and sources(db) == before
+
+    store.finish_page("OWNER", lease, mixed, database_url=URL)
+    with psycopg.connect(URL) as db:
+        assert connection_state(db)[:2] == (mixed["checkpoint"], mixed["coverage"])
+        rows = sources(db)
+        assert rows["t2"]["source_sha256"] == mixed["threads"][0]["source_sha256"]
+        assert rows["t2"]["status"] == "pending"
+        for tid in ("t1", "missing"):
+            assert rows[tid]["status"] == "held" and rows[tid]["hold_reason"] == "gmail_thread_unavailable"
+        for key in ("latest_message_id", "latest_message_at", "source_sha256", "work_item_id", "last_assessed_at"):
+            assert rows["missing"][key] is None
+            assert rows["t1"][key] == before["t1"][key]
+        assert rows["missing"]["assessment"] == {} and rows["missing"]["message_ids"] == []
+        assert rows["t1"]["assessment"] == before["t1"]["assessment"]
+        assert rows["t1"]["message_ids"] == before["t1"]["message_ids"]
+        assert db.execute("select to_jsonb(w) from public.charlie_admin_work_items w").fetchall() == work
+        assert history(db) == evidence
+    coverage = store.finish_cycle("OWNER", lease, database_url=URL)
+    assert coverage["held_threads"] == 2 and coverage["pending_threads"] == 1
+    assert coverage["scope_complete"] is False
+    with psycopg.connect(URL) as db:
+        state = connection_state(db)
+        assert state[:4] == (mixed["checkpoint"], coverage, None, "") and state[4] is not None
+        # Only this disposable fixture advances its synthetic account to the next due cycle.
+        db.execute("update app_private.charlie_gmail_connections set next_cycle_at=now() where binding_id='OWNER'")
+    later = store.claim_cycle("OWNER", setup, database_url=URL)["lease_id"]
+    replay = read_page(Client([{"historyId": "301", "history": [{"labelsAdded": [entries[0]]}]}]),
+                       mixed["checkpoint"])
+    assert replay["coverage"]["scope_complete"] is True
+    assert replay["threads"][0]["source_sha256"] == known["source_sha256"]
+    store.finish_page("OWNER", later, replay, database_url=URL)
+    assert "t1" in store.pending_threads("OWNER", later, database_url=URL)
+    recovered = store.save_assessment("OWNER", later, replay["threads"][0], packet(known), database_url=URL)
+    assert recovered["work_item_id"] == saved["work_item_id"]
+    later_coverage = store.finish_cycle("OWNER", later, database_url=URL)
+    assert later_coverage["held_threads"] == 1 and later_coverage["scope_complete"] is False
+    with psycopg.connect(URL) as db:
+        current = sources(db)["t1"]
+        assert current["status"] == "assessed" and current["hold_reason"] == ""
+        assert current["source_sha256"] == known["source_sha256"] and history(db) == evidence
