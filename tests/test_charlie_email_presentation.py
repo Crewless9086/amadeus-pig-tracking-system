@@ -21,6 +21,19 @@ PURE = {"_email_one_line", "email_feedback_version", "email_feedback_items", "em
         "_email_presentation", "render_email_card", "_json", "_queue", "email_brief", "queue_morning_brief", "save_assessment", "finish_page"}
 
 
+# Legacy display fixtures have no owner assertions; real projection joins are
+# exercised by test_charlie_email_feedback_projection.
+def setUpModule():
+    global _projection_patch
+    _projection_patch = patch.dict(sys.modules, {"modules.charlie.admin_work": types.SimpleNamespace(
+        project_email_owner_feedback=lambda cursor, binding, ids: {})})
+    _projection_patch.start()
+
+
+def tearDownModule():
+    _projection_patch.stop()
+
+
 class GmailError(Exception):
     pass
 

@@ -29,7 +29,8 @@ _load_actual_defs("modules/charlie/private_store.py", {"stable_id"})
 _load_actual_defs("modules/charlie/email_store.py", {"email_feedback_version", "email_feedback_items"})
 _load_actual_defs("modules/charlie/admin_work.py", {
     "_EmailFeedbackRefusal", "_email_feedback_identity", "_email_feedback_cursor",
-    "resolve_email_feedback", "record_email_feedback"})
+    "resolve_email_feedback", "record_email_feedback", "project_email_owner_feedback",
+    "validated_email_owner_feedback"})
 
 
 class Database:
@@ -76,7 +77,9 @@ class Cursor:
         self.db.sql.append((query, copy.deepcopy(params)))
         if self.db.fail_sql:
             raise RuntimeError("synthetic SQL refusal")
-        if query.startswith("select b.binding_id"):
+        if query.startswith("with current_owner as"):
+            self.many = []  # Projection itself is exercised by the owning integration suite.
+        elif query.startswith("select b.binding_id"):
             self.one = self.db.owner
         elif "union all" in query:
             if self.db.ordinary_reply_without_email_items:

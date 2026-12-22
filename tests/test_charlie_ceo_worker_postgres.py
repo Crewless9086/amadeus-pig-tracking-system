@@ -23,44 +23,54 @@ CATALOG_OUTPUT = os.environ.get("CHARLIE_CEO_TEST_CATALOG_OUTPUT")
 EXPECTED_CATALOG_OUTPUT = Path("C:/Amadeus/.runtime/charlie-phase-one-runtime/evidence/ceo-programme-20261220/native-postgres-proposal01/fixture-output01/scripts/charlie_ceo_worker_catalog.json")
 CA_SHA256 = "3584b231e4a97b3ada853323a41176a23cd188590f55becd1a096253f36b08c7"
 MIGRATIONS = (
-    ("202605210001_foundation_migration_log.sql", "0a9637ab3573f186c2498120871576b3a0f79e3e83ad2158c685d6c6b88525d6"),
-    ("202606300001_create_charlie_mission_queue.sql", "04da43073050c07dca95272dc56862e9c359ac15c3869651fc0b1189e7835c55"),
-    ("202607170001_create_charlie_executive_control_plane.sql", "ed3ca11dc93bfa2b692c2bd8549c5ff2d2a103cf306aa14fb7a7df1ca8fe5fab"),
-    ("202607170002_create_charlie_private_executive_interface.sql", "56fa485c7d580f3af9f8240be617d7cb26d0463110bd9fc863601fdb5cfac5e6"),
-    ("202607190001_create_operational_event_fabric.sql", "ce0d24f6327dd33fc87305d468c9797954a43e6a181bb7f21c99208bdefa056e"),
+    ("202605210001_foundation_migration_log.sql", "1bf700f3499ed3170ac722c260cacd40262bfaf01cd6fbb9bde57d5c30d1d06e"),
+    ("202606300001_create_charlie_mission_queue.sql", "12c1ffc9b8dfaa2d9effc01cf2504f1c232f929f7be27673ee3369cb4ab1f651"),
+    ("202607170001_create_charlie_executive_control_plane.sql", "08d5156bd35ef55a99ae81a3b08a3b4aa82db850854310e2b5d21a8558f201cc"),
+    ("202607170002_create_charlie_private_executive_interface.sql", "1dd9ae014c4fd0ab296fa359c99d6b8adf0d339e6f578d5c87bd62ed216d58f8"),
+    ("202607190001_create_operational_event_fabric.sql", "8822984f7d417887a53e5845f693ab9e4a70d43761efa51baf11c2ed59575b5e"),
     ("202612040001_create_charlie_admin_work_items.sql", "a75355039a36b60bce5f20b0b76571f0c33f66d227e8f0c2580ba98ed71762cd"),
     ("20261220151442_charlie_executive_worker_state.sql", "2ea7473cc81484ea8bbc06d0ed8b3896e0af6158ce2999ea4a5232aedf23697f"),
 )
 RUNTIME_SOURCE_PINS = {
-    "app.py": "b29baf6fb0eef1266e2e50415a6b156312b528eba99bd9c72758619a58b6f7cf",
-    "modules/agents/charlie_release_auditor.py": "5fb7817372e4d30b78ba6a85f8b9765a12cef0472b9d101c57fb29d5c9dfddaf",
+    "app.py": "b538debb7cc9b8d6d29ad8755f45527059c930785de6e0f92d3824a828de28b4",
+    "modules/agents/charlie_release_auditor.py": "4bcfbf5ca2d5899f754e0ee5170de2f3266728fff2ae832ac248f96f218f2b1e",
     "modules/beacon/media_library.py": "c279e3659d1ef48fd41600a03273f83a2309bb91dcb307d23f657c1586663e9b",
     "modules/beacon/workforce.py": "24094195587bfb226eb7624e25a6a369de637f897fb8e3781dc31182a0656cc4",
-    "modules/charlie/admin_work.py": "115f2a91eda2b27528e29b18fc996b45da98f4f3bf44570741def6b37cd9d7de",
+    "modules/charlie/admin_work.py": "3afac1b42b9597d2ac1e60e9dd7843137f417e6997faa074b38bb316f2446d30",
     "modules/charlie/anthropic_provider.py": "5e17160b15e6af3f01bfed5ea46e06721f574908b893d390134b8c45fbb2a509",
     "modules/charlie/delegated_governance.py": "3c0b89814a92816ad9b40525804467f7c6110ace43eea3739448ac95d04b8373",
     "modules/charlie/email_runtime.py": "7f3743f48aa6a14986a53bfdf8a3caacb64a8fb5cc58b5d45691a9f39960c8c3",
-    "modules/charlie/email_store.py": "ce4821be6c5aeebe7515bdbc69b27524c0acc0401416bc40588e92fb7dc2cae4",
+    "modules/charlie/email_store.py": "1b70c14f08c401c2cfbebe67cf3d119dd4a84ec9a6aa8fb4806e2e92b3eabb0b",
     "modules/charlie/execution_bridge.py": "ebecdd934fc6180cbe46cbf4fd5c125f700769be9087d1faf9cab39d1577cfac",
     "modules/charlie/executive_runtime.py": "b932ce2687368397b8676a9ff4327fff0521ef67758daec914edf4c2850827c6",
     "modules/charlie/executive_store.py": "c1126f7a61d60ed5c47e77538636300a8b73e2e450fe9d145552fbb5ba026a42",
     "modules/charlie/mission_store.py": "3d0bac9eda2d07879a8208296360b32c7b4af7315c4ebec3e549a05554667f36",
-    "modules/charlie/private_briefing.py": "f8c6064f105535c13458182de6f1989cd051e9b8262c1d0327f15bfa63e4e26b",
+    "modules/charlie/private_briefing.py": "7f219654241ee5c4ac900d885b19bc45ea4579af251d6c37bb7e230ae96b4275",
     "modules/charlie/private_executive.py": "754cfe1631a87254355db7202db67ac0bc41b420ef11847d306a9a08578fa8da",
     "modules/charlie/private_planner.py": "ea1bd921503c7e3e504610f5d31ac919b45a2cc238a938b77266f8374b2a70f5",
     "modules/charlie/private_runtime.py": "c693e48e3e31f625a9edd591ceb5771be43bb2b37d52643b73d68e20449862e6",
     "modules/charlie/private_store.py": "95876cc795b69599aaa99b28b7bcc3bde39b7cea8a018b911c2ec9f023cd83ee",
     "modules/charlie/private_tools.py": "ce7943d35f78b5286510c0f95f64712f8bc34a8f86fec9e585348f38a8d74fa2",
-    "modules/charlie/routes.py": "0e99ce082184250770acbd572b6e4a3d7caa3f775c0effdbbc2b9c25696b1c45",
+    "modules/charlie/routes.py": "07faf2369aadb02c0fc10fe7de8a7d13a37f550b2ac154d402fb36d7725b4d00",
     "modules/oom_sakkie/model_budget.py": "5c4516df634dd307a8fb991fbb8b21ab183e43f86dfb2801c5f75da2370b074b",
     "modules/orders/order_supabase_read.py": "e159ddf854195f00bf154d201dadd835dff37ea1ed3e8198b1e8290b4d52556b",
     "modules/pig_weights/farm_supabase_read_service.py": "97ee2def1ba409ac286a8be05c203e4d57d0c15384abd3e844167e08f11d7656",
     "modules/sales/beacon_campaign.py": "6a503c932cb5fe3761671b0b5ab47e888551591508d7a01dd05f8df7fde42d56",
     "modules/sales/conversation_learning.py": "79328a2a28ffa92b72a17f34373ad1a2526d1cf55fa6f2d2f0874fae79f1805a",
-    "scripts/charlie_ceo_worker_contract.py": "57c884258249b526c4ae9e7479e56db108a7a98aee0a7974604bc800b50243b6",
+    "scripts/charlie_ceo_worker_contract.py": "591b7b00be6ae571a9dc39dcd98d1cce0e1aded48f4233ab59ee3263670ab3bf",
     "scripts/charlie_mission_pickup.py": "2a49315a147d818ffc7703f3702cc407ef455e484c2ea28bf252da7e49e34df7",
     "scripts/run_render_production_migrations.py": "97f2f1d15a6a1e29080e8edfa306ceaaf57a237c9741a0a07e0d2f02f64b1ca3"
 }
+# Test-only prerequisites: no farm migration or refresh function is applied.
+SUPERSESSION_MIGRATION = 'supabase/migrations/202607300001_create_litter_supersession_rail.sql'
+SUPERSESSION_MIGRATION_SHA256 = '1c31d0299c86e0d1afd2638b3ec857bdc7a14c123e21cd666c12820236e579f1'
+SUPERSESSION_GUARD_BODY_BYTES = 555
+SUPERSESSION_GUARD_BODY_SHA256 = 'ee6f8f45550a8b920739e08bd103e62e53f27447c4eca08731a8afd7ed019fa9'
+SUPERSESSION_TRIGGER_ROW = ['public', 'charlie_notification_outbox', 'reject_superseded_pig_fact', 'O', 31, 'CREATE TRIGGER reject_superseded_pig_fact BEFORE INSERT OR DELETE OR UPDATE ON public.charlie_notification_outbox FOR EACH ROW EXECUTE FUNCTION reject_superseded_pig_fact()', 'public.reject_superseded_pig_fact', '', 'postgres']
+# Only this published Gmail prerequisite is used; no Gmail schema/ACL install.
+OUTBOX_RLS_MIGRATION = 'supabase/migrations/20261206112436_charlie_gmail_readonly_admin.sql'
+OUTBOX_RLS_MIGRATION_SHA256 = '0f5f24ac9d790911c724ed7f988cfee364ac768836e4d9e2ed562d0f44a2c3ac'
+OUTBOX_RLS_STATEMENT = 'alter table public.charlie_notification_outbox enable row level security;'
 RESOURCE = "github_repository:Crewless9086/amadeus-pig-tracking-system"
 COUNTS = {name: 0 for name in ("processed_count", "deferred_count", "failed_count",
                               "blocked_count", "notification_queued_count")}
@@ -86,6 +96,27 @@ def _validated_target(candidate):
     return Path(query["sslrootcert"][0])
 
 
+def _supersession_fixture_prerequisite():
+    """Published guard plus minimal synthetic dependency, not a farm migration."""
+    raw = (ROOT / SUPERSESSION_MIGRATION).read_bytes()
+    if hashlib.sha256(raw).hexdigest() != SUPERSESSION_MIGRATION_SHA256:
+        raise AssertionError("published supersession source pin mismatch")
+    source = raw.decode("utf-8")
+    start = source.index("create or replace function public.reject_superseded_pig_fact()")
+    end = source.index("\n$$;", start) + len("\n$$;")
+    statement = source[start:end]
+    body = statement.split("as $$", 1)[1].rsplit("$$;", 1)[0].encode("utf-8")
+    if (len(body) != SUPERSESSION_GUARD_BODY_BYTES
+            or hashlib.sha256(body).hexdigest() != SUPERSESSION_GUARD_BODY_SHA256):
+        raise AssertionError("exact published supersession guard body required")
+    return ("-- TEST ONLY: synthetic dependency; not the complete farm supersession rail.\n"
+            "CREATE TABLE public.litter_cohort_dispositions(pig_id text PRIMARY KEY);\n"
+            + statement + "\n"
+            "CREATE TRIGGER reject_superseded_pig_fact BEFORE INSERT OR DELETE OR UPDATE "
+            "ON public.charlie_notification_outbox FOR EACH ROW "
+            "EXECUTE FUNCTION public.reject_superseded_pig_fact();")
+
+
 def _pinned_schema():
     bodies = []
     for relative, expected in MIGRATIONS:
@@ -97,6 +128,13 @@ def _pinned_schema():
         decoded = raw.decode("utf-8-sig")
         if re.search(r"(?im)^\s*(?:begin|commit)\s*;\s*$", decoded):
             raise AssertionError("migration must leave transaction ownership to the fixture")
+        if relative == "20261220151442_charlie_executive_worker_state.sql":
+            rls_raw = (ROOT / OUTBOX_RLS_MIGRATION).read_bytes()
+            if (hashlib.sha256(rls_raw).hexdigest() != OUTBOX_RLS_MIGRATION_SHA256
+                    or rls_raw.decode("utf-8").splitlines()[67] != OUTBOX_RLS_STATEMENT):
+                raise AssertionError("exact published outbox RLS prerequisite required")
+            bodies.append(OUTBOX_RLS_STATEMENT)
+            bodies.append(_supersession_fixture_prerequisite())
         bodies.append(decoded)
     for relative, expected in RUNTIME_SOURCE_PINS.items():
         if expected is None or hashlib.sha256((ROOT / relative).read_bytes()).hexdigest() != expected:
@@ -185,6 +223,11 @@ class CharlieCeoWorkerPostgresTests(unittest.TestCase):
                           "sha256":cls.catalog_sha256}))
         from modules.charlie import executive_store, admin_work, email_store, private_briefing
         cls.store, cls.admin, cls.email, cls.briefing = executive_store, admin_work, email_store, private_briefing
+        # Exact guarded local CA DATA for the new-name strict utility branch.
+        # Restore module data after this one native class; runtime code is unchanged.
+        cls.addClassCleanup(setattr, email_store, "DATABASE_CA", email_store.DATABASE_CA)
+        cls.addClassCleanup(setattr, email_store, "DATABASE_CA_SHA256", email_store.DATABASE_CA_SHA256)
+        email_store.DATABASE_CA, email_store.DATABASE_CA_SHA256 = ca, CA_SHA256
 
     def setUp(self):
         suffix = uuid.uuid4().hex
@@ -218,11 +261,29 @@ class CharlieCeoWorkerPostgresTests(unittest.TestCase):
         self.assertTrue(all(connection.closed for connection in self.connections), "all real connections must close")
 
     def connect(self, dsn):
-        _validated_target(dsn)
+        selected_ca = _validated_target(URL)
+        from psycopg.conninfo import conninfo_to_dict
+        selected, effective = conninfo_to_dict(URL), conninfo_to_dict(dsn)
+        # Accept the normal utility's equivalent URL or keyword serialization,
+        # never a different target, role, option set or local certificate.
+        if set(effective) != set(selected):
+            raise AssertionError("native effective target field set changed")
+        for fields in (selected, effective):
+            fields["sslrootcert"] = str(Path(fields["sslrootcert"]).resolve(strict=True))
+        if (effective != selected
+                or hashlib.sha256(selected_ca.read_bytes()).hexdigest() != CA_SHA256):
+            raise AssertionError("native effective target must equal exact selected URL")
         connection = self.psycopg.connect(dsn)
-        if (not connection.pgconn.ssl_in_use or connection.info.dbname != "charlie_phase_two_test"
-                or connection.info.host != "localhost"):
-            connection.close(); raise AssertionError("native connection identity changed")
+        try:
+            params = connection.info.get_parameters()
+            if (not connection.pgconn.ssl_in_use or connection.info.dbname != "charlie_phase_two_test"
+                    or connection.info.host != "localhost" or connection.info.port != 55502
+                    or connection.info.user != selected["user"] or params.get("sslmode") != "verify-full"
+                    or Path(params.get("sslrootcert", "")).resolve(strict=True) != selected_ca.resolve(strict=True)):
+                raise AssertionError("native connection identity changed")
+        except BaseException:
+            connection.close()
+            raise
         with self.connection_lock:
             self.connections.append(connection); self.backend_pids.add(connection.info.backend_pid)
         return connection
@@ -415,6 +476,60 @@ class CharlieCeoWorkerPostgresTests(unittest.TestCase):
         self.assertTrue(any(item["status"]=="dead_letter" and item["automatic_resend_allowed"] is False for item in result["items"]))
         self.assertEqual(self.read_followup()["status"],"delivery_uncertain")
         self.assertEqual(self.store.claim_private_ceo_outbox(second["lease"],**self.db)[0]["items"],[])
+
+
+    def test_exact_supersession_guard_survives_ceo26_and_blocks_synthetic_references(self):
+        # Every probe is confined to this owned disposable DB and rolled back
+        # together. The eight existing worker cases retain their exact bodies.
+        with self.fixture() as connection:
+            with connection.transaction(force_rollback=True):
+                rows = connection.execute("""select n.nspname,c.relname,t.tgname,t.tgenabled,t.tgtype,
+                    pg_catalog.pg_get_triggerdef(t.oid,false),fn.nspname||'.'||p.proname,
+                    pg_catalog.pg_get_function_identity_arguments(p.oid),pg_catalog.pg_get_userbyid(p.proowner)
+                    from pg_catalog.pg_trigger t join pg_catalog.pg_class c on c.oid=t.tgrelid
+                    join pg_catalog.pg_namespace n on n.oid=c.relnamespace
+                    join pg_catalog.pg_proc p on p.oid=t.tgfoid
+                    join pg_catalog.pg_namespace fn on fn.oid=p.pronamespace
+                    where n.nspname='public' and c.relname='charlie_notification_outbox'
+                    and not t.tgisinternal order by 1,2,3""").fetchall()
+                self.assertEqual(rows, [tuple(SUPERSESSION_TRIGGER_ROW)])
+                guard = connection.execute("""select p.prosrc from pg_catalog.pg_proc p
+                    join pg_catalog.pg_namespace n on n.oid=p.pronamespace
+                    where n.nspname='public' and p.proname='reject_superseded_pig_fact'
+                    and pg_catalog.pg_get_function_identity_arguments(p.oid)=''""").fetchall()
+                self.assertEqual(len(guard), 1)
+                guard_bytes = guard[0][0].encode("utf-8")
+                self.assertEqual(len(guard_bytes), SUPERSESSION_GUARD_BODY_BYTES)
+                self.assertEqual(hashlib.sha256(guard_bytes).hexdigest(), SUPERSESSION_GUARD_BODY_SHA256)
+                suffix = uuid.uuid4().hex
+                pig = "PIG-SYNTHETIC-SUPERSEDED-" + suffix
+                good, update, old = ("OUT-GUARD-GOOD-"+suffix, "OUT-GUARD-UPDATE-"+suffix, "OUT-GUARD-OLD-"+suffix)
+                insert = """insert into public.charlie_notification_outbox
+                    (outbox_id,idempotency_key,channel,event_type,payload_json)
+                    values (%s,%s,'telegram','synthetic_guard_probe',%s::jsonb)"""
+                # DELETE validates OLD, so this row predates its synthetic disposition.
+                connection.execute(insert, (old, old, json.dumps({"pig_id":pig})))
+                connection.execute("insert into public.litter_cohort_dispositions(pig_id) values (%s)", (pig,))
+                safe = {"pig_id":"PIG-UNRELATED-"+uuid.uuid4().hex}
+                connection.execute(insert, (good, good, json.dumps(safe)))
+                connection.execute("update public.charlie_notification_outbox set payload_json=%s::jsonb where outbox_id=%s", (json.dumps({"safe":True}),good))
+                connection.execute("delete from public.charlie_notification_outbox where outbox_id=%s", (good,))
+                self.assertFalse(connection.execute("select exists(select 1 from public.charlie_notification_outbox where outbox_id=%s)", (good,)).fetchone()[0])
+                message = "new references to a superseded duplicate pig identity are denied"
+                denied = "OUT-GUARD-DENIED-"+suffix
+                with self.assertRaisesRegex(self.psycopg.errors.RaiseException, message):
+                    with connection.transaction():
+                        connection.execute(insert, (denied, denied, json.dumps({"pig_id":pig})))
+                self.assertFalse(connection.execute("select exists(select 1 from public.charlie_notification_outbox where outbox_id=%s)", (denied,)).fetchone()[0])
+                connection.execute(insert, (update, update, json.dumps(safe)))
+                with self.assertRaisesRegex(self.psycopg.errors.RaiseException, message):
+                    with connection.transaction():
+                        connection.execute("update public.charlie_notification_outbox set payload_json=%s::jsonb where outbox_id=%s", (json.dumps({"pig_id":pig}),update))
+                self.assertEqual(connection.execute("select payload_json from public.charlie_notification_outbox where outbox_id=%s", (update,)).fetchone()[0], safe)
+                with self.assertRaisesRegex(self.psycopg.errors.RaiseException, message):
+                    with connection.transaction():
+                        connection.execute("delete from public.charlie_notification_outbox where outbox_id=%s", (old,))
+                self.assertTrue(connection.execute("select exists(select 1 from public.charlie_notification_outbox where outbox_id=%s)", (old,)).fetchone()[0])
 
 
 if __name__ == "__main__":
