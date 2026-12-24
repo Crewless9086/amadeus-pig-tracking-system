@@ -18,7 +18,7 @@ SHA = "a" * 64
 AWI = "AWI-" + "A" * 20
 NOW = datetime(2030, 1, 2, 3, 4, 5, 6000, timezone.utc)
 PURE = {"_email_one_line", "email_feedback_version", "email_feedback_items", "email_feedback_keyboard",
-        "_email_presentation", "render_email_card", "_json", "_queue", "email_brief", "queue_morning_brief", "save_assessment", "finish_page"}
+        "_email_presentation", "render_email_card", "_json", "_queue", "email_brief", "queue_morning_brief", "save_assessment", "finish_page", "_email_material", "_queue_email_item"}
 
 
 # Legacy display fixtures have no owner assertions; real projection joins are
@@ -26,7 +26,8 @@ PURE = {"_email_one_line", "email_feedback_version", "email_feedback_items", "em
 def setUpModule():
     global _projection_patch
     _projection_patch = patch.dict(sys.modules, {"modules.charlie.admin_work": types.SimpleNamespace(
-        project_email_owner_feedback=lambda cursor, binding, ids: {})})
+        project_email_owner_feedback=lambda cursor, binding, ids: {}, _email_ids=lambda ids:sorted(ids),
+        email_assessment_baseline=lambda *a,**k:None)})
     _projection_patch.start()
 
 
@@ -44,10 +45,11 @@ def stable_id(prefix, *parts):
 
 def load(name, selected, extra=None):
     tree = ast.parse((ROOT / "modules" / "charlie" / name).read_bytes())
-    nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in selected]
-    assert {n.name for n in nodes} == selected
+    nodes = [n for n in tree.body if (isinstance(n,ast.FunctionDef) and n.name in selected)
+             or (isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id.startswith("EMAIL_") for t in n.targets))]
+    assert {n.name for n in nodes if isinstance(n,ast.FunctionDef)} == selected
     ns = dict(hashlib=hashlib, json=json, re=re, datetime=datetime, timezone=timezone,
-              MAILBOX=MAILBOX, GmailError=GmailError, stable_id=stable_id)
+              MAILBOX=MAILBOX, SCOPE="https://www.googleapis.com/auth/gmail.readonly", GmailError=GmailError, stable_id=stable_id)
     ns.update(extra or {})
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(ROOT / "modules" / "charlie" / name), "exec"), ns)
     return ns
@@ -74,6 +76,10 @@ class Cursor:
             self.value = ("pending", "old", None)
         elif "select thread_id from public.charlie_conversation_threads" in sql:
             self.value = ("CONVERSATION",)
+        elif "insert into public.charlie_conversation_messages" in sql:
+            self.value = ("SOURCE-NEW",)
+        elif "select s.thread_id,s.source_sha256,s.assessment" in sql:
+            self.value = ("T",SHA,self.assessment,*self.current_work,"title", "next",None,str(NOW.timestamp()))
         elif "returning execution_id" in sql:
             self.value = ("TOOL-NEW",)
         elif "select status,updated_at,worker_run_id" in sql:
@@ -228,25 +234,23 @@ class PresentationTests(unittest.TestCase):
         self.assertEqual(brief["email_items"], []); self.assertIsNone(brief["reply_markup"])
         self.assertIn("EMAIL 2", brief["summary"])
 
-    def test_queue_morning_passes_exact_descriptors_and_reconnect_defaults_stay_plain(self):
-        cursor = Cursor(); self.ns["transaction"] = transaction(cursor)
-        items = [descriptor(self.ns)]
-        self.ns["queue_morning_brief"]("OWNER", "2030-01-02", "EMAIL body", email_items=items)
-        params = cursor.calls[-1][1]
-        self.assertEqual(json.loads(params[4]), items)
-        self.assertEqual(json.loads(params[5]), self.ns["email_feedback_keyboard"](items))
-        self.ns["_queue"](cursor, "OWNER", "HEALTH", "Consent link: https://owner/connect", "private_email_admin")
-        params = cursor.calls[-1][1]
-        self.assertIn("https://owner/connect", params[3]); self.assertEqual(json.loads(params[4]), [])
-        self.assertIsNone(json.loads(params[5]))
+    def test_queue_morning_rejects_caller_cards_without_fresh_canonical_state(self):
+        cursor=Cursor();self.ns["transaction"]=transaction(cursor)
+        self.ns["_email_connection_state"]=lambda *a,**k:{"current":False}
+        items=[descriptor(self.ns)]
+        result=self.ns["queue_morning_brief"]("OWNER","2030-01-02","caller text",email_items=items)
+        self.assertEqual(result["queued"],0);self.assertEqual(cursor.calls,[])
+        self.ns["_queue"](cursor,"OWNER","HEALTH","Consent link: https://owner/connect","private_email_admin")
+        params=cursor.calls[-1][1]
+        self.assertEqual(json.loads(params[4]),[]);self.assertIsNone(json.loads(params[5]))
 
     def test_urgent_uses_actual_latest_headers_and_postretain_version_preserves_packet(self):
         cursor = Cursor(); self.ns["transaction"] = transaction(cursor)
         leases = []; self.ns["_require_lease"] = lambda *a: leases.append(a[1:])
         snapshot = {"mailbox": MAILBOX, "thread_id": "T", "latest_message_id": "m2", "source_sha256": SHA,
                     "gmail_url": "https://mail.google.com/private", "messages": [
-                        {"message_id": "m1", "from": "Earlier", "subject": "Earlier", "internal_date": 1},
-                        {"message_id": "m2", "from": "Actual\nSender", "subject": "Actual subject", "internal_date": 2}]}
+                        {"message_id": "m1", "from": "Earlier", "subject": "Earlier", "internal_date": 1,"outbound":False},
+                        {"message_id": "m2", "from": "Actual\nSender", "subject": "Actual subject", "internal_date": 2,"outbound":False}]}
         assessment = {"disposition": "action_needed", "title": "MODEL TITLE", "summary": "Retained summary",
                       "next_action": "Review quote", "urgent": True, "due_at": None,
                       "evidence_message_ids": ["m2"], "confidence": .99}
@@ -261,6 +265,9 @@ class PresentationTests(unittest.TestCase):
         admin = types.ModuleType("modules.charlie.admin_work")
         def retain(c, *args): c.retained = True
         admin.retain_email_assessment = retain
+        admin.email_assessment_baseline=lambda *a,**k:None
+        admin._email_ids=lambda ids:sorted(ids)
+        admin.project_email_owner_feedback=lambda *a,**k:{}
         modules = {"modules": types.ModuleType("modules"), "modules.agents": types.ModuleType("modules.agents"),
                    "modules.charlie": types.ModuleType("modules.charlie"), "modules.agents.charlie_admin": agent,
                    "modules.charlie.email_sync": sync, "modules.charlie.admin_work": admin}
@@ -276,16 +283,18 @@ class PresentationTests(unittest.TestCase):
 
 
 class DeliveryTests(unittest.TestCase):
-    def fixture(self, payload, active=True):
+    def fixture(self, payload, active=True, ready=True):
         ns = load("email_store.py", PURE)
         state = types.SimpleNamespace(sent=[], completed=[], claims=[])
         store = types.SimpleNamespace(owner_binding_active=lambda *a: active,
-            email_feedback_items=ns["email_feedback_items"], email_feedback_keyboard=ns["email_feedback_keyboard"])
+            email_feedback_items=ns["email_feedback_items"], email_feedback_keyboard=ns["email_feedback_keyboard"],
+            email_notification_ready=lambda *args:ready)
         executive = types.ModuleType("modules.charlie.executive_store")
         def claim(**kwargs):
-            state.claims.append(kwargs); return {"items": [{"outbox_id": "OUT", "payload": payload}]}, 200
+            state.claims.append(kwargs); return {"items": [{"outbox_id":"OUT","payload":payload,
+                "expected_attempt":1,"claim_id":"00000000-0000-4000-8000-000000000001"}]},200
         executive.claim_pending_outbox = claim
-        executive.complete_outbox = lambda *a, **kw: state.completed.append((a, kw))
+        executive.complete_outbox = lambda *a, **kw: (state.completed.append((a,kw)) or {"success":True},200)
         private = types.ModuleType("modules.charlie.private_runtime")
         def sender(chat, text, **kwargs):
             state.sent.append((chat, text, kwargs))
@@ -304,11 +313,11 @@ class DeliveryTests(unittest.TestCase):
         ns, state, modules, runtime, _ = self.fixture(payload)
         with patch.dict(sys.modules, modules): result = runtime["deliver_email_notifications"](environ={})
         self.assertEqual(state.sent[0][2]["reply_markup"], ns["email_feedback_keyboard"](items))
-        self.assertEqual(state.claims, [{"limit": 3, "event_types": ("private_email_admin", "private_email_brief")}])
+        self.assertEqual(state.claims, [{"limit":3,"event_types":("private_email_admin","private_email_brief"),"owner_chat_id":"22"}])
         self.assertTrue(result["items"][0]["provider_accepted"])
         self.assertEqual(state.completed[0][1]["delivery_receipt"], {"telegram_message_id": 9, "telegram_chat_id": "22", "telegram_date": 3})
 
-    def test_legacy_reconnect_sender_has_no_markup_keyword(self):
+    def test_current_health_sender_has_no_markup_keyword(self):
         payload = {"chat_id": "22", "binding_id": "OWNER", "private_text": "Open https://owner/connect"}
         _, state, modules, runtime, private = self.fixture(payload)
         def legacy(chat, text, *, environ):
@@ -322,14 +331,16 @@ class DeliveryTests(unittest.TestCase):
         _, state, modules, runtime, _ = self.fixture(payload)
         with patch.dict(sys.modules, modules): result = runtime["deliver_email_notifications"](environ={})
         self.assertEqual(state.sent, []); self.assertEqual(len(state.claims), 1)
-        self.assertTrue(state.completed[0][1]["uncertain"])
-        self.assertEqual(result["items"][0]["status"], "feedback_payload_denied")
+        self.assertFalse(state.completed[0][1]["uncertain"])
+        self.assertEqual(state.completed[0][1]["expected_attempt"],1)
+        self.assertEqual(result["items"][0]["status"],"email_source_not_current_held")
 
     def test_revoked_owner_still_refuses_before_sender(self):
         payload = {"chat_id": "22", "binding_id": "OWNER", "private_text": "EMAIL"}
         _, state, modules, runtime, _ = self.fixture(payload, active=False)
         with patch.dict(sys.modules, modules): result = runtime["deliver_email_notifications"](environ={})
-        self.assertEqual(state.sent, []); self.assertTrue(state.completed[0][1]["uncertain"])
+        self.assertEqual(state.sent, []); self.assertFalse(state.completed[0][1]["uncertain"])
+        self.assertEqual(state.completed[0][1]["expected_attempt"],1)
         self.assertEqual(result["items"][0]["status"], "owner_binding_denied")
 
 
@@ -423,7 +434,9 @@ class ProjectionTransitionTests(unittest.TestCase):
                 state.fetch = ("CONVERSATION",)
             elif "returning execution_id" in sql:
                 state.fetch = ("TOOL-NEW",)
-            elif "insert into public.charlie_conversation_messages" in sql or "insert into public.charlie_owner_intents" in sql:
+            elif "insert into public.charlie_conversation_messages" in sql:
+                state.fetch=None
+            elif "insert into public.charlie_owner_intents" in sql:
                 pass
             elif "update public.charlie_email_sources set latest_message_id" in sql:
                 state.row["status"] = "assessed"
@@ -444,6 +457,9 @@ class ProjectionTransitionTests(unittest.TestCase):
             state.work_status = "waiting_owner"; state.work_run = "RUN-NEW"
             state.next_action = packet["assessment"]["next_action"]
         admin.retain_email_assessment = retain
+        admin.email_assessment_baseline=lambda *a,**k:None
+        admin._email_ids=lambda ids:sorted(ids)
+        admin.project_email_owner_feedback=lambda *a,**k:{}
         modules.update({"modules.agents": types.ModuleType("modules.agents"),
                         "modules.agents.charlie_admin": agent, "modules.charlie.admin_work": admin})
         def brief():

@@ -36,16 +36,27 @@ def live_history_during_backfill(client, checkpoint):
     return page
 
 
-def read_page(client, checkpoint):
+def read_page(client, checkpoint, *, already_unavailable=()):
     """Advance ONLY after caller atomically retains every result and the next checkpoint.
 
-    A failed thread fetch holds this whole page. Retrying cannot advance past an
-    unseen source. Stable source/work identities make repeated pages harmless.
+    A thread GET returning 404 leaves that thread unavailable, never deleted.
+    Other fetch errors still block the page unless explicitly held for size or
+    encoding. Stable source/work identities make repeated pages harmless.
     """
     state = json.loads(json.dumps(checkpoint))
     if state.get("version") != 1 or state.get("phase") not in {"initial", "history"}:
         raise GmailError("gmail_checkpoint_invalid")
     initial = state["phase"] == "initial"
+    # Only a completed live page committed just before this initial scan can
+    # supply these IDs. Never carry the exclusion into the checkpoint.
+    if type(already_unavailable) not in (tuple, frozenset) or len(already_unavailable) > 5:
+        raise GmailError("gmail_checkpoint_invalid")
+    if already_unavailable:
+        from modules.charlie.gmail_client import _ID
+        if (not initial or state.get("live_page_token") or not state.get("last_live_completed_at")
+                or any(type(tid) is not str or not _ID.fullmatch(tid) for tid in already_unavailable)):
+            raise GmailError("gmail_checkpoint_invalid")
+        already_unavailable = frozenset(already_unavailable)
     if initial:
         index = state["query_index"]
         page = client.initial_page(state["queries"][index], state.get("page_token"))
@@ -67,11 +78,21 @@ def read_page(client, checkpoint):
         thread_id = message.get("threadId") or client.message_thread_id(message["id"])
         if thread_id not in seen:
             seen.add(thread_id)
+            if thread_id in already_unavailable:
+                continue  # Already held in the live page, even beyond this page's fetch limit.
             if len(threads) + len(held) >= 5:
                 deferred.append(thread_id)
                 continue
             try:
-                threads[thread_id] = extract_thread(client.thread(thread_id))
+                try:
+                    raw = client.thread(thread_id)
+                except GmailError as exc:
+                    if (exc.code in {"google_http_error", "google_response_failed"}
+                            and type(exc.status) is int and exc.status == 404):
+                        held.append({"thread_id": thread_id, "reason": "gmail_thread_unavailable"})
+                        continue
+                    raise
+                threads[thread_id] = extract_thread(raw)
             except GmailError as exc:
                 if exc.code not in {"gmail_large_thread_held", "gmail_large_or_empty_thread_held",
                                     "gmail_message_encoding_held", "google_response_too_large"}:
@@ -96,7 +117,8 @@ def read_page(client, checkpoint):
             state["last_completed_at"] = state["last_page_at"]
     return {"threads": list(threads.values()), "held": held, "deferred": deferred, "checkpoint": state,
             "coverage": {"phase": state["phase"], "page_complete": True,
-                "scope_complete": state["last_completed_at"] is not None and not state["page_token"] and not held and not deferred,
+                "scope_complete": (state["last_completed_at"] is not None and not state["page_token"]
+                                   and not held and not deferred and not already_unavailable),
                 "held_threads_this_page": len(held),
                 "remaining": "more_pages" if next_token else
                     "more_initial_queries" if state["phase"] == "initial" else "caught_up_to_history_checkpoint",
