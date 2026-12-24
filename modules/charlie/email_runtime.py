@@ -132,45 +132,55 @@ def reconcile_email(*, environ=None, http_open=None, db=None):
 
 
 def deliver_email_notifications(*, environ=None):
-    """Only this existing outbox's two email event types; unknown sends are not retried."""
+    """Canonical email-only claims; current source checked before each external send."""
     from modules.charlie.executive_store import claim_pending_outbox, complete_outbox
     from modules.charlie.private_runtime import send_private_telegram_message
     policy = private_policy(environ)
     if not policy["enabled"]:
-        return {"success": False, "status": "private_owner_unavailable"}
-    claimed, status = claim_pending_outbox(limit=3, event_types=("private_email_admin", "private_email_brief"))
-    if status >= 400:
+        return {"success":False,"status":"private_owner_unavailable"}
+    claimed,status=claim_pending_outbox(limit=3,event_types=("private_email_admin","private_email_brief"),
+                                      owner_chat_id=policy["owner_chat_id"])
+    if status>=400:
         return claimed
-    results = []
+    results=[]
     for item in claimed["items"]:
-        payload = item["payload"]
-        if (str(payload.get("chat_id")) != policy["owner_chat_id"]
-                or payload.get("binding_id") != configured_binding(environ)
-                or not store.owner_binding_active(payload.get("binding_id"), policy["owner_chat_id"])):
-            complete_outbox(item["outbox_id"], sent=False, uncertain=True, error="email_owner_binding_changed")
-            results.append({"outbox_id": item["outbox_id"], "status": "owner_binding_denied"})
+        payload=item["payload"]
+        if (type(item.get("expected_attempt")) is not int or not isinstance(item.get("claim_id"),str)
+                or item.get("expected_claim_id",item["claim_id"])!=item["claim_id"]):
+            results.append({"outbox_id":item["outbox_id"],"status":"email_claim_unbound_held"})
+            continue
+        fence={"expected_attempt":item["expected_attempt"],"expected_claim_id":item["claim_id"]}
+        if (str(payload.get("chat_id"))!=policy["owner_chat_id"]
+                or payload.get("binding_id")!=configured_binding(environ)
+                or not store.owner_binding_active(payload.get("binding_id"),policy["owner_chat_id"])):
+            complete_outbox(item["outbox_id"],sent=False,uncertain=False,error="email_owner_binding_changed",**fence)
+            results.append({"outbox_id":item["outbox_id"],"status":"owner_binding_denied"})
             continue
         try:
-            descriptors = store.email_feedback_items(payload.get("email_items"))
-            markup = store.email_feedback_keyboard(descriptors)
-        except ValueError:
-            complete_outbox(item["outbox_id"], sent=False, uncertain=True, error="email_feedback_payload_invalid")
-            results.append({"outbox_id": item["outbox_id"], "status": "feedback_payload_denied"})
+            descriptors=store.email_feedback_items(payload.get("email_items"))
+            markup=store.email_feedback_keyboard(descriptors)
+            ready=store.email_notification_ready(item,payload["binding_id"])
+        except Exception:
+            ready=False
+        if not ready:
+            complete_outbox(item["outbox_id"],sent=False,uncertain=False,
+                           error="email_current_source_or_claim_not_proven_no_send",**fence)
+            results.append({"outbox_id":item["outbox_id"],"status":"email_source_not_current_held"})
             continue
         if markup:
-            response, code = send_private_telegram_message(policy["owner_chat_id"], payload.get("private_text"),
-                reply_markup=markup, environ=environ)
+            response,code=send_private_telegram_message(policy["owner_chat_id"],payload.get("private_text"),
+                                                       reply_markup=markup,environ=environ)
         else:
-            response, code = send_private_telegram_message(policy["owner_chat_id"], payload.get("private_text"), environ=environ)
-        sent = (code < 400 and response.get("success") is True
-            and type(response.get("telegram_message_id")) is int
-            and str(response.get("telegram_chat_id")) == policy["owner_chat_id"])
-        complete_outbox(item["outbox_id"], sent=sent, uncertain=not sent,
+            response,code=send_private_telegram_message(policy["owner_chat_id"],payload.get("private_text"),environ=environ)
+        sent=(code<400 and response.get("success") is True and type(response.get("telegram_message_id")) is int
+              and str(response.get("telegram_chat_id"))==policy["owner_chat_id"])
+        completed,completion_status=complete_outbox(item["outbox_id"],sent=sent,uncertain=not sent,
             error="" if sent else "email_telegram_delivery_unknown_no_automatic_retry",
-            delivery_receipt={key: response.get(key) for key in
-                ("telegram_message_id", "telegram_chat_id", "telegram_date")} if sent else None)
-        results.append({"outbox_id": item["outbox_id"], "provider_accepted": sent})
-    return {"success": True, "status": "email_notifications_observed", "items": results}
+            delivery_receipt={key:response.get(key) for key in
+                ("telegram_message_id","telegram_chat_id","telegram_date")} if sent else None,**fence)
+        results.append({"outbox_id":item["outbox_id"],"provider_accepted":sent,
+                        "completion_confirmed":completion_status<400 and completed.get("success") is True})
+    return {"success":True,"status":"email_notifications_observed","items":results}
 
 
 def start_email_runtime():
@@ -193,12 +203,13 @@ def start_email_runtime():
             wait = Event()
             while True:
                 try:
-                    reconcile_email()
+                    cycle = reconcile_email()
                     parsed = urlsplit(oauth_config().redirect_uri)
                     store.queue_reconnect_notice(configured_binding(),
                         f"{parsed.scheme}://{parsed.netloc}/api/charlie/private/gmail/connect")
                     now = datetime.now(ZoneInfo("Africa/Johannesburg"))
-                    if now.hour >= 8:
+                    if (now.hour >= 8 and cycle.get("success") is True
+                            and cycle.get("status") == "email_cycle_retained"):
                         binding = configured_binding()
                         brief = store.email_brief(binding)
                         if brief.get("success"):

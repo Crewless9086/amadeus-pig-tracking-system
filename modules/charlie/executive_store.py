@@ -367,6 +367,12 @@ def claim_pending_outbox(limit=10, database_url=None, connect_factory=None, *, e
              or not (left(o.event_type,8)='private_' or o.payload_json ? 'private_text')
              or (b.binding_id is not null and o.recipient_key='owner' and o.payload_json->>'chat_id'=b.telegram_chat_id
                and (not o.payload_json ? 'binding_id' or o.payload_json->>'binding_id'=b.binding_id)))"""
+    if events is not None and any(e in {'private_email_admin','private_email_brief'} for e in events):
+        # Only the explicit existing email lane acquires the canonical source gate.
+        # A stale card stays unclaimed; uncertainty is never a known-not-sent retry.
+        from modules.charlie.email_store import EMAIL_OUTBOX_READY_SQL
+        source += " and (o.event_type not in ('private_email_admin','private_email_brief') or ("+EMAIL_OUTBOX_READY_SQL+"))"
+        retry_allowed=known_retry
     items,held=[],[]
     try:
         # Legacy context remains unchanged; only dedicated CEO contexts use the utility.

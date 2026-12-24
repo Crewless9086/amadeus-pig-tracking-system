@@ -588,6 +588,15 @@ def retain_email_assessment(cursor, binding_id, source_message_id, lease_id, sna
     assessment = packet["assessment"]
     work_id = stable_id("AWI", source_message_id)
     status = "waiting_external" if assessment["disposition"] == "waiting_external" else "waiting_owner"
+    cursor.execute("""select status,updated_at from public.charlie_admin_work_items
+        where binding_id=%s and work_item_id=%s for update""", (binding_id,work_id))
+    old_work = cursor.fetchone()
+    reopen = (_email_done_reopen_evidence(cursor,binding_id,source_message_id,snapshot,packet,
+                  current_done_version=old_work[1])
+              if old_work and len(old_work)==2 and old_work[0] == "done" else None)
+    evidence = {"source":packet["sources"],"assessment_only":True,"business_completed":False}
+    if reopen:
+        evidence["email_reopen"] = reopen
     cursor.execute("""insert into public.charlie_admin_work_items
         (work_item_id,binding_id,source_message_id,title,details,status,assigned_agent,next_action,due_at,worker_result,evidence,worker_run_id)
         select %(work)s,%(binding)s,m.message_id,%(title)s,%(details)s,%(status)s,'charlie-admin',
@@ -601,11 +610,14 @@ def retain_email_assessment(cursor, binding_id, source_message_id, lease_id, sna
           and m.metadata_json->>'thread_id'=%(thread)s and c.mailbox=%(mailbox)s and c.scope=%(scope)s
           and c.status='connected' and c.lease_id=%(lease)s and c.lease_until>clock_timestamp()
         on conflict(source_message_id) do update set
-            status=case when charlie_admin_work_items.status in ('done','cancelled')
+            status=case when charlie_admin_work_items.status='done' and %(reopen)s
+                then excluded.status when charlie_admin_work_items.status in ('done','cancelled')
                 then charlie_admin_work_items.status else excluded.status end,
             details=excluded.details,next_action=excluded.next_action,due_at=excluded.due_at,
             worker_result=excluded.worker_result,evidence=excluded.evidence,
-            worker_run_id=excluded.worker_run_id,updated_at=now()
+            worker_run_id=excluded.worker_run_id,
+            updated_at=case when charlie_admin_work_items.status='done' and not %(reopen)s
+                then charlie_admin_work_items.updated_at else now() end
         where charlie_admin_work_items.binding_id=excluded.binding_id
             and charlie_admin_work_items.assigned_agent='charlie-admin'
         returning work_item_id""", {"work": work_id, "binding": binding_id,
@@ -613,8 +625,7 @@ def retain_email_assessment(cursor, binding_id, source_message_id, lease_id, sna
             "thread": snapshot["thread_id"], "title": assessment["title"], "details": assessment["summary"],
             "status": status, "next": assessment["next_action"], "due": assessment["due_at"],
             "result": json.dumps(packet, ensure_ascii=False, allow_nan=False),
-            "evidence": json.dumps({"source": packet["sources"], "assessment_only": True,
-                                    "business_completed": False}, ensure_ascii=False, allow_nan=False),
+            "evidence": json.dumps(evidence, ensure_ascii=False, allow_nan=False), "reopen":bool(reopen),
             "run": packet["agent"]["run_id"]})
     if not cursor.fetchone():
         raise GmailError("gmail_work_source_or_lease_collision")
@@ -1140,3 +1151,137 @@ def record_email_feedback(binding_id, chat_id, telegram_message_id, *, work_item
         return {"success": False, "status": "email_feedback_outcome_unknown",
                 "reconciliation_required": True, "retry_permitted": False}, 503
     return result, 201 if created else 200
+
+
+def _email_ids(values):
+    if (not isinstance(values, list) or not values or len(values) > 1000
+            or any(not isinstance(v, str) or not 1 <= len(v) <= 256 for v in values)
+            or len(set(values)) != len(values)):
+        raise ValueError("email_material_message_ids_invalid")
+    return sorted(values)
+
+
+def email_assessment_baseline(cursor, binding_id, source_message_id, thread_id, *, before=None):
+    """Read immutable, producer-matched source history, never the mutable latest SHA."""
+    cursor.execute("""select e.execution_id,e.idempotency_key,e.intent_id,e.args_json,e.result_json,
+            e.completed_at,i.args_json,i.status
+        from public.charlie_tool_executions e
+        join public.charlie_owner_intents i on i.intent_id=e.intent_id
+        join public.charlie_conversation_messages m on m.message_id=%(source)s and m.role='tool'
+        join public.charlie_conversation_threads t on t.thread_id=m.thread_id
+            and t.thread_id=i.thread_id and t.binding_id=%(binding)s and t.status='active'
+        join public.charlie_owner_bindings b on b.binding_id=t.binding_id and b.status='active'
+        where i.intent_type='email_admin_reconcile' and i.status='executed'
+          and i.owner_message_id is null and i.args_json->>'source_message_id'=m.message_id
+          and i.args_json->>'standing_scope'='gmail_readonly_admin'
+          and m.metadata_json->>'source'='gmail' and m.metadata_json->>'mailbox'=%(mailbox)s
+          and m.metadata_json->>'thread_id'=%(thread)s
+          and e.tool_name='agent.charlie-admin.email_admin_readonly' and e.status='succeeded'
+          and e.completed_at is not null and (%(before)s::timestamptz is null or e.completed_at<=%(before)s)
+        order by e.completed_at desc,e.execution_id desc limit 2""",
+        {"source":source_message_id,"binding":binding_id,"mailbox":"charlnieuwendyk@gmail.com",
+         "thread":thread_id,"before":before})
+    rows = cursor.fetchall()
+    if (not rows or len(rows)>2 or any(len(row)!=8 for row in rows)
+            or (len(rows)==2 and rows[0][5]==rows[1][5])):
+        return None
+    row = rows[0]
+    if len(row) != 8:
+        return None
+    execution, key, intent, args, packet, completed, selected, status = row
+    if not isinstance(args, dict) or not isinstance(packet, dict) or not isinstance(selected, dict):
+        return None
+    source_sha = selected.get("source_sha256")
+    if (not isinstance(source_sha, str) or not re.fullmatch(r"[0-9a-f]{64}", source_sha)
+            or intent != stable_id("INT", source_message_id, source_sha)
+            or execution != stable_id("TOOL", intent, "email_admin") or key != execution
+            or status != "executed" or not hasattr(completed, "tzinfo") or completed.tzinfo is None
+            or (before is not None and completed>before)
+            or selected != {"standing_scope":"gmail_readonly_admin","source_message_id":source_message_id,
+                            "thread_id":thread_id,"source_sha256":source_sha}
+            or set(args) not in ({"mailbox","thread_id","message_ids"},
+                                 {"mailbox","thread_id","message_ids","email_material"})
+            or args.get("mailbox") != "charlnieuwendyk@gmail.com" or args.get("thread_id") != thread_id
+            or packet.get("success") is not True
+            or (packet.get("agent") or {}).get("agent_id") != "charlie-admin"
+            or (packet.get("agent") or {}).get("evidence_sufficient") is not True
+            or packet.get("sources") != [{"mailbox":"charlnieuwendyk@gmail.com",
+                                         "thread_id":thread_id,"sha256":source_sha}]):
+        return None
+    try:
+        ids = _email_ids(args["message_ids"])
+    except ValueError:
+        return None
+    assessment = packet.get("assessment") or {}
+    evidence = assessment.get("evidence_message_ids")
+    if (not isinstance(evidence, list) or not evidence or len(set(evidence)) != len(evidence)
+            or any(mid not in ids for mid in evidence)):
+        return None
+    return {"execution_id":execution,"completed_at":completed,"source_sha256":source_sha,
+            "message_ids":ids,"material":args.get("email_material"),"packet":packet}
+
+
+def _email_done_reopen_evidence(cursor, binding_id, source_message_id, snapshot, packet, *, current_done_version=None):
+    from datetime import datetime, timezone
+    # Only the exact already-locked done row can establish the current terminal epoch.
+    if not isinstance(current_done_version,datetime) or current_done_version.tzinfo is None:
+        return None
+    assessment = packet.get("assessment") or {}
+    if assessment.get("disposition") not in {"action_needed", "waiting_external"}:
+        return None
+    work_id = stable_id("AWI", source_message_id)
+    cursor.execute("""select e.execution_id,e.idempotency_key,e.intent_id,e.args_json,e.result_json,
+            e.completed_at,i.owner_message_id,i.args_json,i.status,i.risk_flags_json
+        from public.charlie_tool_executions e
+        join public.charlie_owner_intents i on i.intent_id=e.intent_id
+        join public.charlie_conversation_messages om on om.message_id=i.owner_message_id
+            and om.thread_id=i.thread_id and om.role='owner'
+        join public.charlie_conversation_messages sm on sm.message_id=%(source)s and sm.thread_id=i.thread_id
+            and sm.role='tool' and sm.metadata_json->>'source'='gmail'
+            and sm.metadata_json->>'mailbox'='charlnieuwendyk@gmail.com'
+            and sm.metadata_json->>'thread_id'=%(thread)s
+        join public.charlie_conversation_threads t on t.thread_id=i.thread_id
+            and t.binding_id=%(binding)s and t.status='active'
+        join public.charlie_owner_bindings b on b.binding_id=t.binding_id and b.status='active'
+        where i.intent_type='complete_admin_work_item' and i.status='planned'
+          and i.args_json->>'work_item_id'=%(work)s and i.risk_flags_json='[]'::jsonb
+          and e.tool_name='admin_work_complete' and e.status='succeeded' and e.completed_at is not null
+        order by e.completed_at desc,e.execution_id desc limit 2""",
+        {"source":source_message_id,"binding":binding_id,"thread":snapshot["thread_id"],"work":work_id})
+    rows = cursor.fetchall()
+    if (not rows or len(rows)>2 or any(len(row)!=10 for row in rows)
+            or (len(rows)==2 and rows[0][5]==rows[1][5])):
+        return None
+    execution,key,intent,args,result,finished,owner_message,selected,status,risks=rows[0]
+    expected_args={"work_item_id":work_id}
+    if (args != expected_args or selected != expected_args or status != "planned" or risks != []
+            or intent != stable_id("INTENT",owner_message,"complete_admin_work_item",json.dumps(selected,sort_keys=True))
+            or key != stable_id("TOOLKEY",intent,"admin_work_complete") or execution != stable_id("EXEC",key)
+            or not isinstance(result,dict) or result.get("success") is not True
+            or result.get("status") != "work_item_completed"):
+        return None
+    item=result.get("work_item") or {}
+    if (item.get("work_item_id")!=work_id or item.get("status")!="done"
+            or ("binding_id" in item and item["binding_id"]!=binding_id)):
+        return None
+    try:
+        closed=datetime.fromisoformat(item["updated_at"].replace("Z","+00:00"))
+        if (closed.tzinfo is None or finished.tzinfo is None or finished<closed
+                or closed!=current_done_version or closed.isoformat()!=item["updated_at"]):
+            return None
+        baseline=email_assessment_baseline(cursor,binding_id,source_message_id,snapshot["thread_id"],before=closed)
+        if baseline is None:
+            return None
+        evidence=set(assessment["evidence_message_ids"])
+        new=[m["message_id"] for m in snapshot["messages"] if m["message_id"] not in baseline["message_ids"]
+             and m.get("outbound") is False and m["message_id"] in evidence
+             and type(m.get("internal_date")) is int
+             and datetime.fromtimestamp(m["internal_date"]/1000,timezone.utc)>closed]
+    except (KeyError,TypeError,ValueError,OverflowError,AttributeError):
+        return None
+    if not new:
+        return None
+    return {"version":"email_done_reopen_evidence_v1","completion_execution_id":execution,
+            "closed_source_execution_id":baseline["execution_id"],"closed_source_sha256":baseline["source_sha256"],
+            "new_source_sha256":snapshot["source_sha256"],"new_message_ids":sorted(new),
+            "assessment_only":True,"business_completed":False}

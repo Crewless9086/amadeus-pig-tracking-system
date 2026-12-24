@@ -463,11 +463,16 @@ def save_assessment(binding_id, lease_id, snapshot, packet, **db):
         if not row:
             raise GmailError("gmail_owner_conversation_required")
         conversation_id = row[0]
+        from modules.charlie.admin_work import email_assessment_baseline
+        baseline=email_assessment_baseline(cursor,binding_id,source_id,snapshot["thread_id"])
         cursor.execute("""insert into public.charlie_conversation_messages
             (message_id,thread_id,role,content,metadata_json)
-            values (%s,%s,'tool',%s,%s::jsonb) on conflict(message_id) do nothing""",
+            values (%s,%s,'tool',%s,%s::jsonb) on conflict(message_id) do nothing returning message_id""",
             (source_id, conversation_id, "Gmail source: " + MAILBOX + "/" + snapshot["thread_id"],
              _json({"source": "gmail", "mailbox": MAILBOX, "thread_id": snapshot["thread_id"]})))
+        new_source=cursor.fetchone() is not None
+        material=_email_material(binding_id,work_id,snapshot,assessment,baseline,new_source=new_source)
+        retained_assessment["email_material"]=material
         cursor.execute("""insert into public.charlie_owner_intents
             (intent_id,thread_id,owner_message_id,intent_type,confidence,args_json,status,completed_at)
             values (%s,%s,null,'email_admin_reconcile',%s,%s::jsonb,'executed',now())
@@ -480,7 +485,8 @@ def save_assessment(binding_id, lease_id, snapshot, packet, **db):
             on conflict(idempotency_key) do nothing returning execution_id""",
             (execution_id, intent_id, execution_id,
              _json({"mailbox": MAILBOX, "thread_id": snapshot["thread_id"],
-                    "message_ids": [m["message_id"] for m in snapshot["messages"]]}), _json(packet)))
+                    "message_ids": [m["message_id"] for m in snapshot["messages"]],
+                    "email_material":material}), _json(packet)))
         new_evidence = cursor.fetchone() is not None
         needs_item = assessment["disposition"] != "informational" or previous[2] is not None
         if needs_item:
@@ -496,33 +502,34 @@ def save_assessment(binding_id, lease_id, snapshot, packet, **db):
              snapshot["source_sha256"], _json([m["message_id"] for m in snapshot["messages"]]),
               _json(retained_assessment), work_id if needs_item else None, binding_id, MAILBOX, snapshot["thread_id"]))
         if assessment["urgent"] and new_evidence:
-            cursor.execute("""select status,updated_at,worker_run_id from public.charlie_admin_work_items
-                where binding_id=%s and work_item_id=%s""", (binding_id, work_id))
-            current_work = cursor.fetchone()
-            if not current_work:
-                raise GmailError("gmail_feedback_work_missing")
-            descriptors = [{"work_item_id": work_id, "source_sha256": snapshot["source_sha256"],
-                "version": email_feedback_version(binding_id, work_id, snapshot["source_sha256"], *current_work)}]
-            card = {"sender": presentation["sender"] or "Sender not provided",
-                "subject": presentation["subject"] or "Subject not provided", "summary": assessment["summary"],
-                "next_action": assessment["next_action"], "due_at": assessment["due_at"]}
-            _queue(cursor, binding_id, stable_id("EMAILURGENT", intent_id), render_email_card(card),
-                "private_email_admin", email_items=descriptors)
+            _queue_email_item(cursor,binding_id,work_id)
         _require_lease(cursor, binding_id, lease_id)
     return {"status": "email_assessment_retained", "work_item_id": work_id if needs_item else None}
 
 
-def _queue(cursor, binding_id, key, text, event_type, *, email_items=None):
+def _queue(cursor, binding_id, key, text, event_type, *, email_items=None, notification=None):
     descriptors = email_feedback_items(email_items)
     markup = email_feedback_keyboard(descriptors)
     cursor.execute("""insert into public.charlie_notification_outbox
         (outbox_id,idempotency_key,channel,recipient_key,event_type,payload_json)
         select %s,%s,'telegram','owner',%s,
             jsonb_build_object('private_text',%s::text,'chat_id',telegram_chat_id,'binding_id',binding_id,
-                'email_items',%s::jsonb,'reply_markup',%s::jsonb)
+                'email_items',%s::jsonb,'reply_markup',%s::jsonb,'email_notification',%s::jsonb)
         from public.charlie_owner_bindings where binding_id=%s and status='active'
-        on conflict(idempotency_key) do nothing""", (key, key, event_type, str(text)[:3900],
-            _json(descriptors), _json(markup), binding_id))
+        on conflict(idempotency_key) do update set
+            payload_json=charlie_notification_outbox.payload_json || excluded.payload_json
+        where charlie_notification_outbox.payload_json#>>'{email_notification,version}'='email_notification_v1'
+          and charlie_notification_outbox.payload_json#>>'{email_notification,kind}'='action'
+          and charlie_notification_outbox.payload_json->>'binding_id'=excluded.payload_json->>'binding_id'
+          and (charlie_notification_outbox.status='pending' and charlie_notification_outbox.attempt_count=0
+            or (charlie_notification_outbox.status='failed'
+                and charlie_notification_outbox.payload_json#>'{delivery_outcome,known_not_sent}'='true'::jsonb
+                and charlie_notification_outbox.payload_json#>'{delivery_outcome,uncertain}'='false'::jsonb
+                and charlie_notification_outbox.payload_json#>>'{delivery_outcome,claim_id}'=
+                    charlie_notification_outbox.payload_json#>>'{delivery_claim,claim_id}'
+                and charlie_notification_outbox.payload_json#>'{delivery_outcome,attempt}'=
+                    to_jsonb(charlie_notification_outbox.attempt_count)))""",
+        (key,key,event_type,str(text)[:3900],_json(descriptors),_json(markup),_json(notification or {}),binding_id))
 
 
 def email_brief(binding_id, **db):
@@ -583,6 +590,18 @@ def email_brief(binding_id, **db):
         f"Threads assessed: {counts.get('assessed', 0)}; pending: {counts.get('pending', 0)}; held: {counts.get('held', 0)}.",
         "Coverage: " + _email_one_line((connection[5] or {}).get("remaining") or "initial scan not started", 180),
         f"Open work: {total}; assessed: {assessed_total} (showing {len(items)})."]
+    last_success=_email_one_line(connection[2].isoformat() if isinstance(connection[2],datetime)
+        else str(connection[2]) if connection[2] else "unknown",40)
+    stale=bool(connection[0]!='connected' or connection[4] or connection[2] is None
+        or connection[1] is None or connection[2]<connection[1])
+    lines.insert(1,"Retained data"+(" may be stale" if stale else "")+"; last successful refresh: "+
+        last_success+". This read does not refresh Gmail.")
+    if connection[4]:
+        lines.insert(2,"Connector issue: "+_email_one_line(connection[4],80))
+    material_proven=all(isinstance(row[7],dict) and
+        (row[7].get("email_material") or {}).get("version")=="email_material_v1" for row in item_rows)
+    if not material_proven:
+        lines.append("Automatic repeats are held when new-message provenance is incomplete; retained work stays open.")
     for number, item in enumerate(items, 1):
         lines.append(render_email_card(item, compact=True).replace("EMAIL\n", f"EMAIL {number}\n", 1))
     if assessed_total > len(items):
@@ -591,12 +610,11 @@ def email_brief(binding_id, **db):
         lines.append(f"{unassessed_total} retained email {'item awaits' if unassessed_total == 1 else 'items await'} an updated assessment.")
     if delivery_held:
         lines.append(f"Delivery uncertain/held: {delivery_held}; no automatic resend of uncertain messages.")
-    if connection[4]:
-        lines.append("Connector issue: " + _email_one_line(connection[4], 80))
     text = "\n\n".join(lines)
     if len(text) > 3900:
         raise ValueError("email_digest_budget_exceeded")
     return {"success": True, "status": "email_admin_brief_ready", "summary": text,
+        "retained_data":True,"freshness_claimed":False,
         "mailbox": MAILBOX, "source_counts": counts, "items": items, "open_total": total,
         "owner_feedback": [item["owner_feedback"] for item in items if "owner_feedback" in item],
         "assessed_open_total": assessed_total, "unassessed_open_total": unassessed_total, "delivery_held": delivery_held,
@@ -607,25 +625,206 @@ def email_brief(binding_id, **db):
 
 
 def queue_morning_brief(binding_id, day, text, *, email_items=None, **db):
+    """Caller text is not freshness. Queue only canonical unseen material, atomically."""
     with transaction(**db) as cursor:
-        _queue(cursor, binding_id, stable_id("EMAILBRIEF", binding_id, str(day)), text, "private_email_brief", email_items=email_items)
+        state=_email_connection_state(cursor,binding_id,lock=True)
+        if not state or not state['current']:
+            return {"queued":0,"status":"email_scheduled_source_not_current"}
+        cursor.execute("""select w.work_item_id from public.charlie_email_sources s
+            join public.charlie_admin_work_items w on w.work_item_id=s.work_item_id and w.binding_id=s.binding_id
+            join public.charlie_conversation_messages sm on sm.message_id=w.source_message_id and sm.role='tool'
+              and sm.metadata_json->>'source'='gmail' and sm.metadata_json->>'mailbox'=s.mailbox
+              and sm.metadata_json->>'thread_id'=s.thread_id
+            join public.charlie_conversation_threads st on st.thread_id=sm.thread_id
+              and st.binding_id=s.binding_id and st.status='active'
+            where s.binding_id=%s and s.mailbox=%s and s.status='assessed'
+              and w.assigned_agent='charlie-admin' and w.status in ('open','waiting_owner','waiting_external','in_progress')
+              and s.assessment#>'{email_material,eligible}'='true'::jsonb
+              and s.assessment#>>'{email_material,version}'='email_material_v1'
+              and not ("""+EMAIL_IRRELEVANT_SQL+""")
+              and not exists(select 1 from public.charlie_notification_outbox o
+                where o.idempotency_key=s.assessment#>>'{email_material,key}'
+                  and (o.status not in ('pending','failed')
+                    or (o.status='pending' and o.attempt_count<>0)
+                    or (o.status='failed' and not coalesce(
+                      o.payload_json#>'{delivery_outcome,known_not_sent}'='true'::jsonb
+                      and o.payload_json#>'{delivery_outcome,uncertain}'='false'::jsonb
+                      and o.payload_json#>>'{delivery_outcome,claim_id}'=o.payload_json#>>'{delivery_claim,claim_id}'
+                      and o.payload_json#>'{delivery_outcome,attempt}'=to_jsonb(o.attempt_count),false))
+                    or (o.payload_json#>>'{email_items,0,source_sha256}'=s.source_sha256
+                      and o.payload_json#>>'{email_notification,work_epoch}'=extract(epoch from w.updated_at)::text)))
+            order by w.due_at nulls last,w.updated_at,w.work_item_id limit 5""",(binding_id,MAILBOX))
+        ids=[r[0] for r in cursor.fetchall()]
+        queued=sum(bool(_queue_email_item(cursor,binding_id,work)) for work in ids)
+    return {"queued":queued,"status":"canonical_new_email_material_observed"}
 
 
 def queue_reconnect_notice(binding_id, link, **db):
+    """One honest generic/reconnect notice in the existing rail per success epoch."""
     with transaction(**db) as cursor:
-        cursor.execute("""select refresh_ciphertext from app_private.charlie_gmail_connections
-            where binding_id=%s and status='reconnect_required' for share""", (binding_id,))
-        row = cursor.fetchone()
-        if row:
-            ciphertext_digest = hashlib.sha256(row[0].encode()).hexdigest()
-            _queue(cursor, binding_id, stable_id("EMAILHEALTH", binding_id, ciphertext_digest),
-                "CHARLIE Gmail connection needs renewed Google consent. Mailbox changes remain disabled. "
-                "Open this owner-authenticated link; Google returns directly to CHARLIE, with no URL or token to paste:\n" + link,
-                "private_email_admin")
+        state=_email_connection_state(cursor,binding_id,lock=True)
+        if not state or not state['incident']:
+            return
+        key=stable_id('EMAILHEALTH',binding_id,state['success_epoch'])
+        last=state['last_completed_at']
+        text=('CHARLIE Gmail refresh is not current. Last successful refresh: '+
+              (last.isoformat() if last is not None else 'unknown')+'. '
+              'Retained email work may be stale; no current action list is being sent. '
+              'Mailbox changes remain disabled.')
+        if state['error']:
+            text+=' Connector issue: '+_email_one_line(state['error'],80)+'.'
+        if state['status']=='reconnect_required':
+            text+=' Renew Google consent using this owner-authenticated link:\n'+str(link)
+        _queue(cursor,binding_id,key,text,'private_email_admin',notification={
+            'version':'email_notification_v1','kind':'health','key':key,'success_epoch':state['success_epoch']})
 
 
 def owner_binding_active(binding_id, chat_id, **db):
     with transaction(read_only=True, **db) as cursor:
         cursor.execute("""select exists(select 1 from public.charlie_owner_bindings
             where binding_id=%s and telegram_chat_id=%s and status='active')""", (binding_id, str(chat_id)))
+        return cursor.fetchone()[0] is True
+
+
+EMAIL_FRESH_SQL = """(c.status='connected' and c.last_completed_at is not null
+    and c.last_started_at is not null and c.last_completed_at>=c.last_started_at
+    and c.last_error_code='' and c.lease_id is null and c.lease_until is null
+    and c.next_cycle_at>clock_timestamp())"""
+EMAIL_INCIDENT_EPOCH_SQL = "coalesce(extract(epoch from c.last_completed_at)::text,'never:'||extract(epoch from c.created_at)::text)"
+EMAIL_HEALTH_SQL = "(c.status='reconnect_required' or c.last_error_code<>'' or (c.lease_id is null and not " + EMAIL_FRESH_SQL + "))"
+EMAIL_IRRELEVANT_SQL = """exists(select 1 from public.charlie_owner_intents f
+    join public.charlie_conversation_messages om on om.message_id=f.owner_message_id and om.thread_id=f.thread_id and om.role='owner'
+    join public.charlie_conversation_threads ft on ft.thread_id=f.thread_id and ft.binding_id=s.binding_id and ft.status='active'
+    where f.intent_type='email_owner_feedback_v1' and f.status='executed' and f.confidence=1
+      and f.risk_flags_json='[]'::jsonb and f.args_json->>'work_item_id'=w.work_item_id
+      and f.args_json->>'kind'='irrelevant' and (f.args_json->>'source_sha256'=s.source_sha256
+        or exists(select 1 from public.charlie_tool_executions fe
+          join public.charlie_owner_intents fi on fi.intent_id=fe.intent_id and fi.thread_id=f.thread_id
+          where fi.intent_type='email_admin_reconcile' and fi.status='executed'
+            and fi.args_json->>'source_sha256'=f.args_json->>'source_sha256'
+            and fi.args_json->>'source_message_id'=w.source_message_id
+            and fe.tool_name='agent.charlie-admin.email_admin_readonly' and fe.status='succeeded'
+            and fe.args_json#>>'{email_material,key}'=s.assessment#>>'{email_material,key}')
+        or s.assessment#>'{email_material,new_inbound_ids}'='[]'::jsonb))"""
+EMAIL_OUTBOX_READY_SQL = """exists(select 1 from app_private.charlie_gmail_connections c
+    join public.charlie_owner_bindings b on b.binding_id=c.binding_id and b.status='active'
+    where c.binding_id=o.payload_json->>'binding_id' and b.telegram_chat_id=o.payload_json->>'chat_id'
+      and c.mailbox='charlnieuwendyk@gmail.com' and c.scope='https://www.googleapis.com/auth/gmail.readonly'
+      and o.payload_json#>>'{email_notification,version}'='email_notification_v1'
+      and o.payload_json#>>'{email_notification,key}'=o.idempotency_key
+      and ((o.payload_json#>>'{email_notification,kind}'='health' and """ + EMAIL_HEALTH_SQL + """
+            and o.payload_json#>>'{email_notification,success_epoch}'=""" + EMAIL_INCIDENT_EPOCH_SQL + """)
+        or (o.payload_json#>>'{email_notification,kind}'='action' and """ + EMAIL_FRESH_SQL + """
+            and exists(select 1 from public.charlie_email_sources s
+              join public.charlie_admin_work_items w on w.work_item_id=s.work_item_id and w.binding_id=s.binding_id
+              join public.charlie_conversation_messages sm on sm.message_id=w.source_message_id and sm.role='tool'
+                and sm.metadata_json->>'source'='gmail' and sm.metadata_json->>'mailbox'=s.mailbox
+                and sm.metadata_json->>'thread_id'=s.thread_id
+              join public.charlie_conversation_threads st on st.thread_id=sm.thread_id
+                and st.binding_id=s.binding_id and st.status='active'
+              where s.binding_id=c.binding_id and s.mailbox=c.mailbox and s.status='assessed'
+                and w.assigned_agent='charlie-admin' and w.status in ('open','waiting_owner','waiting_external','in_progress')
+                and s.source_sha256=o.payload_json#>>'{email_items,0,source_sha256}'
+                and w.work_item_id=o.payload_json#>>'{email_items,0,work_item_id}'
+                and case when jsonb_typeof(o.payload_json->'email_items')='array'
+                    then jsonb_array_length(o.payload_json->'email_items') else 0 end=1
+                and s.assessment#>>'{email_material,version}'='email_material_v1'
+                and s.assessment#>'{email_material,eligible}'='true'::jsonb
+                and s.assessment#>>'{email_material,key}'=o.idempotency_key
+                and s.assessment->>'disposition' in ('action_needed','waiting_external')
+                and extract(epoch from w.updated_at)::text=o.payload_json#>>'{email_notification,work_epoch}'
+                and w.status=o.payload_json#>>'{email_notification,work_status}'
+                and coalesce(w.worker_run_id,'')=o.payload_json#>>'{email_notification,worker_run_id}'
+                and not (""" + EMAIL_IRRELEVANT_SQL + ")))))"
+
+
+def _email_connection_state(cursor, binding_id, *, lock=False):
+    cursor.execute("""select c.status,c.last_started_at,c.last_completed_at,c.next_cycle_at,c.last_error_code,
+        c.lease_id,c.lease_until,c.created_at,clock_timestamp(),"""+EMAIL_INCIDENT_EPOCH_SQL+"""
+        from app_private.charlie_gmail_connections c
+        join public.charlie_owner_bindings b on b.binding_id=c.binding_id and b.status='active'
+        where c.binding_id=%s and c.mailbox=%s and c.scope=%s"""+
+        (" for update of c for share of b" if lock else ""), (binding_id,MAILBOX,SCOPE))
+    row=cursor.fetchone()
+    if not row:
+        return None
+    status,started,completed,due,error,lease,until,created,now,epoch=row
+    current=bool(status=='connected' and started is not None and completed is not None
+        and completed>=started and not error and lease is None and until is None and due>now)
+    incident=bool(status=='reconnect_required' or error or (lease is None and not current))
+    return {"current":current,"incident":incident,"status":status,"last_completed_at":completed,
+            "error":str(error or ''),"success_epoch":epoch}
+
+
+def _email_material(binding_id, work_id, snapshot, assessment, baseline, *, new_source=False):
+    """Trusted snapshot membership, not labels, wording, age, SHA or owner notes."""
+    from modules.charlie.admin_work import _email_ids
+    ids=_email_ids([m['message_id'] for m in snapshot['messages']])
+    inbound=sorted(m['message_id'] for m in snapshot['messages'] if m.get('outbound') is False)
+    previous=set(baseline['message_ids']) if baseline else set()
+    evidence=set(assessment['evidence_message_ids'])
+    added=sorted(mid for mid in inbound if mid not in previous and mid in evidence)
+    prior=baseline.get('material') if baseline else None
+    if isinstance(prior,dict) and prior.get('version')=='email_material_v1' and not added:
+        key=prior.get('key')
+    else:
+        key=stable_id('EMAILMATERIAL',binding_id,MAILBOX,snapshot['thread_id'],work_id,
+                      json.dumps(inbound,separators=(',',':'),ensure_ascii=True))
+    if not isinstance(key,str) or not re.fullmatch(r'EMAILMATERIAL-[0-9A-F]{20}',key):
+        raise ValueError('email_material_key_invalid')
+    eligible=bool(assessment['disposition'] in {'action_needed','waiting_external'} and inbound
+        and ((baseline is not None and (added or (isinstance(prior,dict) and prior.get('eligible') is True)))
+             or (new_source and added)))
+    return {'version':'email_material_v1','key':key,'message_ids':ids,'inbound_ids':inbound,
+            'new_inbound_ids':added,'eligible':eligible}
+
+
+def _queue_email_item(cursor, binding_id, work_id):
+    cursor.execute("""select s.thread_id,s.source_sha256,s.assessment,w.status,w.updated_at,w.worker_run_id,
+        w.title,w.next_action,w.due_at,extract(epoch from w.updated_at)::text
+        from public.charlie_email_sources s join public.charlie_admin_work_items w
+          on w.work_item_id=s.work_item_id and w.binding_id=s.binding_id
+        join public.charlie_conversation_messages sm on sm.message_id=w.source_message_id and sm.role='tool'
+          and sm.metadata_json->>'source'='gmail' and sm.metadata_json->>'mailbox'=s.mailbox
+          and sm.metadata_json->>'thread_id'=s.thread_id
+        join public.charlie_conversation_threads st on st.thread_id=sm.thread_id
+          and st.binding_id=s.binding_id and st.status='active'
+        where s.binding_id=%s and w.work_item_id=%s and s.mailbox=%s and s.status='assessed'
+          and w.assigned_agent='charlie-admin' and w.status in ('open','waiting_owner','waiting_external','in_progress')
+          and not ("""+EMAIL_IRRELEVANT_SQL+")",(binding_id,work_id,MAILBOX))
+    row=cursor.fetchone()
+    if not row:
+        return False
+    thread,source,assessment,status,updated,run,title,next_action,due,epoch=row
+    material=(assessment or {}).get('email_material') or {}
+    if (material.get('version')!='email_material_v1' or material.get('eligible') is not True
+            or not re.fullmatch(r'EMAILMATERIAL-[0-9A-F]{20}',str(material.get('key') or ''))
+            or assessment.get('disposition') not in {'action_needed','waiting_external'}):
+        return False
+    descriptor={'work_item_id':work_id,'source_sha256':source,
+        'version':email_feedback_version(binding_id,work_id,source,status,updated,run)}
+    presentation=assessment.get('presentation') or {}
+    card={'sender':presentation.get('sender'),'subject':presentation.get('subject'),
+          'summary':assessment.get('summary'),'next_action':next_action,'due_at':str(due) if due else None}
+    from modules.charlie.admin_work import project_email_owner_feedback
+    feedback=project_email_owner_feedback(cursor,binding_id,[work_id])
+    if work_id in feedback and feedback[work_id]['source_sha256']==source:
+        card['owner_feedback']=feedback[work_id]
+    _queue(cursor,binding_id,material['key'],render_email_card(card,compact=True),'private_email_brief',email_items=[descriptor],
+        notification={'version':'email_notification_v1','kind':'action','key':material['key'],
+                      'work_epoch':epoch,'work_status':status,'worker_run_id':run or ''})
+    return True
+
+
+def email_notification_ready(item, binding_id, **db):
+    """Current exact claim + source/work state before the external send; no lock spans HTTP."""
+    if (not isinstance(item,dict) or type(item.get('expected_attempt')) is not int
+            or not isinstance(item.get('claim_id'),str) or not isinstance(item.get('payload'),dict)
+            or item['payload'].get('binding_id')!=binding_id):
+        return False
+    with transaction(read_only=True,**db) as cursor:
+        cursor.execute("""select exists(select 1 from public.charlie_notification_outbox o
+            where o.outbox_id=%s and o.status='sending' and o.attempt_count=%s
+              and o.payload_json#>>'{delivery_claim,claim_id}'=%s and o.payload_json=%s::jsonb
+              and """+EMAIL_OUTBOX_READY_SQL+")",(item['outbox_id'],item['expected_attempt'],item['claim_id'],_json(item['payload'])))
         return cursor.fetchone()[0] is True

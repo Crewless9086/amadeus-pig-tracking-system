@@ -341,3 +341,147 @@ def test_thread_404_page_custody_rollback_and_same_source_recovery(setup):
         current = sources(db)["t1"]
         assert current["status"] == "assessed" and current["hold_reason"] == ""
         assert current["source_sha256"] == known["source_sha256"] and history(db) == evidence
+
+
+
+def _record_real_owner_completion(work_id, serial):
+    """Actual ordinary planned-intent + succeeded tool producer, not guessed JSON."""
+    from modules.charlie import admin_work,private_store
+    owner_message='SYNTHETIC-COMPLETION-'+str(serial)
+    import psycopg
+    with psycopg.connect(URL) as db:
+        db.execute("insert into public.charlie_conversation_messages(message_id,thread_id,role,content) values (%s,'THREAD','owner','complete the exact synthetic item')",(owner_message,))
+    result,code=admin_work.complete_work_item('OWNER',work_id,database_url=URL)
+    assert code==200 and result['status']=='work_item_completed' and 'binding_id' not in result['work_item']
+    intent,_=private_store.record_intent('THREAD',owner_message,{'type':'complete_admin_work_item','confidence':1,
+        'args':{'work_item_id':work_id},'risk_flags':[]},database_url=URL)
+    execution,_=private_store.record_tool_execution(intent['intent_id'],'admin_work_complete','owner_explicit',
+        {'work_item_id':work_id},result,database_url=URL)
+    return result,execution['execution_id']
+
+
+def test_genuine_material_reopens_done_from_immutable_actual_completion_not_coalesced_column(setup):
+    import psycopg
+    from datetime import datetime,timezone
+    from modules.charlie.email_sync import message_fingerprint
+    source=snapshot()
+    claim=store.claim_cycle('OWNER',setup,database_url=URL);lease=claim['lease_id']
+    store.finish_page('OWNER',lease,page(source),database_url=URL)
+    saved=store.save_assessment('OWNER',lease,source,packet(source),database_url=URL)
+    store.finish_cycle('OWNER',lease,database_url=URL)
+    work=saved['work_item_id']
+    initial_completed=None
+    for serial in (1,2):
+        closed,execution=_record_real_owner_completion(work,serial)
+        closed_time=datetime.fromisoformat(closed['work_item']['updated_at'])
+        with psycopg.connect(URL) as db:
+            recorded=db.execute("select completed_at from public.charlie_admin_work_items where work_item_id=%s",(work,)).fetchone()[0]
+            if initial_completed is None:initial_completed=recorded
+            else:assert recorded==initial_completed  # Existing completed_at ABI remains byte-exact.
+            db.execute("update app_private.charlie_gmail_connections set next_cycle_at=now()-interval '1 second'")
+        new=copy.deepcopy(source)
+        new['messages'].append({**new['messages'][0],'message_id':'synthetic-new-inbound-'+str(serial),
+            'outbound':False,'internal_date':max(int(datetime.now(timezone.utc).timestamp()*1000),int(closed_time.timestamp()*1000)+1)})
+        new['latest_message_id']=new['messages'][-1]['message_id'];new['source_sha256']=message_fingerprint(new['messages'])
+        claim=store.claim_cycle('OWNER',setup,database_url=URL);lease=claim['lease_id']
+        store.finish_page('OWNER',lease,page(new),database_url=URL);store.save_assessment('OWNER',lease,new,packet(new),database_url=URL)
+        store.finish_cycle('OWNER',lease,database_url=URL)
+        with psycopg.connect(URL) as db:
+            status,evidence=db.execute("select status,evidence from public.charlie_admin_work_items where work_item_id=%s",(work,)).fetchone()
+            assert status=='waiting_owner' and evidence['email_reopen']['completion_execution_id']==execution
+            assert evidence['email_reopen']['business_completed'] is False
+        source=new
+
+
+def test_cancelled_or_unproved_done_never_reopens_from_age_note_or_same_membership(setup):
+    import psycopg
+    from modules.charlie.email_sync import message_fingerprint
+    claim=store.claim_cycle('OWNER',setup,database_url=URL);lease=claim['lease_id'];source=snapshot()
+    store.finish_page('OWNER',lease,page(source),database_url=URL);saved=store.save_assessment('OWNER',lease,source,packet(source),database_url=URL)
+    for terminal in ('done','cancelled'):
+        with psycopg.connect(URL) as db:
+            db.execute("update public.charlie_admin_work_items set status=%s,completion_note='synthetic owner assertion' where work_item_id=%s",(terminal,saved['work_item_id']))
+        changed=copy.deepcopy(source);changed['messages'][0]['labels']=['INBOX','UNREAD']
+        changed['messages'][0]['body']+=' Same message identity, older retained evidence.'
+        changed['source_sha256']=message_fingerprint(changed['messages'])
+        store.finish_page('OWNER',lease,page(changed),database_url=URL);store.save_assessment('OWNER',lease,changed,packet(changed),database_url=URL)
+        with psycopg.connect(URL) as db:
+            assert db.execute("select status from public.charlie_admin_work_items where work_item_id=%s",(saved['work_item_id'],)).fetchone()[0]==terminal
+        source=changed
+
+
+def test_current_canonical_irrelevance_blocks_automatic_notification_without_closing(setup):
+    import json
+    import psycopg
+    from modules.charlie.private_store import stable_id
+    claim=store.claim_cycle('OWNER',setup,database_url=URL);lease=claim['lease_id'];source=snapshot()
+    store.finish_page('OWNER',lease,page(source),database_url=URL);saved=store.save_assessment('OWNER',lease,source,packet(source),database_url=URL)
+    store.finish_cycle('OWNER',lease,database_url=URL)
+    work=saved['work_item_id'];owner_message='SYNTHETIC-IRRELEVANT'
+    with psycopg.connect(URL) as db:
+        status,updated,run=db.execute("select status,updated_at,worker_run_id from public.charlie_admin_work_items where work_item_id=%s",(work,)).fetchone()
+        version=store.email_feedback_version('OWNER',work,source['source_sha256'],status,updated,run)
+        db.execute("insert into public.charlie_conversation_messages(message_id,thread_id,role,content) values (%s,'THREAD','owner','synthetic not relevant')",(owner_message,))
+        args={'work_item_id':work,'source_sha256':source['source_sha256'],'version':version,'kind':'irrelevant','note':''}
+        # Exact executed feedback producer shape; no delivery or owner UI is implied.
+        db.execute("""insert into public.charlie_owner_intents(intent_id,thread_id,owner_message_id,intent_type,confidence,args_json,risk_flags_json,status,completed_at)
+            values (%s,'THREAD',%s,'email_owner_feedback_v1',1,%s::jsonb,'[]'::jsonb,'executed',now())""",
+            (stable_id('INT','email_feedback','OWNER',owner_message,work),owner_message,json.dumps(args)))
+    assert store.queue_morning_brief('OWNER','day','untrusted',database_url=URL)['queued']==0
+    brief=store.email_brief('OWNER',database_url=URL)
+    assert brief['open_total']==1 and brief['items'][0]['status']=='waiting_owner'
+
+
+
+def test_current_done_epoch_survives_held_reassessment_until_delayed_receipt2(setup):
+    import psycopg
+    from datetime import datetime,timezone
+    from modules.charlie import admin_work,private_store
+    from modules.charlie.email_sync import message_fingerprint
+    def retain(source):
+        with psycopg.connect(URL) as db:
+            db.execute("update app_private.charlie_gmail_connections set next_cycle_at=now()-interval '1 second'")
+        lease=store.claim_cycle('OWNER',setup,database_url=URL)['lease_id']
+        store.finish_page('OWNER',lease,page(source),database_url=URL)
+        saved=store.save_assessment('OWNER',lease,source,packet(source),database_url=URL)
+        store.finish_cycle('OWNER',lease,database_url=URL)
+        return saved
+    def inbound(previous,mid,after):
+        value=copy.deepcopy(previous)
+        value['messages'].append({**value['messages'][0],'message_id':mid,'outbound':False,
+            'internal_date':max(int(datetime.now(timezone.utc).timestamp()*1000),int(after.timestamp()*1000)+1)})
+        value['latest_message_id']=mid;value['source_sha256']=message_fingerprint(value['messages'])
+        return value
+    source0=snapshot();work=retain(source0)['work_item_id']
+    done1,receipt1=_record_real_owner_completion(work,'epoch-one')
+    closed1=datetime.fromisoformat(done1['work_item']['updated_at'])
+    source1=inbound(source0,'synthetic-after-close-one',closed1);retain(source1)
+    with psycopg.connect(URL) as db:
+        assert db.execute("select status from public.charlie_admin_work_items where work_item_id=%s",(work,)).fetchone()[0]=='waiting_owner'
+        db.execute("insert into public.charlie_conversation_messages(message_id,thread_id,role,content) values ('SYNTHETIC-CLOSE-TWO','THREAD','owner','complete exact synthetic item again')")
+    # Actual normal producer order. The second tool receipt is deliberately delayed.
+    args={'work_item_id':work}
+    intent2,_=private_store.record_intent('THREAD','SYNTHETIC-CLOSE-TWO',
+        {'type':'complete_admin_work_item','confidence':1,'args':args,'risk_flags':[]},database_url=URL)
+    done2,code=admin_work.complete_work_item('OWNER',work,database_url=URL)
+    assert code==200 and done2['status']=='work_item_completed'
+    closed2=datetime.fromisoformat(done2['work_item']['updated_at'])
+    old=copy.deepcopy(source1);old['messages'][0]['labels']=['INBOX','STARRED']
+    old['source_sha256']=message_fingerprint(old['messages']);retain(old)
+    with psycopg.connect(URL) as db:
+        status,version=db.execute("select status,updated_at from public.charlie_admin_work_items where work_item_id=%s",(work,)).fetchone()
+        assert status=='done' and version==closed2  # Holding does not erase receipt2's actual version.
+        assert db.execute("select count(*) from public.charlie_tool_executions where tool_name='admin_work_complete'").fetchone()[0]==1
+    receipt2,_=private_store.record_tool_execution(intent2['intent_id'],'admin_work_complete','owner_explicit',args,done2,database_url=URL)
+    source2=inbound(old,'synthetic-after-close-two',closed2);retain(source2)
+    with psycopg.connect(URL) as db:
+        status,version,evidence=db.execute("select status,updated_at,evidence from public.charlie_admin_work_items where work_item_id=%s",(work,)).fetchone()
+        assert status=='waiting_owner' and version>closed2
+        assert evidence['email_reopen']['completion_execution_id']==receipt2['execution_id']
+        assert evidence['email_reopen']['completion_execution_id']!=receipt1
+        before=(version,evidence)
+    # Same source replay is not another reopen or fabricated completion.
+    retain(source2)
+    with psycopg.connect(URL) as db:
+        assert db.execute("select updated_at,evidence from public.charlie_admin_work_items where work_item_id=%s",(work,)).fetchone()==before
+        assert db.execute("select count(*) from public.charlie_admin_work_items").fetchone()[0]==1
