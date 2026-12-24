@@ -417,7 +417,7 @@ def test_current_canonical_irrelevance_blocks_automatic_notification_without_clo
     claim=store.claim_cycle('OWNER',setup,database_url=URL);lease=claim['lease_id'];source=snapshot()
     store.finish_page('OWNER',lease,page(source),database_url=URL);saved=store.save_assessment('OWNER',lease,source,packet(source),database_url=URL)
     store.finish_cycle('OWNER',lease,database_url=URL)
-    work=saved['work_item_id'];owner_message='SYNTHETIC-IRRELEVANT'
+    work=saved['work_item_id'];owner_message=stable_id('MSG','THREAD','owner','synthetic-irrelevant','synthetic not relevant')
     with psycopg.connect(URL) as db:
         status,updated,run=db.execute("select status,updated_at,worker_run_id from public.charlie_admin_work_items where work_item_id=%s",(work,)).fetchone()
         version=store.email_feedback_version('OWNER',work,source['source_sha256'],status,updated,run)
