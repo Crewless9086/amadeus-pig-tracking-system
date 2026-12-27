@@ -494,8 +494,12 @@ def advance_borehole_execution(*, eligibility, store, transport, now=None, stop_
         current=_read_borehole(transport, routine_read=True)
         expected = _continuous_borehole_on if adopting else _continuous_borehole_off
         route_ready = command_mode and route_valid(current, device_id="1002851416", channel=1, now=_aware(clock()))
-        if not (route_ready or (expected(current, now=_aware(clock())) if continuous
-                else _scheduled_borehole_off(current,now=_aware(clock())))):
+        if command_mode and not adopting:
+            state_ready = route_ready and _command_borehole_off(current, now=_aware(clock()))
+        else:
+            state_ready = route_ready or (expected(current, now=_aware(clock())) if continuous
+                else _scheduled_borehole_off(current,now=_aware(clock())))
+        if not state_ready:
             return _borehole_result("borehole_current_on_unproven" if adopting else "borehole_current_off_unproven",success=False,
                 current_failure=current.get("current_failure", {}))
     if eligibility.get("contract_version") == "rootline_borehole_runtime_eligibility.v3":
@@ -625,10 +629,29 @@ def _finish_command_borehole(active, store, transport, *, now):
     from modules.telemetry.rootline_command_acceptance import command_confirmed as accepted, terminal
     prior = store("load_borehole_off_attempts", active["execution_id"]) or []
     off = next((row.get("outcome") for row in prior if accepted(row.get("outcome"), active, "OFF")), None)
+    def abort_startup():
+        # The existing store validates the actual immutable claim and OFF fence,
+        # then reads again under both locks. Earlier cached OFF cannot suffice.
+        result = store("record_borehole_aborted", {**active,
+            "reason": "restart_without_verified_start", "read_final_off": lambda: _read_borehole(transport)})
+        if isinstance(result, dict) and result.get("success") is True:
+            return _borehole_result("borehole_start_aborted", commands=0, success=False,
+                execution=result.get("execution"), writes_farm_data=result.get("created") is True,
+                objective_satisfied=False)
+        return None
+    failed_start = active.get("action") == "claim_borehole_before_on"
+    if off is None and failed_start:
+        aborted = abort_startup()
+        if aborted is not None:
+            return aborted
     commands = 0 if off else _stop_borehole(active, store, transport)
     if off is None:
         rows = store("load_borehole_off_attempts", active["execution_id"]) or []
         off = next((row.get("outcome") for row in rows if accepted(row.get("outcome"), active, "OFF")), None)
+    if off is None and failed_start and commands:
+        aborted = abort_startup()
+        if aborted is not None:
+            return {**aborted, "hardware_commands": commands}
     if off is None:
         store("contain_borehole", {**active, "shutdown_verified": False, "command_duty_closed": False})
         return _borehole_result("borehole_off_command_unknown", commands=commands, success=False,
@@ -762,6 +785,21 @@ def _time(value):
         parsed = datetime.fromisoformat(str(value or "").replace("Z", "+00:00"))
         return parsed.astimezone(timezone.utc) if parsed.tzinfo else None
     except (TypeError, ValueError): return None
+
+
+def _command_borehole_off(value, *, now):
+    """Use the exact normalized provider OFF, never route/HA echo as state."""
+    from modules.telemetry.rootline_ifttt_transport import output_evidence_from_snapshot
+    from modules.telemetry.rootline_command_acceptance import route_valid
+    if not isinstance(value, dict) or not route_valid(value, device_id="1002851416", channel=1, now=now):
+        return False
+    normalized = output_evidence_from_snapshot(value.get("command_route", value), device_id="1002851416", channel=1)
+    observed = _time(value.get("retrieved_at"))
+    return (normalized.get("authoritative") is True and normalized.get("state") == "OFF"
+        and value.get("authoritative") is True and value.get("state") == "OFF"
+        and value.get("device_id") == "1002851416" and type(value.get("channel")) is int and value["channel"] == 1
+        and all(value.get(key) == normalized.get(key) for key in ("evidence_id", "retrieved_at"))
+        and observed is not None and timedelta(0) <= now-observed <= timedelta(seconds=30))
 
 
 def _scheduled_borehole_state(value, *, now, state):

@@ -68,6 +68,45 @@ def output_evidence_from_snapshot(snapshot, *, device_id, channel):
                 "retrieved_at", "timers_enabled", "timers_only_turn_off",
                 "scenes_enabled", "interlock_enabled")},
             **deepcopy(rows[0])}
+    # Only the qualified authenticated provider observation may retire an old
+    # Borehole startup. Command-route checks and HA entity echoes are not OFF.
+    if device_id == "1002851416" and type(channel) is int and channel == 1 and matched:
+        observed = snapshot.get("controller_observation")
+        from modules.telemetry.rootline_command_acceptance import route_valid, digest, moment
+        if isinstance(observed, dict):
+            points = observed.get("channels")
+            point = points[0] if isinstance(points, list) and len(points) == 1 and isinstance(points[0], dict) else {}
+            checked, received, original = map(moment, (snapshot.get("route_checked_at"),
+                observed.get("api_received_at"), observed.get("retrieved_at")))
+            now = datetime.now(timezone.utc)
+            if (route_valid(snapshot, device_id=device_id, channel=channel, now=now)
+                    and observed.get("device_id") == device_id
+                    and observed.get("device_model") == snapshot.get("device_model") == "MINIR4"
+                    and type(observed.get("device_uiid")) is int and observed["device_uiid"] == 138
+                    and observed.get("ha_device_id") == snapshot.get("ha_device_id")
+                    and observed.get("observer_source_authentication") == "authenticated_ewelink_cloud"
+                    and isinstance(observed.get("observer_epoch"), str) and len(observed["observer_epoch"]) == 32
+                    and all(c in "0123456789abcdef" for c in observed["observer_epoch"])
+                    and observed.get("observer_qualified") is True
+                    and observed.get("current_outputs_authoritative") is True
+                    and observed.get("observation_fresh") is True
+                    and observed.get("freshness_clock_source") == "sonoff_original_observation"
+                    and type(observed.get("provider_control_calls")) is int and observed["provider_control_calls"] == 0
+                    and type(point.get("channel")) is int and point["channel"] == channel
+                    and point.get("entity_id") == rows[0].get("entity_id")
+                    and point.get("output_state") == "OFF" and point.get("observation_fresh") is True
+                    and point.get("observation_source") == "sonoff_cloud_query"
+                    and snapshot.get("reported_output_state") == "OFF"
+                    and snapshot.get("reported_state_source") == "authenticated_provider_query"
+                    and moment(snapshot.get("reported_state_changed_at")) == original
+                    and moment(snapshot.get("reported_state_updated_at")) == original
+                    and moment(point.get("observed_at")) == original
+                    and checked is not None and received == checked and original is not None
+                    and timedelta(0) <= received-original <= timedelta(seconds=60)
+                    and timedelta(0) <= now-received <= timedelta(seconds=60)
+                    and observed.get("response_digest") == digest({k:v for k,v in observed.items() if k != "response_digest"})):
+                result.update(authoritative=True, state="OFF", evidence_id=observed["response_digest"],
+                    retrieved_at=observed["retrieved_at"])
     return result
 
 
@@ -678,6 +717,13 @@ class RootlineIFTTTTransport:
                     or (deadline is not None and now >= deadline)
                     or str(self.environ.get(contract["authority_flag"]) or "").lower() != "true"):
                 raise ValueError("home_assistant_command_edge_expired")
+            if (device_id == "1002851416" and type(channel) is int and channel == 1
+                    and duty.get("operation") == "command_on"):
+                from modules.telemetry.rootline_borehole_commissioning import _command_borehole_off
+                proof = duty.get("claim_provider_evidence") or {}
+                if (proof.get("execution_id") != duty.get("execution_id")
+                        or not _command_borehole_off(proof, now=now)):
+                    raise ValueError("home_assistant_borehole_off_unproven")
             if continuous:
                 conditions = duty.get("condition_evidence") or {}
                 assessed = datetime.fromisoformat(str(conditions.get("assessed_at") or ""))

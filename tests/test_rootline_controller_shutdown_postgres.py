@@ -257,3 +257,315 @@ def test_reconnect_closes_owned_off_before_resuming_eligible_camp_and_next_tick_
     assert memory.active["execution_id"] == resumed_id
     assert [row[2] for row in transport.calls] == ["OFF", "ON"]
     assert any(row.get("action") == "record_on_outcome" and row.get("execution_id") == resumed_id for row in memory.rows)
+
+
+# Pure in-memory tests below invoke the actual locked dispatcher/abort, without
+# the PostgreSQL fixtures above. The isolated unittest runner selects this class.
+from copy import deepcopy
+from contextlib import contextmanager
+import unittest
+from unittest.mock import patch
+
+
+def offline_borehole_claim(now=None, energy=None, conditions=None):
+    from modules.telemetry import rootline_command_acceptance as ca
+    from modules.telemetry.rootline_borehole_commissioning import build_borehole_runtime_eligibility
+    from tests.test_rootline_command_mode import route, ENV
+    at=now or datetime.now(timezone.utc)-timedelta(minutes=10)
+    with ca.scope(ENV):
+        value=build_borehole_runtime_eligibility(need={"eligible":True},baseline={"current":True,
+            "stop_mode":"conditions","registry_generation":3,"baseline_sha256":"b"*64,
+            "maximum_routine_runtime_seconds":0,"native_fail_stop_seconds":0},
+            authority={"inside_standing_authority":True},provider={"command_route":route("1002851416",now=at)},
+            interlocks={},energy=energy or {"eligible":True},requested_seconds=None,now=at,
+            conditions=conditions or {"start_eligible":True,"event_id":"ROOTLINE-EXEC-"+"C"*32})
+    assert value["eligible"] and value["operation"]=="command_on",value
+    value.update(state="claimed",claimed_at=at.isoformat(),on_attempts=0,off_attempts=0,
+        primary_stop_deadline=None,native_fail_stop_deadline=None)
+    return store_module._stored_event_body("claim_borehole_before_on",value,
+        store_module._event_id("claim_borehole_before_on",value))
+
+
+class OfflineBoreholeLedger:
+    def __init__(self, rows):
+        self.rows=deepcopy(rows);self.locked=[];self.connections=0;self.closed=0
+        self.phase_hook=None;self.fail_terminal=False;self.events=[]
+    @contextmanager
+    def connect(self, **kwargs):
+        assert kwargs.get("read_only") is False
+        self.connections+=1
+        if self.phase_hook:self.phase_hook(self)
+        before=deepcopy(self.rows)
+        ledger=self
+        class Cursor:
+            answer=None
+            def __enter__(self):return self
+            def __exit__(self,*args):pass
+            def execute(self,sql,args=None):
+                ledger.events.append(("sql",sql.strip(),args))
+                if sql.strip()=="select pg_advisory_xact_lock(%s)":ledger.locked.append(args[0]);self.answer=None
+                elif "'record_borehole_eligibility'" in sql:self.answer=(deepcopy(ledger.eligibility),)
+                elif sql.strip().startswith("insert into public.sam_live_stock_conversation_review_events"):
+                    ledger.rows.append(json.loads(args[-1])["rootline_execution"]);self.rowcount=1;self.answer=None
+                elif sql.strip().startswith("select exists("):self.answer=(False,)
+                elif sql.strip()=="select clock_timestamp()":self.answer=(datetime.now(timezone.utc),)
+                elif sql.strip().startswith("select max(created_at)"):self.answer=(datetime.now(timezone.utc)-timedelta(minutes=6),)
+                else:raise AssertionError("unexpected fake SQL")
+            def fetchone(self):return self.answer
+        class Connection:
+            def cursor(self):return Cursor()
+        try:yield Connection()
+        except BaseException:
+            self.rows=before
+            raise
+        finally:self.locked=[];self.closed+=1
+    def read_rows(self,cursor,identity):
+        assert self.locked==[1874320911,1874320912]
+        return deepcopy([r for r in self.rows if r.get("execution_id")==identity])
+    def insert(self,cursor,action,body):
+        assert self.locked==[1874320911,1874320912]
+        if self.fail_terminal and action=="record_borehole_aborted":raise RuntimeError("synthetic terminal persistence loss")
+        event=store_module._event_id(action,body)
+        if any(r.get("event_id")==event for r in self.rows):return {"success":True,"created":False,"event_id":event}
+        self.rows.append(store_module._stored_event_body(action,deepcopy(body),event))
+        return {"success":True,"created":True,"event_id":event}
+    @contextmanager
+    def installed(self):
+        from modules.oom_sakkie import bounded_postgres_read as pg
+        with patch.object(pg,"connect_bounded_rootline_postgres",self.connect),patch.object(store_module,"_managed_edge_rows",self.read_rows),patch.object(store_module,"_insert_managed_event",self.insert):yield self
+    def seed_off(self,claim,attempt,outcome=None):
+        body={"execution_id":claim["execution_id"],"attempt":attempt}
+        action="claim_borehole_off_attempt"
+        self.rows.append(store_module._stored_event_body(action,body,store_module._event_id(action,body)))
+        if outcome is not None:
+            action="record_borehole_off_outcome";body={**body,"outcome":outcome}
+            self.rows.append(store_module._stored_event_body(action,body,store_module._event_id(action,body)))
+    def call(self,action,body):
+        from modules.telemetry.rootline_controller_shutdown import dispatch_owned_off
+        if action=="load_active_borehole":return store_module._active_borehole(deepcopy(self.rows))
+        if action=="load_borehole_off_attempts":return [deepcopy(r) for r in self.rows if r.get("execution_id")==body and r.get("action")=="record_borehole_off_outcome"]
+        if action=="dispatch_controller_off":return dispatch_owned_off(body)
+        if action=="record_borehole_aborted":return store_module._record_borehole_aborted(body)
+        if action=="record_borehole_completed":return store_module._guarded_managed_transition(action,body)
+        if action=="claim_borehole_before_on":
+            event=store_module._event_id(action,body)
+            if any(r.get("event_id")==event for r in self.rows):return {"success":True,"created":False,"status":"execution_replay"}
+            if store_module._active_borehole(self.rows):return {"success":True,"created":False,"status":"material_load_active"}
+            self.rows.append(store_module._stored_event_body(action,deepcopy(body),event));return {"success":True,"created":True}
+        if action=="dispatch_borehole_on_edge":
+            saved={k:v for k,v in body.items() if k!="dispatch"};event=store_module._event_id("claim_borehole_dispatch",saved)
+            if any(r.get("event_id")==event for r in self.rows):return {"accepted_unambiguous":False,"provider_command_attempted":False}
+            self.rows.append(store_module._stored_event_body("claim_borehole_dispatch",saved,event));return body["dispatch"]()
+        if action in {"record_borehole_on_outcome","mark_borehole_active"}:
+            self.rows.append(store_module._stored_event_body(action,deepcopy(body),store_module._event_id(action,body)));return {"success":True,"created":True}
+        if action=="contain_borehole":
+            self.rows.append({**deepcopy(body),"action":action});return {"success":True,"created":True}
+        if action in {"load_active_auxiliaries","load_auxiliary_executions"}:return []
+        if action.startswith("load_"):return None
+        if action.startswith("record_"):return {"success":True,"created":False}
+        raise AssertionError(action)
+
+
+class OfflineBoreholeShutdownTests(unittest.TestCase):
+    def setUp(self):
+        from modules.telemetry import rootline_command_acceptance as ca
+        from tests.test_rootline_command_mode import ENV
+        self.scope=ca.scope(ENV);self.scope.__enter__()
+    def tearDown(self):self.scope.__exit__(None,None,None)
+    def dispatch(self,ledger,claim,sends):
+        from modules.telemetry.rootline_controller_shutdown import dispatch_owned_off
+        with ledger.installed():
+            return dispatch_owned_off({"execution":claim,"dispatch":lambda n:sends.append(n) or {
+                "accepted_unambiguous":False,"provider_command_attempted":True}})
+    def test_actual_durable_three_slots_exhaust_across_restart_missing_outcomes(self):
+        claim=offline_borehole_claim();ledger=OfflineBoreholeLedger([claim]);sends=[]
+        self.assertEqual([self.dispatch(ledger,claim,sends)["provider_command_attempted"] for _ in range(3)],[True]*3)
+        self.assertEqual(sends,[1,2,3]);before=deepcopy(ledger.rows)
+        for _ in range(4):self.assertEqual(self.dispatch(ledger,claim,sends)["status"],"shutdown_startup_observation_required")
+        self.assertEqual(ledger.rows,before);self.assertEqual(sends,[1,2,3])
+        pending=OfflineBoreholeLedger([claim]);[pending.seed_off(claim,n) for n in (1,2,3)]
+        self.assertEqual(self.dispatch(pending,claim,sends)["status"],"shutdown_startup_observation_required")
+        self.assertEqual(sends,[1,2,3]);self.assertEqual(pending.connections,pending.closed)
+    def test_actual_551_claims_359_outcomes_remain_consumed(self):
+        claim=offline_borehole_claim();ledger=OfflineBoreholeLedger([claim]);sends=[]
+        for n in range(1,552):ledger.seed_off(claim,n,{"accepted_unambiguous":False} if n<=359 else None)
+        before=deepcopy(ledger.rows)
+        self.assertEqual(self.dispatch(ledger,claim,sends)["status"],"shutdown_startup_observation_required")
+        self.assertEqual(sends,[]);self.assertEqual(ledger.rows,before)
+        self.assertEqual(sum(r.get("action")=="claim_borehole_off_attempt" for r in ledger.rows),551)
+        self.assertEqual(sum(r.get("action")=="record_borehole_off_outcome" for r in ledger.rows),359)
+    def test_actual_second_lock_rechecks_preupgrade_slot_and_duplicate(self):
+        for fault in ("high","duplicate"):
+            with self.subTest(fault=fault):
+                claim=offline_borehole_claim();ledger=OfflineBoreholeLedger([claim]);sends=[]
+                def hook(current):
+                    if current.connections==2:current.seed_off(claim,4 if fault=="high" else 1)
+                ledger.phase_hook=hook
+                result=self.dispatch(ledger,claim,sends)
+                self.assertFalse(result["provider_command_attempted"]);self.assertEqual(sends,[])
+    def test_actual_third_reservation_may_send_once(self):
+        claim=offline_borehole_claim();ledger=OfflineBoreholeLedger([claim]);sends=[]
+        ledger.seed_off(claim,1,{"accepted_unambiguous":False});ledger.seed_off(claim,2,{"accepted_unambiguous":False})
+        self.assertTrue(self.dispatch(ledger,claim,sends)["provider_command_attempted"])
+        self.assertEqual(sends,[3]);self.assertFalse(self.dispatch(ledger,claim,sends)["provider_command_attempted"])
+    def test_actual_malformed_duplicate_and_hole_slots_fail_closed(self):
+        for ordinal in (True,"1",None,0,-1):
+            with self.subTest(ordinal=ordinal):
+                claim=offline_borehole_claim();ledger=OfflineBoreholeLedger([claim]);ledger.rows.append({"execution_id":claim["execution_id"],"action":"claim_borehole_off_attempt","attempt":ordinal});sends=[]
+                self.assertFalse(self.dispatch(ledger,claim,sends)["provider_command_attempted"]);self.assertEqual(sends,[])
+        for ordinals in ((3,),(1,1),(8,)):
+            with self.subTest(ordinals=ordinals):
+                claim=offline_borehole_claim();ledger=OfflineBoreholeLedger([claim]);[ledger.seed_off(claim,n) for n in ordinals];sends=[]
+                self.assertFalse(self.dispatch(ledger,claim,sends)["provider_command_attempted"]);self.assertEqual(sends,[])
+    def test_actual_canonical_claim_and_caller_state_are_independent(self):
+        for fault in ("duplicate","digest","event","immutable"):
+            with self.subTest(fault=fault):
+                claim=offline_borehole_claim();ledger=OfflineBoreholeLedger([claim]);caller=deepcopy(claim);sends=[]
+                if fault=="duplicate":ledger.rows.append(deepcopy(claim))
+                if fault=="digest":ledger.rows[0]["eligibility_sha256"]="f"*64
+                if fault=="event":ledger.rows[0]["event_id"]="ROOTLINE-EXEC-"+"F"*32
+                if fault=="immutable":caller["baseline_sha256"]="f"*64
+                self.assertEqual(self.dispatch(ledger,caller,sends)["status"],"shutdown_ownership_retired");self.assertEqual(sends,[])
+        claim=offline_borehole_claim();ledger=OfflineBoreholeLedger([claim]);[ledger.seed_off(claim,n) for n in (1,2,3)];sends=[]
+        self.assertFalse(self.dispatch(ledger,{**claim,"state":"Active"},sends)["provider_command_attempted"]);self.assertEqual(sends,[])
+    def test_actual_trusted_off_reuse_precedes_cap(self):
+        claim=offline_borehole_claim();ledger=OfflineBoreholeLedger([claim]);sends=[]
+        for n in range(1,552):ledger.seed_off(claim,n,actual_receipt(claim,n) if n==2 else {"accepted_unambiguous":False})
+        self.assertEqual(self.dispatch(ledger,claim,sends)["reused_outcome"],next(r["outcome"] for r in ledger.rows if r.get("action")=="record_borehole_off_outcome" and r["attempt"]==2));self.assertEqual(sends,[])
+    def test_actual_other_device_and_mature_active_keep_existing_retry(self):
+        for mature in (False,True):
+            with self.subTest(mature=mature):
+                if mature:
+                    original=offline_borehole_claim();on=receipt(original,"ON",at=datetime.fromisoformat(original["claimed_at"]))
+                    body={k:v for k,v in original.items() if k not in {"action","event_id"}}
+                    active={**body,"state":"Active","on_attempts":1,"command_on_receipt":on}
+                    active=store_module._stored_event_body("mark_borehole_active",active,store_module._event_id("mark_borehole_active",active))
+                    dispatch=store_module._stored_event_body("claim_borehole_dispatch",body,store_module._event_id("claim_borehole_dispatch",body))
+                    ledger=OfflineBoreholeLedger([original,dispatch,{**body,"action":"record_borehole_on_outcome","on_outcome":on},active]);claim=active;prefix="borehole_"
+                else:
+                    claim=execution();ledger=OfflineBoreholeLedger([{**claim,"action":"claim_before_on"}]);prefix=""
+                for n in (1,2,3):ledger.rows.append({"execution_id":claim["execution_id"],"action":f"claim_{prefix}off_attempt","attempt":n});ledger.rows.append({"execution_id":claim["execution_id"],"action":f"record_{prefix}off_outcome","attempt":n,"outcome":{"accepted_unambiguous":False}})
+                sends=[];self.assertTrue(self.dispatch(ledger,claim,sends)["provider_command_attempted"]);self.assertEqual(sends,[4])
+    def test_actual_abort_requires_original_fence_new_locked_off_and_survives_duplicate(self):
+        from modules.telemetry.rootline_ifttt_transport import output_evidence_from_snapshot
+        from tests.test_rootline_home_assistant import cloud_borehole_route
+        claim=offline_borehole_claim();ledger=OfflineBoreholeLedger([claim]);ledger.seed_off(claim,1)
+        cached=output_evidence_from_snapshot(cloud_borehole_route(now=datetime.now(timezone.utc)-timedelta(seconds=1)),device_id="1002851416",channel=1)
+        with ledger.installed():
+            stale=store_module._record_borehole_aborted({**claim,"read_final_off":lambda:cached})
+            self.assertFalse(stale["success"])
+            observed=[]
+            def read():
+                self.assertEqual(ledger.locked,[1874320911,1874320912])
+                proof=output_evidence_from_snapshot(cloud_borehole_route(),device_id="1002851416",channel=1);observed.append(proof);return proof
+            result=store_module._record_borehole_aborted({**claim,"read_final_off":read})
+            self.assertTrue(result["success"]);self.assertTrue(result["created"])
+            self.assertEqual(result["execution"]["provider_final_off_evidence"]["retrieved_at"],observed[0]["retrieved_at"])
+            before=deepcopy(ledger.rows)
+            again=store_module._record_borehole_aborted({**claim,"read_final_off":lambda:self.fail("duplicate must not reread")})
+            self.assertFalse(again["created"]);self.assertEqual(ledger.rows,before)
+            self.assertIsNone(store_module._active_borehole(ledger.rows))
+            self.assertTrue(store_module._verified_borehole_abort(result["execution"],ledger.rows))
+            self.assertFalse(result["execution"]["objective_satisfied"])
+    def test_actual_abort_rejects_unknown_contradiction_or_wrong_identity(self):
+        for fault in ("unknown","on","not_authoritative","wrong_device","bool_channel","future","cached","wrong_execution"):
+            with self.subTest(fault=fault):
+                claim=offline_borehole_claim();ledger=OfflineBoreholeLedger([claim]);ledger.seed_off(claim,1)
+                def read():
+                    at=datetime.now(timezone.utc)
+                    p={"authoritative":True,"state":"OFF","device_id":"1002851416","channel":1,"evidence_id":"a"*64,"retrieved_at":at.isoformat()}
+                    if fault=="unknown":p["state"]="Unknown"
+                    if fault=="on":p["state"]="ON"
+                    if fault=="not_authoritative":p["authoritative"]=False
+                    if fault=="wrong_device":p["device_id"]="other"
+                    if fault=="bool_channel":p["channel"]=True
+                    if fault=="future":p["retrieved_at"]=(at+timedelta(seconds=1)).isoformat()
+                    if fault=="cached":p["retrieved_at"]=(at-timedelta(seconds=1)).isoformat()
+                    if fault=="wrong_execution":p["execution_id"]="other"
+                    return p
+                with ledger.installed():result=store_module._record_borehole_aborted({**claim,"read_final_off":read})
+                self.assertFalse(result["success"]);self.assertIsNotNone(store_module._active_borehole(ledger.rows))
+    def test_actual_abort_persistence_loss_preserves_claim_and_allows_only_proof_recheck(self):
+        from modules.telemetry.rootline_ifttt_transport import output_evidence_from_snapshot
+        from tests.test_rootline_home_assistant import cloud_borehole_route
+        claim=offline_borehole_claim();ledger=OfflineBoreholeLedger([claim]);ledger.seed_off(claim,1);before=deepcopy(ledger.rows)
+        def read():return output_evidence_from_snapshot(cloud_borehole_route(),device_id="1002851416",channel=1)
+        ledger.fail_terminal=True
+        with ledger.installed(),self.assertRaisesRegex(RuntimeError,"persistence"):store_module._record_borehole_aborted({**claim,"read_final_off":read})
+        self.assertEqual(ledger.rows,before);ledger.fail_terminal=False
+        with ledger.installed():self.assertTrue(store_module._record_borehole_aborted({**claim,"read_final_off":read})["success"])
+
+    def test_actual_malformed_active_or_adoption_never_bypasses_startup_budget(self):
+        for action in ("mark_borehole_active","adopt_borehole_observed_on"):
+            for fault in ("device","channel","execution","receipt","event"):
+                with self.subTest(action=action,fault=fault):
+                    claim=offline_borehole_claim();ledger=OfflineBoreholeLedger([claim]);[ledger.seed_off(claim,n) for n in (1,2,3)]
+                    body={**claim,"action":action,"state":"Active","on_attempts":1}
+                    if fault=="device":body["device_id"]="other"
+                    if fault=="channel":body["channel"]=2
+                    if fault=="execution":body["execution_id"]="other"
+                    if fault=="receipt":body["command_on_receipt"]={"accepted_unambiguous":True}
+                    if fault=="event":body["event_id"]="bad"
+                    ledger.rows.insert(1,body);sends=[]
+                    self.assertFalse(self.dispatch(ledger,claim,sends)["provider_command_attempted"]);self.assertEqual(sends,[])
+    def test_actual_second_phase_malformed_ordinals_never_send(self):
+        for ordinal in (True,"bad",None,-1):
+            with self.subTest(ordinal=ordinal):
+                claim=offline_borehole_claim();ledger=OfflineBoreholeLedger([claim]);sends=[]
+                def hook(current):
+                    if current.connections==2:current.rows.append({"execution_id":claim["execution_id"],"action":"claim_borehole_off_attempt","attempt":ordinal})
+                ledger.phase_hook=hook
+                self.assertFalse(self.dispatch(ledger,claim,sends)["provider_command_attempted"]);self.assertEqual(sends,[])
+    def test_actual_locked_claim_requires_same_fresh_normalized_off(self):
+        from modules.telemetry.rootline_ifttt_transport import output_evidence_from_snapshot
+        from modules.telemetry import rootline_owner_controls as owners
+        from tests.test_rootline_home_assistant import cloud_borehole_route
+        for fault in ("unknown","on","stale","future","binding","digest","valid"):
+            with self.subTest(fault=fault):
+                eligibility=offline_borehole_claim(now=datetime.now(timezone.utc)-timedelta(seconds=2))
+                stamp=datetime.now(timezone.utc)-timedelta(seconds=31) if fault=="stale" else datetime.now(timezone.utc)
+                proof=output_evidence_from_snapshot(cloud_borehole_route(now=stamp),device_id="1002851416",channel=1)
+                if fault=="unknown":proof.update(authoritative=False,state="Unknown")
+                if fault=="on":proof["state"]="ON"
+                if fault=="future":proof["retrieved_at"]=(datetime.now(timezone.utc)+timedelta(seconds=1)).isoformat()
+                if fault=="binding":proof["device_id"]="other"
+                if fault=="digest":proof["evidence_id"]="0"*64
+                claim={**eligibility,"claimed_at":datetime.now(timezone.utc).isoformat(),"claim_provider_evidence":{**proof,"execution_id":eligibility["execution_id"]}}
+                ledger=OfflineBoreholeLedger([]);ledger.eligibility=eligibility
+                with ledger.installed(),patch.object(store_module,"_borehole_state_rows",lambda cursor:[]),patch.object(store_module,"_current_borehole_conditions_match",return_value=True),patch.object(owners,"bind_owner_start",return_value=True):
+                    result=store_module._claim_borehole_material_load(claim)
+                if fault=="valid":self.assertTrue(result["created"])
+                else:self.assertEqual(result["status"],"borehole_current_observation_unproven");self.assertEqual(ledger.rows,[])
+                self.assertEqual(ledger.connections,ledger.closed)
+
+    def test_actual_legacy_active_and_adopted_energy_stop_keep_safety_off(self):
+        from tests.test_rootline_borehole_external_off import active
+        from tests.test_rootline_command_mode import route
+        from modules.telemetry.rootline_ifttt_transport import output_evidence_from_snapshot
+        for adopted in (False,True):
+            with self.subTest(adopted=adopted):
+                body=active()
+                if adopted:
+                    body.update(execution_origin="ha_reported_external_on",original_start_at=None,provider_start_evidence=None,
+                        on_attempts=0,command_on_receipt=None,command_adoption_evidence=output_evidence_from_snapshot(
+                            route("1002851416",now=datetime.fromisoformat(body["claimed_at"]),reported="ON"),device_id="1002851416",channel=1))
+                row=store_module._stored_event_body("mark_borehole_active",body,store_module._event_id("mark_borehole_active",body))
+                ledger=OfflineBoreholeLedger([row])
+                for n in (1,2,3):ledger.seed_off(row,n,{"accepted_unambiguous":False})
+                caller={**row,"stop_reason":"energy_stop","stop_trigger":{"reason":"fresh_low_battery"},"stop_requested":True}
+                sends=[];result=self.dispatch(ledger,caller,sends)
+                self.assertTrue(result["provider_command_attempted"]);self.assertEqual(sends,[4])
+
+    def test_actual_canonical_active_safety_off_ignores_transaction_start_row_order(self):
+        original=offline_borehole_claim();on=receipt(original,"ON",at=datetime.fromisoformat(original["claimed_at"]))
+        body={k:v for k,v in original.items() if k not in {"action","event_id"}}
+        active={**body,"state":"Active","on_attempts":1,"command_on_receipt":on}
+        active=store_module._stored_event_body("mark_borehole_active",active,store_module._event_id("mark_borehole_active",active))
+        dispatch=store_module._stored_event_body("claim_borehole_dispatch",body,store_module._event_id("claim_borehole_dispatch",body))
+        ledger=OfflineBoreholeLedger([original])
+        for n in (1,2,3):ledger.seed_off(original,n,{"accepted_unambiguous":False})
+        # The normal SQL order is created_at/event ID. A waiting transaction's
+        # start timestamp is not proof that its OFF fence preceded Active.
+        ledger.rows.extend([dispatch,{**body,"action":"record_borehole_on_outcome","on_outcome":on},active])
+        sends=[];result=self.dispatch(ledger,{**active,"stop_reason":"energy_stop"},sends)
+        self.assertTrue(result["provider_command_attempted"]);self.assertEqual(sends,[4])

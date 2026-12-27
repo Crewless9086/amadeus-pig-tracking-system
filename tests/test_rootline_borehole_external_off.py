@@ -192,7 +192,15 @@ def test_retired_duty_renews_condition_opportunity_and_new_identity_but_manual_i
     assert not isolated["eligible"]
     store=Store();transport=Transport(store)
     advance(store,transport)
-    with ca.scope(ENV):
+    from datetime import datetime
+    from unittest.mock import patch
+    from modules.telemetry import rootline_ifttt_transport as adapter
+    from tests.test_rootline_home_assistant import cloud_borehole_route
+    class FixedClock(datetime):
+        @classmethod
+        def now(cls,tz=None):return NOW if tz else NOW.replace(tzinfo=None)
+    with ca.scope(ENV),patch.object(adapter,"datetime",FixedClock):
+        transport.report=output_evidence_from_snapshot(cloud_borehole_route(now=NOW),device_id="1002851416",channel=1)
         restarted=advance_borehole_execution(eligibility=new,store=store,transport=transport,
             now=NOW,clock=lambda:NOW)
     assert restarted["status"]=="borehole_on_command_accepted"
@@ -223,3 +231,77 @@ def test_actual_command_route_preserves_original_entity_clocks_without_hardware_
     assert result["reported_state_changed_at"]==changed==result["reported_state_updated_at"]
     assert not result["current_outputs_authoritative"] and not result["observation_fresh"]
     assert ca.route_valid(result,device_id="1002851416",channel=1,now=NOW)
+
+
+
+def test_never_activated_real_ledger_exhaustion_then_new_locked_off_aborts_without_on():
+    from datetime import datetime, timezone
+    from tests.test_rootline_controller_shutdown_postgres import OfflineBoreholeLedger, offline_borehole_claim
+    from tests.test_rootline_home_assistant import cloud_borehole_route
+    from modules.telemetry import rootline_irrigation_execution_store as persisted
+    claim=offline_borehole_claim(); ledger=OfflineBoreholeLedger([claim])
+    for n in range(1,552):ledger.seed_off(claim,n,{"accepted_unambiguous":False} if n<=359 else None)
+    class RecoveryTransport:
+        def __init__(self):self.commands=[];self.verified=False;self.observations=[]
+        def set_state(self,**kwargs):self.commands.append(kwargs);raise AssertionError("budget exhausted: no command")
+        def read_output_state(self,**kwargs):
+            assert kwargs=={"device_id":"1002851416","channel":1}
+            if not self.verified:return {"authoritative":False,"state":"Unknown"}
+            proof=output_evidence_from_snapshot(cloud_borehole_route(),device_id="1002851416",channel=1)
+            self.observations.append(proof);return proof
+    transport=RecoveryTransport()
+    with ca.scope(ENV),ledger.installed():
+        for _ in range(3):
+            result=advance_borehole_execution(eligibility={},store=ledger.call,transport=transport,
+                now=datetime.now(timezone.utc),stop_for_energy=True)
+            assert result["status"]=="borehole_off_command_unknown" and result["hardware_commands"]==0
+            assert persisted._active_borehole(ledger.rows)
+        transport.verified=True
+        result=advance_borehole_execution(eligibility={},store=ledger.call,transport=transport,
+            now=datetime.now(timezone.utc),stop_for_energy=True)
+        assert result["status"]=="borehole_start_aborted" and not result["success"]
+        assert result["execution"]["objective_satisfied"] is False
+        assert persisted._active_borehole(ledger.rows) is None
+        assert not any(r.get("action") in {"mark_borehole_active","record_borehole_completed"} for r in ledger.rows)
+        before=deepcopy(ledger.rows)
+        again=advance_borehole_execution(eligibility={},store=ledger.call,transport=transport,now=datetime.now(timezone.utc))
+        assert again["hardware_commands"]==0 and ledger.rows==before
+        assert transport.commands==[]
+
+
+
+def test_after_abort_new_on_needs_new_decision_and_current_exact_off():
+    from datetime import datetime, timezone
+    from tests.test_rootline_controller_shutdown_postgres import OfflineBoreholeLedger, offline_borehole_claim
+    from tests.test_rootline_home_assistant import cloud_borehole_route
+    from modules.telemetry import rootline_irrigation_execution_store as persisted
+    old=offline_borehole_claim();ledger=OfflineBoreholeLedger([old]);ledger.seed_off(old,1)
+    def fresh():return output_evidence_from_snapshot(cloud_borehole_route(),device_id="1002851416",channel=1)
+    class NormalTransport:
+        def __init__(self):self.proof={};self.commands=[]
+        def read_output_state(self,**kwargs):return deepcopy(self.proof)
+        def set_state(self,**kwargs):
+            self.commands.append(kwargs)
+            execution=next(r for r in reversed(ledger.rows) if r.get("action")=="claim_borehole_before_on")
+            return receipt(execution,kwargs["state"],at=datetime.now(timezone.utc))
+    transport=NormalTransport()
+    with ca.scope(ENV),ledger.installed():
+        assert persisted._record_borehole_aborted({**old,"read_final_off":fresh})["success"]
+        for fault in ("unknown","stale","on","wrong_binding","future"):
+            eligibility=offline_borehole_claim(now=datetime.now(timezone.utc)-timedelta(seconds=1));transport.proof=fresh()
+            if fault=="unknown":transport.proof.update(authoritative=False,state="Unknown")
+            if fault=="stale":transport.proof=output_evidence_from_snapshot(cloud_borehole_route(now=datetime.now(timezone.utc)-timedelta(seconds=31)),device_id="1002851416",channel=1)
+            if fault=="on":transport.proof["state"]="ON"
+            if fault=="wrong_binding":transport.proof["device_id"]="other"
+            if fault=="future":transport.proof["retrieved_at"]=(datetime.now(timezone.utc)+timedelta(seconds=1)).isoformat()
+            result=advance_borehole_execution(eligibility=eligibility,store=ledger.call,transport=transport,now=datetime.now(timezone.utc))
+            assert result["status"]=="borehole_current_off_unproven" and transport.commands==[]
+        transport.proof=fresh()
+        replay=advance_borehole_execution(eligibility=old,store=ledger.call,transport=transport,now=datetime.now(timezone.utc))
+        assert replay["status"]=="execution_replay" and transport.commands==[]
+        eligibility=offline_borehole_claim(now=datetime.now(timezone.utc)-timedelta(seconds=1));transport.proof=fresh()
+        started=advance_borehole_execution(eligibility=eligibility,store=ledger.call,transport=transport,now=datetime.now(timezone.utc))
+        assert started["status"]=="borehole_on_command_accepted",started
+        assert [c["state"] for c in transport.commands]==["ON"]
+        again=advance_borehole_execution(eligibility=eligibility,store=ledger.call,transport=transport,now=datetime.now(timezone.utc))
+        assert again["hardware_commands"]==0 and [c["state"] for c in transport.commands]==["ON"]

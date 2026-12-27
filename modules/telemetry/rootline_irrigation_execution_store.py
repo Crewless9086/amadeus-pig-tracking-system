@@ -2596,7 +2596,7 @@ def _claim_borehole_material_load(body, *, adopt=False):
                 return {"success":False,"created":False,"status":"borehole_current_observation_unproven"}
         elif body.get("contract_version") == "rootline_borehole_runtime_eligibility.v5":
             from modules.telemetry.rootline_borehole_commissioning import (
-                _continuous_borehole_off, _continuous_borehole_on, _continuous_adoption_stop)
+                _continuous_borehole_off, _continuous_borehole_on, _continuous_adoption_stop, _command_borehole_off)
             from modules.telemetry.rootline_cycle_budget import CYCLE_WORK_SECONDS
             cursor.execute("select clock_timestamp()")
             now = cursor.fetchone()[0]
@@ -2610,7 +2610,8 @@ def _claim_borehole_material_load(body, *, adopt=False):
             route_ready = (route_valid(proof, device_id="1002851416", channel=1, now=now)
                 and (not adopt or (proof.get("command_route") or {}).get("reported_output_state") == "ON")) if command_mode else False
             if (body.get("operation") != expected_operation
-                    or not (route_ready if command_mode else observed_state(proof, now=now))
+                    or not ((route_ready and (adopt or _command_borehole_off(proof, now=now)))
+                        if command_mode else observed_state(proof, now=now))
                     or proof.get("execution_id") != execution_id
                     or claimed is None or assessed is None or observed is None
                     or not assessed <= observed <= claimed
