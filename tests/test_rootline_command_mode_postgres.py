@@ -217,38 +217,59 @@ def test_adopted_borehole_restart_off_uses_no_invented_on_credit(db):
 
 def test_external_borehole_off_reconciles_once_under_real_store_race(db):
     from concurrent.futures import ThreadPoolExecutor
-    from modules.telemetry.rootline_borehole_commissioning import advance_borehole_execution
-    from tests.test_rootline_borehole_external_off import active, reported
-    original=active()
-    original.update(execution_id="HA-EXTERNAL-OFF-"+uuid.uuid4().hex,claimed_at=NOW.isoformat())
+    from modules.telemetry.rootline_borehole_commissioning import (
+        advance_borehole_execution, _later_reported_borehole_off)
+    from tests.test_rootline_borehole_external_off import reported
+    from tests.test_rootline_controller_shutdown_postgres import offline_borehole_claim
+    claim=offline_borehole_claim(now=NOW)
+    claim={key:value for key,value in claim.items() if key not in {"action","event_id"}}
+    with ca.scope(ENV):
+        assert store_module._valid_borehole_eligibility(claim)
+    original={**deepcopy(claim),"state":"Active","on_attempts":1}
     original["command_on_receipt"]=receipt(original,"ON",at=NOW)
-    seed([{**original,"action":"claim_borehole_before_on","state":"claimed"},
+    assert ca.active_command(original,now=NOW)
+    seed([{**claim,"action":"claim_borehole_before_on"},
+        {**claim,"action":"claim_borehole_dispatch"},
         {**original,"action":"record_borehole_on_outcome","on_outcome":original["command_on_receipt"]},
         {**original,"action":"mark_borehole_active"}])
     assert db("load_active_borehole",None)["execution_id"]==original["execution_id"]
+    observed_at=datetime.now(timezone.utc)
+    external=reported(now=observed_at,changed=NOW+timedelta(hours=1))
+    assert external["authoritative"] is False
+    assert external["command_route"]["reported_output_state"]=="OFF"
+    assert _later_reported_borehole_off(original,external,now=observed_at)
     calls=[]
     class Transport:
         def read_output_state(self,**kwargs):
-            return reported(now=datetime.now(timezone.utc),changed=NOW+timedelta(hours=1))
+            return deepcopy(external)
         def set_state(self,**kwargs):
             calls.append(kwargs)
             assert kwargs["state"]=="OFF"
             return receipt(original,"OFF",at=datetime.now(timezone.utc),
                 attempt=int(kwargs["idempotency_key"].rsplit(":",1)[1]))
+    def reconcile(_):
+        with ca.scope(ENV):
+            return advance_borehole_execution(eligibility=None,store=db,
+                transport=Transport(),now=datetime.now(timezone.utc))
     with ThreadPoolExecutor(max_workers=2) as pool:
-        list(pool.map(lambda _:advance_borehole_execution(eligibility=None,store=db,
-            transport=Transport(),now=datetime.now(timezone.utc)),range(2)))
+        results=list(pool.map(reconcile,range(2)))
+    assert len(results)==2 and any(row["status"]=="borehole_off_command_accepted" for row in results)
     assert len(calls)==1
+    assert calls[0]["device_id"]==original["device_id"] and calls[0]["channel"]==1
+    assert calls[0]["idempotency_key"]==original["execution_id"]+":OFF:1"
     assert db("load_active_borehole",None) is None
     with connect() as connection:
         rows=connection.execute("select review_json->'rootline_execution' from public.sam_live_stock_conversation_review_events where event_source='rootline_irrigation_execution'").fetchall()
     terminals=[r[0] for r in rows if r[0].get("action")=="record_borehole_completed"]
     assert len(terminals)==1
+    assert terminals[0]["execution_id"]==original["execution_id"]
+    assert terminals[0]["consumption_key"]==claim["consumption_key"]
     assert terminals[0]["stop_reason"]=="external_off_reported"
     assert ca.duty_closed(terminals[0]) and not terminals[0]["shutdown_verified"]
     replay=db("dispatch_borehole_off_edge",{"execution_id":original["execution_id"],"attempt":2,
         "dispatch":lambda:pytest.fail("retired external-off duty must not send")})
     assert replay["provider_command_attempted"] is False
+    assert len(calls)==1
 
 
 def test_real_fresh_claim_and_duplicate_dispatch_are_consumed_once(db,monkeypatch):
