@@ -1,0 +1,130 @@
+{
+  "name": "Protected Mission Admission Read",
+  "on": {
+    "workflow_dispatch": {
+      "inputs": {
+        "pull_request_number": {
+          "description": "Exact PR number, digits only",
+          "required": true,
+          "type": "string"
+        },
+        "expected_head_sha": {
+          "description": "Exact current candidate full lowercase head SHA",
+          "required": true,
+          "type": "string"
+        },
+        "expected_base_sha": {
+          "description": "Exact current protected main SHA after installation; must equal run source SHA",
+          "required": true,
+          "type": "string"
+        }
+      }
+    }
+  },
+  "permissions": {
+    "contents": "read",
+    "pull-requests": "read"
+  },
+  "concurrency": {
+    "group": "mission-admission-read-${{ inputs.pull_request_number }}",
+    "cancel-in-progress": false
+  },
+  "jobs": {
+    "read": {
+      "if": "${{ github.repository == 'Crewless9086/amadeus-pig-tracking-system' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' }}",
+      "runs-on": "ubuntu-latest",
+      "timeout-minutes": 5,
+      "environment": "charlie-admission-validator",
+      "steps": [
+        {
+          "name": "Validate exact manual tuple before any protected read",
+          "shell": "bash",
+          "env": {
+            "PR_NUMBER": "${{ inputs.pull_request_number }}",
+            "EXPECTED_HEAD_SHA": "${{ inputs.expected_head_sha }}",
+            "EXPECTED_BASE_SHA": "${{ inputs.expected_base_sha }}",
+            "RUN_SOURCE_SHA": "${{ github.sha }}"
+          },
+          "run": "set -euo pipefail\n[[ \"$PR_NUMBER\" =~ ^[1-9][0-9]*$ ]]\n[[ \"$EXPECTED_HEAD_SHA\" =~ ^[0-9a-f]{40}$ ]]\n[[ \"$EXPECTED_BASE_SHA\" =~ ^[0-9a-f]{40}$ ]]\ntest \"$EXPECTED_BASE_SHA\" = \"$RUN_SOURCE_SHA\"\n"
+        },
+        {
+          "name": "Checkout protected main source only",
+          "uses": "actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09",
+          "with": {
+            "ref": "${{ github.sha }}",
+            "fetch-depth": 1,
+            "persist-credentials": false,
+            "set-safe-directory": false,
+            "submodules": false,
+            "lfs": false
+          }
+        },
+        {
+          "name": "Acquire exact candidate objects as data only",
+          "shell": "bash",
+          "env": {
+            "EXPECTED_HEAD_SHA": "${{ inputs.expected_head_sha }}",
+            "EXPECTED_BASE_SHA": "${{ inputs.expected_base_sha }}",
+            "GIT_TERMINAL_PROMPT": "0"
+          },
+          "run": "set -euo pipefail\ntest \"$(git rev-parse HEAD)\" = \"$EXPECTED_BASE_SHA\"\ncase \"$(git remote get-url origin)\" in\n  https://github.com/Crewless9086/amadeus-pig-tracking-system|https://github.com/Crewless9086/amadeus-pig-tracking-system.git) ;;\n  *) exit 2 ;;\nesac\nif ! git cat-file -e \"${EXPECTED_HEAD_SHA}^{commit}\" 2>/dev/null; then\n  git fetch --no-tags --no-recurse-submodules --no-write-fetch-head --no-auto-maintenance origin \"$EXPECTED_HEAD_SHA\"\nfi\ntest \"$(git cat-file -t \"$EXPECTED_HEAD_SHA\")\" = commit\ntest \"$(git rev-parse HEAD)\" = \"$EXPECTED_BASE_SHA\"\n"
+        },
+        {
+          "name": "Use protected-source Python",
+          "uses": "actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1",
+          "with": {
+            "python-version": "3.12"
+          }
+        },
+        {
+          "name": "Install protected-source dependencies only",
+          "run": "python -m pip install --disable-pip-version-check -r requirements.txt",
+          "shell": "bash"
+        },
+        {
+          "name": "Read one current canonical snapshot and close",
+          "id": "read_canonical",
+          "shell": "bash",
+          "env": {
+            "PR_NUMBER": "${{ inputs.pull_request_number }}",
+            "EXPECTED_HEAD_SHA": "${{ inputs.expected_head_sha }}",
+            "EXPECTED_BASE_SHA": "${{ inputs.expected_base_sha }}",
+            "CHARLIE_ADMISSION_READ_DATABASE_URL": "${{ secrets.CHARLIE_ADMISSION_READ_DATABASE_URL }}",
+            "GITHUB_TOKEN": "${{ github.token }}",
+            "PYTHON_DOTENV_DISABLED": "1",
+            "RESULT_PATH": "${{ runner.temp }}/mission-admission-read-${{ github.run_id }}-${{ github.run_attempt }}/result.json",
+            "ERROR_PATH": "${{ runner.temp }}/mission-admission-read-${{ github.run_id }}-${{ github.run_attempt }}.stderr"
+          },
+          "run": "set -euo pipefail\numask 077\nmkdir -p \"$(dirname \"$RESULT_PATH\")\"\npython -B scripts/charlie_mission_admission_read.py   --pull-request-number \"$PR_NUMBER\"   --expected-head-sha \"$EXPECTED_HEAD_SHA\"   --expected-base-sha \"$EXPECTED_BASE_SHA\"   >\"$RESULT_PATH\" 2>\"$ERROR_PATH\"\n"
+        },
+        {
+          "name": "Validate complete closed sanitized JSON only",
+          "id": "validate_closed_result",
+          "shell": "bash",
+          "env": {
+            "PR_NUMBER": "${{ inputs.pull_request_number }}",
+            "EXPECTED_HEAD_SHA": "${{ inputs.expected_head_sha }}",
+            "EXPECTED_BASE_SHA": "${{ inputs.expected_base_sha }}",
+            "RESULT_PATH": "${{ runner.temp }}/mission-admission-read-${{ github.run_id }}-${{ github.run_attempt }}/result.json",
+            "READ_STEP_OUTCOME": "${{ steps.read_canonical.outcome }}"
+          },
+          "run": "python - <<'PY'\nimport datetime\nimport json\nimport os\nimport re\nfrom pathlib import Path\n\ndef require(ok):\n    if not ok:\n        raise ValueError(\"closed_sanitized_inspection_required\")\n\ndef parse_result(data):\n    require(isinstance(data, bytes) and 0 < len(data) <= 65536)\n    def unique(pairs):\n        result = {}\n        for key, value in pairs:\n            require(key not in result)\n            result[key] = value\n        return result\n    def finite(value):\n        raise ValueError(\"nonfinite_json_refused\")\n    return json.loads(data.decode(\"utf-8\"), object_pairs_hook=unique, parse_constant=finite)\n\ndef validate_result(result, pr, head, base):\n    false_flags = {\"authority_granted\", \"receipt_issued\", \"release_authorized\",\n        \"admission_authorized\", \"operation_authorized\", \"effects_performed\"}\n    top = {\"version\", \"status\", \"success\", \"inspection_complete\", \"canonical_inputs_match\",\n        \"reason_code\", \"candidate\", \"canonical\", \"snapshot\"} | false_flags\n    require(type(result) is dict and set(result) == top)\n    require(result[\"version\"] == \"charlie_mission_admission_read_v1\")\n    require(result[\"status\"] == \"PASS_READ_ONLY_CURRENT_CANONICAL_INSPECTION\")\n    require(result[\"reason_code\"] == \"none\")\n    require(all(result[key] is True for key in (\"success\", \"inspection_complete\", \"canonical_inputs_match\")))\n    require(all(result[key] is False for key in false_flags))\n    c = result[\"candidate\"]\n    require(type(c) is dict and set(c) == {\"pr_number\", \"base_sha\", \"head_sha\", \"tree_sha\", \"branch\",\n        \"diff_sha256\", \"changed_file_count\", \"changed_files_sha256\", \"governance_reads_sha256\"})\n    require(type(c[\"pr_number\"]) is int and c[\"pr_number\"] == int(pr))\n    require(c[\"head_sha\"] == head and c[\"base_sha\"] == base)\n    require(all(isinstance(c[key], str) and re.fullmatch(r\"[0-9a-f]{40}\", c[key]) for key in (\"head_sha\", \"base_sha\", \"tree_sha\")))\n    require(all(isinstance(c[key], str) and re.fullmatch(r\"[0-9a-f]{64}\", c[key]) for key in (\"diff_sha256\", \"changed_files_sha256\", \"governance_reads_sha256\")))\n    require(type(c[\"changed_file_count\"]) is int and 1 <= c[\"changed_file_count\"] <= 1000)\n    def identifier(value, maximum):\n        return (isinstance(value, str) and 0 < len(value) <= maximum\n            and re.fullmatch(r\"[A-Za-z0-9][A-Za-z0-9._:/-]*\", value) is not None)\n    require(identifier(c[\"branch\"], 200) and \"..\" not in c[\"branch\"].split(\"/\") and not c[\"branch\"].endswith(\"/\"))\n    k = result[\"canonical\"]\n    require(type(k) is dict and set(k) == {\"mission_id\", \"root_mission_id\", \"generation\", \"mission_status\", \"linkage_kind\",\n        \"linkage_match\", \"contract_match\", \"family_match\", \"owner_correction_validated\", \"collision_digest_match\",\n        \"contract_sha256\", \"family_sha256\", \"packet_sha256\", \"latest_correction_sha256\", \"collision_snapshot_sha256\",\n        \"active_claim_count\", \"admission_present\", \"admission_state\", \"admission_sha256\"})\n    require(all(k[key] is True for key in (\"linkage_match\", \"contract_match\", \"family_match\", \"owner_correction_validated\", \"collision_digest_match\")))\n    require(all(identifier(k[key], 90) for key in (\"mission_id\", \"root_mission_id\")))\n    require(identifier(k[\"generation\"], 200))\n    require(isinstance(k[\"mission_status\"], str) and re.fullmatch(r\"[a-z][a-z0-9_]{0,63}\", k[\"mission_status\"]))\n    require(k[\"linkage_kind\"] in {\"review_packet\", \"dispatch_authorization\"})\n    require(k[\"admission_state\"] in {\"valid\", \"revoked\", \"consumed\", \"missing\", \"unrecognized\"})\n    core_digests = (\"contract_sha256\", \"family_sha256\", \"packet_sha256\", \"latest_correction_sha256\", \"collision_snapshot_sha256\")\n    require(all(isinstance(k[key], str) and re.fullmatch(r\"[0-9a-f]{64}\", k[key]) for key in core_digests))\n    require(type(k[\"active_claim_count\"]) is int and k[\"active_claim_count\"] >= 0)\n    require(type(k[\"admission_present\"]) is bool)\n    if k[\"admission_present\"] is False:\n        require(k[\"admission_state\"] == \"missing\" and k[\"admission_sha256\"] is None)\n    else:\n        require(isinstance(k[\"admission_sha256\"], str) and re.fullmatch(r\"[0-9a-f]{64}\", k[\"admission_sha256\"]))\n    s = result[\"snapshot\"]\n    closed = {\"read_only\", \"repeatable_read\", \"role_checked\", \"bounds_checked\", \"backend_identity_stable\", \"rollback_completed\", \"connection_closed\"}\n    require(type(s) is dict and set(s) == closed | {\"observed_at\", \"completed_at\"})\n    require(all(s[key] is True for key in closed))\n    stamps = []\n    for key in (\"observed_at\", \"completed_at\"):\n        require(isinstance(s[key], str))\n        stamp = datetime.datetime.fromisoformat(s[key].replace(\"Z\", \"+00:00\"))\n        require(stamp.tzinfo is not None and stamp.utcoffset() == datetime.timedelta(0))\n        stamps.append(stamp)\n    require(stamps[0] <= stamps[1])\n    return True\n\nREFUSAL_CODES = frozenset(['candidate_data_invalid', 'candidate_identity_changed', 'candidate_source_unavailable', 'canonical_authority_unavailable', 'canonical_cohort_incomplete', 'canonical_contract_invalid', 'canonical_data_invalid', 'canonical_family_invalid', 'canonical_linkage_unavailable', 'canonical_unavailable', 'close_failed', 'configuration_unavailable', 'connection_invalid', 'dsn_options_unsupported', 'read_deadline_exceeded', 'read_mutation_refused', 'reader_unavailable', 'rollback_failed', 'selection_invalid', 'snapshot_identity_changed', 'snapshot_invalid', 'snapshot_time_invalid'])\n\ndef validate_refusal(result):\n    flags = {\"authority_granted\", \"receipt_issued\", \"release_authorized\", \"admission_authorized\", \"operation_authorized\", \"effects_performed\"}\n    keys = {\"version\", \"status\", \"success\", \"inspection_complete\", \"canonical_inputs_match\", \"reason_code\", \"candidate\", \"canonical\", \"snapshot\"} | flags\n    require(type(result) is dict and set(result) == keys)\n    require(result[\"version\"] == \"charlie_mission_admission_read_v1\" and result[\"status\"] == \"READ_ONLY_REFUSED\")\n    require(result[\"reason_code\"] in REFUSAL_CODES)\n    require(all(result[key] is False for key in flags | {\"success\", \"inspection_complete\", \"canonical_inputs_match\"}))\n    require(result[\"candidate\"] is None and result[\"canonical\"] is None)\n    s = result[\"snapshot\"]\n    facts = {\"read_only\", \"repeatable_read\", \"role_checked\", \"bounds_checked\", \"backend_identity_stable\", \"rollback_completed\", \"connection_closed\"}\n    require(type(s) is dict and set(s) == facts | {\"observed_at\", \"completed_at\"})\n    require(all(type(s[key]) is bool for key in facts))\n    require(s[\"completed_at\"] is None)\n    if s[\"observed_at\"] is not None:\n        require(isinstance(s[\"observed_at\"], str))\n        stamp = datetime.datetime.fromisoformat(s[\"observed_at\"].replace(\"Z\", \"+00:00\"))\n        require(stamp.tzinfo is not None and stamp.utcoffset() == datetime.timedelta(0))\n    return True\n\ndef assess_result(data, read_outcome, pr, head, base):\n    unavailable = (2, \"status=READ_ONLY_UNAVAILABLE reason=unavailable\", False)\n    try:\n        require(read_outcome in {\"success\", \"failure\"})\n        result = parse_result(data)\n        if result.get(\"status\") == \"PASS_READ_ONLY_CURRENT_CANONICAL_INSPECTION\":\n            require(read_outcome == \"success\")\n            validate_result(result, pr, head, base)\n            return (0, None, True)\n        validate_refusal(result)\n        return (2, \"status=READ_ONLY_REFUSED reason=\" + result[\"reason_code\"], False)\n    except Exception:\n        return unavailable\n\ntry:\n    result_path = Path(os.environ[\"RESULT_PATH\"])\n    data = result_path.read_bytes() if result_path.is_file() and result_path.stat().st_size <= 65536 else None\nexcept Exception:\n    data = None\ncode, fixed_line, artifact_allowed = assess_result(data, os.environ.get(\"READ_STEP_OUTCOME\"),\n    os.environ.get(\"PR_NUMBER\"), os.environ.get(\"EXPECTED_HEAD_SHA\"), os.environ.get(\"EXPECTED_BASE_SHA\"))\nif fixed_line is not None:\n    print(fixed_line)\nraise SystemExit(code)\nPY\n",
+          "if": "${{ !cancelled() }}"
+        },
+        {
+          "name": "Upload closed read-only inspection only",
+          "if": "${{ success() && steps.read_canonical.outcome == 'success' && steps.validate_closed_result.outcome == 'success' }}",
+          "uses": "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+          "with": {
+            "name": "mission-admission-read-${{ inputs.pull_request_number }}-${{ github.run_id }}-${{ github.run_attempt }}",
+            "path": "${{ runner.temp }}/mission-admission-read-${{ github.run_id }}-${{ github.run_attempt }}/result.json",
+            "if-no-files-found": "error",
+            "retention-days": 7,
+            "include-hidden-files": false,
+            "overwrite": false
+          }
+        }
+      ]
+    }
+  }
+}
