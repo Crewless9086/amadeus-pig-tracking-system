@@ -943,3 +943,156 @@ def test_owned_cloud_off_actual_transport_rejects_foreign_duty_before_connection
     assert result["status"]=="scheduled_execution_binding_missing"
     assert result["provider_command_attempted"] is False
     assert shutdown.current_owned_shutdown() is None
+
+
+# Offline recovery regression: genuine existing cloud-observer producer shape.
+def cloud_borehole_route(*, now=None):
+    from modules.telemetry.rootline_command_acceptance import digest, MODE, ROUTE
+    now = now or datetime.now(timezone.utc)
+    devices, entities, _ = fixture("1002851416")
+    devices[0].update(identifiers=[["sonoff", "1002851416"]], config_entries=["synthetic_entry_123"])
+    entities[0].update(platform="sonoff", unique_id="1002851416_1", config_entry_id="synthetic_entry_123")
+    env = {**ENV, "ROOTLINE_HOME_ASSISTANT_COMMAND_TRANSPORT": "sonoff_cloud",
+        "ROOTLINE_HOME_ASSISTANT_SONOFF_ENTRY_ID": "synthetic_entry_123"}
+    envelope = {"contract_version": "rootline_sonoff_observation.v1", "device_id": "1002851416",
+        "model": ha.MODELS["1002851416"], "uiid": 138, "control_commands": 0, "maximum_age_seconds": 60,
+        "source_authentication": "authenticated_ewelink_cloud", "transport": "sonoff_cloud",
+        "sonoff_entry_id": "synthetic_entry_123", "observer_epoch": "a"*32, "generated_at": now.isoformat(),
+        "channels": [{"channel": 1, "state": "OFF", "fresh": True, "received_at": now.isoformat(),
+            "age_seconds": 0, "source": "sonoff_cloud_query", "sequence_kind": "correlated_provider_query",
+            "sequence": "123456789", "report_digest": "b"*64}]}
+    observed = ha.observer_snapshot("1002851416", devices, entities, envelope, now=now, environ=env)
+    route = {"contract_version": ROUTE, "acceptance_mode": MODE, "device_id": "1002851416",
+        "device_model": ha.MODELS["1002851416"], "device_uiid": 138, "ha_device_id": "registry-device",
+        "command_route_ready": True, "route_checked_at": now.isoformat(), "retrieved_at": now.isoformat(),
+        "current_outputs_authoritative": False, "provider_control_calls": 0,
+        "channels": [{"channel": 1, "entity_id": entities[0]["entity_id"], "output_state": "Unknown"}],
+        "controller_observation": observed,
+        "reported_output_state": observed["channels"][0]["output_state"],
+        "reported_state_source": "authenticated_provider_query",
+        "reported_state_changed_at": observed["channels"][0]["observed_at"],
+        "reported_state_updated_at": observed["channels"][0]["observed_at"]}
+    route["response_digest"] = digest(route)
+    return route
+
+
+class BoreholeCloudRecoveryEvidenceTests(unittest.TestCase):
+    def test_actual_nested_producer_preserves_original_clock_and_configuration(self):
+        from modules.telemetry.rootline_ifttt_transport import output_evidence_from_snapshot
+        value = cloud_borehole_route()
+        proof = output_evidence_from_snapshot(value, device_id="1002851416", channel=1)
+        self.assertTrue(proof["authoritative"])
+        self.assertEqual(proof["state"], "OFF")
+        self.assertEqual(proof["retrieved_at"], value["controller_observation"]["retrieved_at"])
+        self.assertEqual(proof["evidence_id"], value["controller_observation"]["response_digest"])
+        self.assertIs(proof["command_route"]["current_outputs_authoritative"], False)
+        self.assertEqual(proof["borehole_configuration"]["output_state"], "Unknown")
+
+    def test_nested_off_negative_identity_provenance_and_original_clocks(self):
+        from copy import deepcopy
+        from modules.telemetry.rootline_command_acceptance import digest
+        from modules.telemetry.rootline_ifttt_transport import output_evidence_from_snapshot
+        cases = ["missing", "lan", "unqualified", "not_authoritative", "on", "unknown", "wrong_device", "wrong_entity",
+            "wrong_channel", "bool_channel", "duplicate_channel", "stale", "future", "clock_mismatch", "api_clock",
+            "digest", "outer_digest", "wrong_source", "wrong_model", "wrong_uiid", "control_calls", "wrong_clock_source", "outer_on", "outer_unknown", "outer_source", "outer_changed", "outer_updated"]
+        for fault in cases:
+            with self.subTest(fault=fault):
+                value = cloud_borehole_route(); nested = value["controller_observation"]; row=nested["channels"][0]
+                if fault == "missing": value.pop("controller_observation")
+                if fault == "lan": nested["observer_source_authentication"]="unauthenticated_sonoff_lan_protocol"
+                if fault == "unqualified": nested["observer_qualified"]=False
+                if fault == "not_authoritative": nested["current_outputs_authoritative"]=False
+                if fault in {"on","unknown"}: row["output_state"]=fault.upper()
+                if fault == "wrong_device": nested["device_id"]="100204e9bc"
+                if fault == "wrong_entity": row["entity_id"]="switch.other"
+                if fault == "wrong_channel": row["channel"]=2
+                if fault == "bool_channel": row["channel"]=True
+                if fault == "duplicate_channel": nested["channels"].append(deepcopy(row))
+                if fault == "stale": nested["retrieved_at"]=row["observed_at"]=(datetime.now(timezone.utc)-timedelta(seconds=61)).isoformat()
+                if fault == "future": nested["retrieved_at"]=row["observed_at"]=(datetime.now(timezone.utc)+timedelta(seconds=1)).isoformat()
+                if fault == "clock_mismatch": row["observed_at"]=(datetime.now(timezone.utc)-timedelta(seconds=1)).isoformat()
+                if fault == "api_clock": nested["api_received_at"]=(datetime.now(timezone.utc)+timedelta(seconds=1)).isoformat()
+                if fault == "wrong_source": row["observation_source"]="query"
+                if fault == "wrong_model": nested["device_model"]="other"
+                if fault == "wrong_uiid": nested["device_uiid"]=4
+                if fault == "control_calls": nested["provider_control_calls"]=1
+                if fault == "wrong_clock_source": nested["freshness_clock_source"]="api_read"
+                if fault == "outer_on": value["reported_output_state"]="ON"
+                if fault == "outer_unknown": value["reported_output_state"]="Unknown"
+                if fault == "outer_source": value["reported_state_source"]="home_assistant_entity_report_not_independently_verified"
+                if fault == "outer_changed": value["reported_state_changed_at"]=(datetime.now(timezone.utc)-timedelta(seconds=1)).isoformat()
+                if fault == "outer_updated": value["reported_state_updated_at"]=(datetime.now(timezone.utc)-timedelta(seconds=1)).isoformat()
+                nested["response_digest"]=digest({k:v for k,v in nested.items() if k!="response_digest"})
+                if fault == "digest": nested["response_digest"]="0"*64
+                value["response_digest"]=digest({k:v for k,v in value.items() if k!="response_digest"})
+                if fault == "outer_digest": value["response_digest"]="0"*64
+                proof=output_evidence_from_snapshot(value,device_id="1002851416",channel=1)
+                self.assertFalse(proof["authoritative"])
+                self.assertEqual(proof["state"],"Unknown")
+
+
+
+class BoreholeFinalEdgeFreshOffTests(unittest.TestCase):
+    def test_actual_transport_final_callback_uses_original_off_clock_and_never_replays_consumed_claim(self):
+        from copy import deepcopy
+        from modules.telemetry import rootline_ifttt_transport as adapter
+        from modules.telemetry import rootline_irrigation_execution_store as persisted
+        from modules.telemetry import rootline_owner_controls as owners
+        from modules.telemetry.rootline_device_registry import get_device_contract
+        from modules.telemetry.rootline_ewelink_request_budget import execution_duty
+        from modules.telemetry import rootline_command_acceptance as ca
+        from tests.test_rootline_command_mode import ENV as COMMAND_ENV
+        from tests.test_rootline_controller_shutdown_postgres import OfflineBoreholeLedger, offline_borehole_claim
+        from modules.telemetry.rootline_ifttt_transport import output_evidence_from_snapshot
+        for fault in ("valid","expires_at_callback","unknown","on","wrong_execution"):
+            with self.subTest(fault=fault):
+                initial=datetime.now(timezone.utc);current=[initial];assessed=initial-timedelta(seconds=29)
+                energy={"eligible":True,"observed_at":assessed.isoformat(),"battery_soc_pct":90,"solar_power_w":3000,"grid_power_w":0,"load_power_w":1000,"battery_power_w":-1000,"battery_state":"charging"}
+                conditions={"start_eligible":True,"stop_required":False,"protection_safe":True,"assessed_at":assessed.isoformat(),"event_id":"ROOTLINE-EXEC-"+"C"*32}
+                duty=offline_borehole_claim(now=assessed,energy=energy,conditions=conditions)
+                proof=output_evidence_from_snapshot(cloud_borehole_route(now=assessed),device_id="1002851416",channel=1)
+                duty.update(claimed_at=(initial-timedelta(seconds=1)).isoformat(),provider_capacity_permit="home_assistant:"+"a"*64,
+                    claim_provider_evidence={**proof,"execution_id":duty["execution_id"]})
+                if fault=="unknown":duty["claim_provider_evidence"].update(authoritative=False,state="Unknown")
+                if fault=="on":duty["claim_provider_evidence"]["state"]="ON"
+                if fault=="wrong_execution":duty["claim_provider_evidence"]["execution_id"]="other"
+                ledger=OfflineBoreholeLedger([duty]);commands=[];authorized=[];callbacks=[]
+                class FixedClock(datetime):
+                    @classmethod
+                    def now(cls,tz=None):return current[0] if tz else current[0].replace(tzinfo=None)
+                devices,entities,_=fixture("1002851416")
+                devices[0].update(identifiers=[["sonoff","1002851416"]],config_entries=["synthetic_entry_123"])
+                entities[0].update(platform="sonoff",unique_id="1002851416_1",config_entry_id="synthetic_entry_123")
+                class Client:
+                    deadline=10**20
+                    def __init__(self,env):pass
+                    def __enter__(self):return self
+                    def __exit__(self,*args):pass
+                    def request(self,kind,**request):
+                        if kind=="config/device_registry/list":return devices
+                        if kind=="config/entity_registry/list":return entities
+                        assert kind=="rootline_observer/command"
+                        commands.append(request)
+                        response=_owned_cloud_proof(duty,"ON",at=current[0])["controller_acceptance"]
+                        response.update(request);return response
+                env={**ENV,**COMMAND_ENV,"ROOTLINE_BOREHOLE_ENABLED":"true","ROOTLINE_HOME_ASSISTANT_COMMAND_TRANSPORT":"sonoff_cloud","ROOTLINE_HOME_ASSISTANT_SONOFF_ENTRY_ID":"synthetic_entry_123"}
+                transport=RootlineIFTTTTransport(token_store=object(),environ=env)
+                contract=get_device_contract("BOREHOLE-1-MINI-R4-CH1")
+                original_send=ha.send_state
+                def injected_send(**kwargs):return original_send(**kwargs,client_factory=Client)
+                def final_callback():
+                    callbacks.append("durable_attempt_callback")
+                    if fault=="expires_at_callback":current[0]=initial+timedelta(seconds=2)
+                def sender():return transport._send_bound_state(contract=contract,device_id="1002851416",channel=1,state="ON",idempotency_key=duty["execution_id"]+":ON",network_attempt=final_callback)
+                with ca.scope(env),execution_duty(duty),ledger.installed(),patch.object(adapter,"datetime",FixedClock),patch.object(ha,"datetime",FixedClock),patch.object(ha,"send_state",injected_send),patch.object(persisted,"authorize_command_on_sender",lambda value:authorized.append(deepcopy(value))),patch.object(persisted,"_current_borehole_conditions_match",return_value=True),patch.object(owners,"owner_start_allowed",return_value=True):
+                    result=persisted._dispatch_managed_on_edge({**duty,"dispatch":sender},borehole=True)
+                    before=deepcopy(commands)
+                    persisted._dispatch_managed_on_edge({**duty,"dispatch":sender},borehole=True)
+                self.assertEqual(commands,before)
+                self.assertEqual(sum(row.get("action")=="claim_borehole_dispatch" for row in ledger.rows),1)
+                if fault=="valid":self.assertEqual(len(commands),1);self.assertTrue(result["provider_command_attempted"])
+                else:self.assertEqual(commands,[]);self.assertFalse(result["provider_command_attempted"])
+                if fault=="expires_at_callback":
+                    self.assertEqual(callbacks,["durable_attempt_callback"])
+                    self.assertLess((current[0]-datetime.fromisoformat(duty["claimed_at"])).total_seconds(),30)
+                self.assertTrue(authorized)

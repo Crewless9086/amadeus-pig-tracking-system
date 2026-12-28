@@ -732,3 +732,53 @@ def test_near_owned_injector_stop_defers_grid_before_any_optional_reads(monkeypa
     assert result["short_auxiliary_duty_owned"] is True
     assert result["eskom"]["status"]=="eskom_owned_shutdown_prioritized"
     assert result["hardware_commands"]==0
+
+
+
+def test_unknown_exhausted_borehole_keeps_hold_while_independent_mixer_off_and_eskom_continue(monkeypatch):
+    from modules.telemetry import rootline_eskom_runtime as eskom
+    from modules.telemetry import rootline_managed_devices_runtime as managed
+    from modules.telemetry import rootline_command_acceptance as ca
+    from tests import test_rootline_eskom_runtime as grid
+    from tests.test_rootline_controller_shutdown_postgres import OfflineBoreholeLedger, offline_borehole_claim
+    from tests.test_rootline_command_mode import ENV
+    at=datetime.now(timezone.utc);claim=offline_borehole_claim();ledger=OfflineBoreholeLedger([claim])
+    for n in (1,2,3):ledger.seed_off(claim,n)
+    auxiliary=Store();auxiliary.active_aux={"execution_id":"SYNTHETIC-INDEPENDENT-MIXER",
+        "auxiliary_device_id":"FERTILIZER-MIXER-CH2","device_type":"fertilizer_mixer",
+        "device_id":"100204d497","channel":2,"state":"Active","claimed_at":(at-timedelta(minutes=6)).isoformat(),
+        "primary_stop_deadline":(at-timedelta(seconds=1)).isoformat(),"maximum_duration_seconds":300,"on_attempts":1,
+        "start_evidence":{"authoritative":True,"state":"ON","retrieved_at":(at-timedelta(minutes=5)).isoformat()}}
+    grid_store=grid.Store();switch=grid.Switch();switch.state="ON"
+    def store(action,body):
+        if "eskom" in action:return grid_store(action,body)
+        if "borehole" in action or action=="dispatch_controller_off":return ledger.call(action,body)
+        return auxiliary(action,body)
+    class IndependentTransport(Transport):
+        def read_output_state(self,**kwargs):
+            if kwargs["device_id"]=="1002851416":return {"authoritative":False,"state":"Unknown"}
+            return {"authoritative":True,"state":self.state,"device_id":kwargs["device_id"],"channel":kwargs["channel"],"evidence_id":"e"*64,"retrieved_at":at.isoformat()}
+        def set_state(self,**kwargs):
+            assert kwargs["device_id"]!="1002851416" and kwargs["state"]=="OFF"
+            return super().set_state(**kwargs)
+    transport=IndependentTransport(state="ON")
+    monkeypatch.setattr("modules.telemetry.power_service.get_current_power_state",lambda **_:({"success":True,"current":{"battery_soc_pct":90,"solar_power_w":3000,"load_power_w":1000,"grid_power_w":0,"battery_power_w":-1000,"battery_state":"charging"},"source":{"last_reading_at":at.isoformat()}},200))
+    monkeypatch.setattr("modules.telemetry.rootline_device_spine.load_device_record",lambda *a,**k:grid.canonical())
+    monkeypatch.setattr("modules.telemetry.rootline_water_energy_plan.read_current_borehole_faults",lambda *a,**k:{"safe":None})
+    monkeypatch.setattr("modules.telemetry.weather_service.get_weather_control_snapshot",lambda *a,**k:({},200))
+    monkeypatch.setattr("modules.telemetry.rootline_execution_runtime._refresh_one_controller_availability",lambda *a,**k:None)
+    real=eskom.run_eskom_cycle
+    def grid_cycle(**kwargs):
+        return real(**kwargs,observation_cache=eskom.EskomObservationCache(),
+            readback=lambda:{**switch.read(),"retrieved_at":at.isoformat()},dispatch=switch.send)
+    monkeypatch.setattr(eskom,"run_eskom_cycle",grid_cycle)
+    with ca.scope(ENV),ledger.installed():
+        result=_managed_reassessment(environ={**grid.CONFIG,**ENV},database_url="synthetic",store=store,
+            token_store=object(),transport=transport,now=at,clock=lambda:at,allow_new_starts=False,allow_eskom_off=True)
+    assert ledger.call("load_active_borehole",None) is not None
+    assert not any(r.get("action")=="record_borehole_aborted" for r in ledger.rows)
+    assert [(r["device_id"],r["channel"],r["state"]) for r in transport.calls]==[("100204d497",2,"OFF")]
+    assert auxiliary.active_aux is None
+    assert result["eskom"]["status"]=="eskom_state_verified",result
+    assert [state for state,_ in switch.calls]==["OFF"]
+    assert not any(r.get("action")=="record_borehole_completed" for r in ledger.rows)

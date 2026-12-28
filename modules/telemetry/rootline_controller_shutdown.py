@@ -56,7 +56,52 @@ def dispatch_owned_off(body):
         valid = valid and not cursor.fetchone()[0]
         receipt = next((row.get("outcome") for row in rows if row.get("action") == outcome_action
             and command_confirmed(row.get("outcome"), execution, "OFF")), None)
-        return rows, valid, receipt
+        startup = False
+        if execution["device_id"] == "1002851416" and type(execution.get("channel")) is int and execution["channel"] == 1:
+            claims = [row for row in rows if row.get("action") == "claim_borehole_before_on"]
+            from modules.telemetry.rootline_command_acceptance import active_command, moment
+            maturities = [row for row in rows if row.get("action") in {"mark_borehole_active", "adopt_borehole_observed_on"}]
+            def canonical_maturity(row):
+                at = moment((row.get("command_on_receipt") or {}).get("accepted_at") or row.get("claimed_at"))
+                if (row.get("execution_id") != execution.get("execution_id")
+                        or row.get("device_id") != "1002851416" or type(row.get("channel")) is not int or row["channel"] != 1
+                        or row.get("event_id") != s._event_id(row["action"], {k:v for k,v in row.items() if k not in {"action", "event_id"}})
+                        or at is None or not active_command(row, now=at)
+                        or not all(execution.get(key) == row.get(key) for key in unchanged + (
+                            "execution_id", "device_key", "acceptance_mode", "contract_version", "stop_mode",
+                            "execution_origin", "command_on_receipt", "command_adoption_evidence", "original_start_at",
+                            "provider_start_evidence", "eligibility_sha256", "consumption_key"))):
+                    return False
+                if row.get("device_key") != "ewelink:ewelink_owner_account:1002851416:1":
+                    return False
+                if not claims:
+                    # Canonical legacy Active/adopted safety OFF has no missing
+                    # historical eligibility manufactured on its behalf.
+                    return True
+                if row.get("execution_origin") == "ha_reported_external_on":
+                    return False
+                return (len(claims) == 1 and s._valid_borehole_eligibility(claims[0])
+                    and claims[0].get("event_id") == s._event_id("claim_borehole_before_on", claims[0])
+                    and s._managed_claim_matches(rows, row, s._managed_family(borehole=True))
+                    and any(item.get("action") == "claim_borehole_dispatch"
+                        and item.get("event_id") == s._event_id("claim_borehole_dispatch", item)
+                        and s._managed_claim_matches(rows, item, s._managed_family(borehole=True)) for item in rows)
+                    and any(item.get("action") == "record_borehole_on_outcome"
+                        and item.get("on_outcome") == row.get("command_on_receipt") for item in rows))
+            mature = len(maturities) == 1 and canonical_maturity(maturities[0])
+            if maturities and not mature:
+                valid = False
+            if not maturities:
+                canonical = (len(claims) == 1
+                    and claims[0].get("event_id") == s._event_id("claim_borehole_before_on", claims[0])
+                    and s._valid_borehole_eligibility(claims[0])
+                    and s._managed_claim_matches(rows, execution, s._managed_family(borehole=True))
+                    and command_execution(claims[0]) and claims[0].get("operation") == "command_on"
+                    and not any(row.get("action") in {"record_borehole_completed", "record_borehole_aborted",
+                        "record_execution_not_dispatched"} for row in rows))
+                valid = valid and canonical
+                startup = canonical
+        return rows, valid, receipt, startup
     def connect():
         return connect_bounded_rootline_postgres(database_url=os.environ.get("DATABASE_URL"), read_only=False, read_committed=True)
     def lock(cursor):
@@ -64,12 +109,17 @@ def dispatch_owned_off(body):
         cursor.execute("select pg_advisory_xact_lock(%s)", (1874320912,))
     with connect() as connection, connection.cursor() as cursor:
         lock(cursor)
-        rows, valid, receipt = inspect(cursor)
+        rows, valid, receipt, startup = inspect(cursor)
         if receipt is not None:
             return {"reused_outcome": receipt}
         if not valid:
             return {"accepted_unambiguous": False, "provider_command_attempted": False, "status": "shutdown_ownership_retired"}
         attempts = [row for row in rows if row.get("action") == claim_action]
+        if startup and (any(type(row.get("attempt")) is not int or row["attempt"] < 1 for row in attempts)
+                or len({row["attempt"] for row in attempts}) != len(attempts)):
+            return {"accepted_unambiguous": False, "provider_command_attempted": False, "status": "shutdown_startup_budget_unproven"}
+        if startup and (len(attempts) >= 3 or any(row["attempt"] >= 3 for row in attempts)):
+            return {"accepted_unambiguous": False, "provider_command_attempted": False, "status": "shutdown_startup_observation_required"}
         number = max((int(row.get("attempt") or 0) for row in attempts), default=0)+1
         cursor.execute("select clock_timestamp()")
         now = cursor.fetchone()[0]
@@ -95,9 +145,16 @@ def dispatch_owned_off(body):
     # Claim committed before I/O. The second lock serializes accepted receipt reuse.
     with connect() as connection, connection.cursor() as cursor:
         lock(cursor)
-        rows, valid, receipt = inspect(cursor)
+        rows, valid, receipt, startup = inspect(cursor)
         if receipt is not None:
             return {"reused_outcome": receipt}
+        if startup:
+            attempts = [row for row in rows if row.get("action") == claim_action]
+            if (number > 3 or len(attempts) > 3
+                    or any(type(row.get("attempt")) is not int or not 1 <= row["attempt"] <= 3 for row in attempts)
+                    or len({row["attempt"] for row in attempts}) != len(attempts)
+                    or sum(row.get("attempt") == number for row in attempts) != 1):
+                return {"accepted_unambiguous": False, "provider_command_attempted": False, "status": "shutdown_startup_observation_required"}
         if any(row.get("action") == claim_action and int(row.get("attempt") or 0) > number for row in rows):
             return {"accepted_unambiguous": False, "provider_command_attempted": False, "status": "shutdown_attempt_superseded"}
         if not valid:
