@@ -993,6 +993,39 @@ def _validate_external_receipt_envelope(
     }
 
 
+def _validate_protected_connection(cursor):
+    cursor.execute("set transaction read only")
+    cursor.execute("set local statement_timeout='10000ms'")
+    cursor.execute("set local lock_timeout='3000ms'")
+    cursor.execute("set local idle_in_transaction_session_timeout='10000ms'")
+    cursor.execute("show transaction_read_only")
+    if str(cursor.fetchone()[0]).lower() != "on":
+        raise MissionAdmissionError("canonical_database_not_read_only")
+    for setting, allowed in (
+        ("statement_timeout", {"10s", "10000ms"}),
+        ("lock_timeout", {"3s", "3000ms"}),
+        ("idle_in_transaction_session_timeout", {"10s", "10000ms"}),
+    ):
+        cursor.execute(f"show {setting}")
+        if str(cursor.fetchone()[0]).lower() not in allowed:
+            raise MissionAdmissionError("canonical_database_timeout_invalid")
+    cursor.execute("select rolsuper,rolcreaterole,rolcreatedb,rolreplication,rolbypassrls from pg_roles where rolname=current_user")
+    role = cursor.fetchone()
+    if not role or any(role):
+        raise MissionAdmissionError("canonical_database_privilege_invalid")
+    cursor.execute("select has_database_privilege(current_user,current_database(),'CREATE'),has_schema_privilege(current_user,'public','CREATE')")
+    if any(cursor.fetchone()):
+        raise MissionAdmissionError("canonical_database_privilege_invalid")
+    for table in ("charlie_missions", "charlie_mission_events", "operational_events"):
+        cursor.execute(
+            "select has_table_privilege(current_user,%s,'SELECT'),has_table_privilege(current_user,%s,'INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')",
+            (f"public.{table}", f"public.{table}"),
+        )
+        can_read, can_write = cursor.fetchone()
+        if not can_read or can_write:
+            raise MissionAdmissionError("canonical_database_privilege_invalid")
+
+
 def _protected_database_url(environ):
     database_url = str(environ.get(ADMISSION_READ_DATABASE_ENV) or "").strip()
     if not database_url or "sslmode=require" not in database_url.lower():
@@ -1001,36 +1034,7 @@ def _protected_database_url(environ):
         import psycopg
         with psycopg.connect(database_url, connect_timeout=3) as connection:
             with connection.cursor() as cursor:
-                cursor.execute("set transaction read only")
-                cursor.execute("set local statement_timeout='10000ms'")
-                cursor.execute("set local lock_timeout='3000ms'")
-                cursor.execute("set local idle_in_transaction_session_timeout='10000ms'")
-                cursor.execute("show transaction_read_only")
-                if str(cursor.fetchone()[0]).lower() != "on":
-                    raise MissionAdmissionError("canonical_database_not_read_only")
-                for setting, allowed in (
-                    ("statement_timeout", {"10s", "10000ms"}),
-                    ("lock_timeout", {"3s", "3000ms"}),
-                    ("idle_in_transaction_session_timeout", {"10s", "10000ms"}),
-                ):
-                    cursor.execute(f"show {setting}")
-                    if str(cursor.fetchone()[0]).lower() not in allowed:
-                        raise MissionAdmissionError("canonical_database_timeout_invalid")
-                cursor.execute("select rolsuper,rolcreaterole,rolcreatedb,rolreplication,rolbypassrls from pg_roles where rolname=current_user")
-                role = cursor.fetchone()
-                if not role or any(role):
-                    raise MissionAdmissionError("canonical_database_privilege_invalid")
-                cursor.execute("select has_database_privilege(current_user,current_database(),'CREATE'),has_schema_privilege(current_user,'public','CREATE')")
-                if any(cursor.fetchone()):
-                    raise MissionAdmissionError("canonical_database_privilege_invalid")
-                for table in ("charlie_missions", "charlie_mission_events", "operational_events"):
-                    cursor.execute(
-                        "select has_table_privilege(current_user,%s,'SELECT'),has_table_privilege(current_user,%s,'INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')",
-                        (f"public.{table}", f"public.{table}"),
-                    )
-                    can_read, can_write = cursor.fetchone()
-                    if not can_read or can_write:
-                        raise MissionAdmissionError("canonical_database_privilege_invalid")
+                _validate_protected_connection(cursor)
     except MissionAdmissionError:
         raise
     except Exception as exc:
@@ -1038,10 +1042,15 @@ def _protected_database_url(environ):
     return database_url
 
 
-def _canonical_contract_for_pull(number, base, head, branch, diff_sha256, changed_files, database_url):
-    result, status = list_missions(limit=100, database_url=database_url)
+def _canonical_contract_for_pull(number, base, head, branch, diff_sha256, changed_files, database_url, *, connect_factory=None, require_complete=False):
+    if connect_factory is None:
+        result, status = list_missions(limit=100, database_url=database_url)
+    else:
+        result, status = list_missions(limit=100, database_url=database_url, connect_factory=connect_factory)
     if status >= 400 or not result.get("success"):
         raise MissionAdmissionError("CANONICAL_AUTHORITY_UNAVAILABLE")
+    if require_complete and (not isinstance(result.get("missions"), list) or len(result["missions"]) >= 50):
+        raise MissionAdmissionError("canonical_candidate_cohort_incomplete")
     matches = []
     for mission in result.get("missions") or []:
         metadata = mission.get("metadata") if isinstance(mission.get("metadata"), dict) else {}
