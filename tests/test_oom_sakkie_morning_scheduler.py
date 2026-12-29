@@ -336,3 +336,217 @@ def test_morning_recipient_diagnostics_are_bounded_and_validate_field_types(monk
     assert code == 1
     assert result["morning_recipient_failures"] == [
         {"recipient_index": index, "success": False} for index in range(1, 9)]
+
+
+# Manager HTTPError diagnostics: real scheduler/post path, synthetic opener only.
+_MANAGER_DIAGNOSTIC_CYCLE = "OOM-MANAGER-CYCLE-20261229T083001123456Z-" + "ABCDEF0123456789" * 2
+_MANAGER_DIAGNOSTIC_NOW = datetime(2026, 12, 29, 8, 30, tzinfo=timezone.utc)
+
+
+class _ManagerDiagnosticBody:
+    def __init__(self, raw=b"", error=None):
+        import io
+        self.stream = io.BytesIO(raw)
+        self.error = error
+        self.read_sizes = []
+        self.close_calls = 0
+
+    def read(self, size=-1):
+        self.read_sizes.append(size)
+        if self.error is not None:
+            raise self.error
+        return self.stream.read(size)
+
+    def close(self):
+        self.close_calls += 1
+        self.stream.close()
+
+    @property
+    def closed(self):
+        return self.stream.closed
+
+
+def _run_manager_diagnostic(monkeypatch, raw, *, headers=None, read_error=None,
+                            failed_stage="general-manager-cycle"):
+    import io, json
+    module = _script_module(monkeypatch)
+    monkeypatch.setattr(module, "synthetic", "")
+    stream = _ManagerDiagnosticBody(raw, read_error)
+    error = HTTPError(module.url.rsplit("/", 1)[0] + "/" + failed_stage,
+        503, "PRIVATE_REASON_SENTINEL", {} if headers is None else headers, stream)
+    error_close = error.close
+    close_calls = []
+    def close_once():
+        close_calls.append(True)
+        return error_close()
+    error.close = close_once
+    calls = []
+
+    class Response(io.BytesIO):
+        def __enter__(self):
+            return self
+        def __exit__(self, *unused):
+            self.close()
+
+    def opener(request, timeout):
+        stage = request.full_url.rsplit("/", 1)[-1]
+        calls.append({"url": request.full_url, "method": request.get_method(),
+            "headers": dict(request.header_items()), "payload": json.loads(request.data),
+            "timeout": timeout})
+        if stage == failed_stage:
+            raise error
+        statuses = {"protected-payment-recovery": "payment_recovery_idle",
+            "green-print-recovery": "documents_green_recovery_idle",
+            "beacon-publication-cycle": "beacon_publication_cycle_completed",
+            "morning-schedule": "daily_manager_replay_suppressed",
+            "general-manager-cycle": "general_manager_cycle_completed"}
+        return Response(json.dumps({"success": True, "status": statuses[stage]}).encode())
+
+    monkeypatch.setattr(module.urllib.request, "urlopen", opener)
+    result, code = module.run_scheduler(now=_MANAGER_DIAGNOSTIC_NOW)
+    assert len(calls) == 5
+    assert [c["url"].rsplit("/", 1)[-1] for c in calls] == [
+        "protected-payment-recovery", "green-print-recovery", "beacon-publication-cycle",
+        "morning-schedule", "general-manager-cycle"]
+    assert all(c["method"] == "POST" and c["payload"] == {} for c in calls)
+    assert all(c["url"].startswith("https://example.test/") for c in calls)
+    assert all(c["headers"].get("Authorization") == "Bearer " + "x" * 32 for c in calls)
+    assert [c["timeout"] for c in calls] == [120, 120, 120, 120, 90]
+    assert code == 1 and result["success"] is False
+    assert stream.read_sizes == [4096] and close_calls == [True] and stream.closed
+    failure = next(f for f in result["request_failures"]
+                   if f["stage"] == failed_stage.replace("-", "_"))
+    assert failure["http_status"] == 503 and failure["failure_kind"] == "HTTPError"
+    assert failure["provider_effects_unknown"] is True
+    assert "PRIVATE" not in json.dumps(result)
+    return result, failure
+
+
+@pytest.mark.parametrize("fatal", [False, True])
+def test_manager_http_error_preserves_real_cycle_diagnostics_without_success_upgrade(monkeypatch, fatal):
+    import json
+    body = {"success": False, "status": ("general_manager_cycle_failed" if fatal else
+        "general_manager_cycle_deadline_contained"), "cycle_id": _MANAGER_DIAGNOSTIC_CYCLE,
+        "failure_kind": "QueryCanceled", "brain_guard": {"PRIVATE": "PRIVATE_BRAIN"},
+        "case_results": [{"answer": "PRIVATE_CASE"}], "private_data": "PRIVATE_BODY",
+        "sqlstate": "PRIVATE_SQLSTATE", "token": "PRIVATE_TOKEN"}
+    if not fatal:
+        body["processing_timings_ms"] = {"source_collection": 123.25,
+            "reconciliation_and_claim": 456, "dispatch": 789.5, "PRIVATE_EXTRA": 1}
+    result, f = _run_manager_diagnostic(monkeypatch, json.dumps(body).encode(),
+        headers={"Rndr-Id": "ab12cd34-5678-90ef"})
+    assert result["manager_status"] == "general_manager_cycle_request_contained"
+    assert result["manager_failure_kind"] == "HTTPError"
+    assert result["manager_cycle_id"] is None
+    assert f["response_status"] == body["status"]
+    assert f["response_cycle_id"] == _MANAGER_DIAGNOSTIC_CYCLE
+    assert f["response_failure_kind"] == "QueryCanceled"
+    assert f["response_request_id"] == "ab12cd34-5678-90ef"
+    assert f["response_body_read"] == "returned" and f["response_body_json"] == "object"
+    assert f["response_body_bytes"] == len(json.dumps(body).encode())
+    assert f["response_body_limit_reached"] is False
+    if fatal:
+        assert "response_processing_timings_ms" not in f
+    else:
+        assert f["response_processing_timings_ms"] == {"source_collection": 123.25,
+            "reconciliation_and_claim": 456, "dispatch": 789.5}
+    assert set(f) <= {"stage", "failure_kind", "provider_effects_unknown", "http_status",
+        "response_status", "response_cycle_id", "response_failure_kind", "response_request_id",
+        "response_body_read", "response_body_json", "response_body_bytes",
+        "response_body_limit_reached", "response_processing_timings_ms"}
+
+
+@pytest.mark.parametrize("raw,state", [
+    (b"", "empty"), (b"not JSON PRIVATE_BODY", "invalid"),
+    (b'"PRIVATE_STRING"', "non_object"), (b"[]", "non_object"),
+    (b"null", "non_object"), (b"42", "non_object"), (b"\xff", "invalid")])
+def test_manager_http_error_classifies_body_without_retaining_it(monkeypatch, raw, state):
+    _, f = _run_manager_diagnostic(monkeypatch, raw)
+    assert f["response_body_read"] == "returned"
+    assert f["response_body_bytes"] == len(raw)
+    assert f["response_body_json"] == state
+    assert f["response_body_limit_reached"] is False
+    assert "response_status" not in f and "response_cycle_id" not in f
+
+
+@pytest.mark.parametrize("valid_json", [False, True])
+def test_manager_body_limit_is_not_a_truncation_claim(monkeypatch, valid_json):
+    payload = b'{"status":"general_manager_cycle_failed"}'
+    raw = payload + b" " * (4096 - len(payload)) if valid_json else b"x" * 5000
+    _, f = _run_manager_diagnostic(monkeypatch, raw)
+    assert f["response_body_bytes"] == 4096 and f["response_body_limit_reached"] is True
+    assert f["response_body_json"] == ("object" if valid_json else "invalid")
+    assert "truncated" not in str(f).lower()
+
+
+@pytest.mark.parametrize("failure", ["incomplete", "timeout"])
+def test_manager_http_error_body_read_failure_is_safe_and_closed(monkeypatch, failure):
+    from http.client import IncompleteRead
+    error = IncompleteRead(b"PRIVATE_PARTIAL", 200) if failure == "incomplete" else TimeoutError("PRIVATE_TIMEOUT")
+    _, f = _run_manager_diagnostic(monkeypatch, b"", read_error=error,
+        headers={"Rndr-Id": "ab12cd34-5678-90ef"})
+    assert f["response_body_read"] == "error" and f["response_body_json"] == "unavailable"
+    assert "response_body_bytes" not in f and "response_body_limit_reached" not in f
+    assert f["response_request_id"] == "ab12cd34-5678-90ef"
+
+
+@pytest.mark.parametrize("headers", [None, {}, {"Rndr-Id": None}, {"Rndr-Id": []},
+    {"Rndr-Id": ""}, {"Rndr-Id": "x" * 129}, {"Rndr-Id": "PRIVATE SPACE"},
+    {"Rndr-Id": "PRIVATE\r\nHEADER"}, {"Rndr-Id": "caf\u00e9"}])
+def test_manager_request_id_is_bounded_ascii_opaque_metadata(monkeypatch, headers):
+    _, f = _run_manager_diagnostic(monkeypatch, b"{}", headers=headers)
+    assert "response_request_id" not in f and f["response_body_json"] == "object"
+
+
+def test_manager_header_accessor_failure_never_prevents_body_read(monkeypatch):
+    class BrokenHeaders:
+        def get(self, key):
+            raise RuntimeError("PRIVATE_HEADER_EXCEPTION")
+    _, f = _run_manager_diagnostic(monkeypatch, b'{"status":"general_manager_cycle_failed"}',
+        headers=BrokenHeaders())
+    assert f["response_status"] == "general_manager_cycle_failed"
+    assert "response_request_id" not in f
+
+
+@pytest.mark.parametrize("updates", [
+    {}, {"status": None}, {"status": "PRIVATE status"}, {"status": "x" * 121},
+    {"status": 123}, {"cycle_id": "PRIVATE_CYCLE"},
+    {"cycle_id": _MANAGER_DIAGNOSTIC_CYCLE.lower()},
+    {"cycle_id": "OOM-MANAGER-CYCLE-20261229T083001Z-" + "A" * 32},
+    {"cycle_id": _MANAGER_DIAGNOSTIC_CYCLE + "PRIVATE"},
+    {"failure_kind": "PRIVATE exception text"}, {"failure_kind": ["PRIVATE"]},
+    {"failure_kind": "x" * 65}])
+def test_manager_response_metadata_does_not_copy_invalid_or_missing_fields(monkeypatch, updates):
+    import json
+    _, f = _run_manager_diagnostic(monkeypatch, json.dumps(updates).encode())
+    assert "response_status" not in f and "response_cycle_id" not in f
+    assert "response_failure_kind" not in f
+
+
+@pytest.mark.parametrize("value", [-1, True, False, None, "12", {}, [], float("nan"),
+    float("inf"), float("-inf"), 3600001, 10 ** 100])
+def test_manager_timing_fields_refuse_nonfinite_negative_boolean_and_oversized_values(monkeypatch, value):
+    import json
+    _, f = _run_manager_diagnostic(monkeypatch, json.dumps({"processing_timings_ms": {
+        "source_collection": value, "reconciliation_and_claim": 0, "dispatch": 2.5,
+        "collection": 5, "PRIVATE_TIMING": 6}}).encode())
+    assert f["response_processing_timings_ms"] == {"reconciliation_and_claim": 0, "dispatch": 2.5}
+
+
+@pytest.mark.parametrize("body", [{"processing_timings_ms": []},
+    {"processing_timings_ms": "PRIVATE"}, {"processing_timings_ms": {}},
+    {"processing_timings_ms": {"collection": 1, "PRIVATE": 2}}])
+def test_manager_timings_require_actual_response_keys(monkeypatch, body):
+    import json
+    _, f = _run_manager_diagnostic(monkeypatch, json.dumps(body).encode())
+    assert "response_processing_timings_ms" not in f
+
+
+def test_manager_only_diagnostics_do_not_expand_other_http_error_stages(monkeypatch):
+    import json
+    body = {"status": "upstream_unavailable", "cycle_id": _MANAGER_DIAGNOSTIC_CYCLE,
+        "failure_kind": "QueryCanceled", "processing_timings_ms": {"dispatch": 1}}
+    result, f = _run_manager_diagnostic(monkeypatch, json.dumps(body).encode(),
+        headers={"Rndr-Id": "ab12cd34-5678-90ef"}, failed_stage="beacon-publication-cycle")
+    assert set(f) == {"stage", "failure_kind", "provider_effects_unknown", "http_status", "response_status"}
+    assert result["manager_status"] == "general_manager_cycle_completed"
