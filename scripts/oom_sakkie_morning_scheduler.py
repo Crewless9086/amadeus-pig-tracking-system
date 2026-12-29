@@ -66,11 +66,43 @@ def run_scheduler(*, now=None, post_fn=post):
                        "provider_effects_unknown": True}
             if isinstance(exc, HTTPError):
                 failure["http_status"] = exc.code
+                if stage == "general_manager_cycle":
+                    failure.update(response_body_read="error", response_body_json="unavailable")
+                    try:
+                        request_id = exc.headers.get("Rndr-Id") if exc.headers is not None else None
+                        if isinstance(request_id, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", request_id):
+                            failure["response_request_id"] = request_id
+                    except Exception:
+                        # Header metadata must never prevent the one bounded body read.
+                        pass
                 try:
-                    body = json.loads(exc.read(4096))
+                    raw = exc.read(4096)
+                    if stage == "general_manager_cycle":
+                        failure.update(response_body_read="returned", response_body_bytes=len(raw),
+                            response_body_limit_reached=len(raw) == 4096,
+                            response_body_json="empty" if not raw else "invalid")
+                    body = json.loads(raw)
                     status = body.get("status") if isinstance(body, dict) else None
                     if isinstance(status, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,119}", status):
                         failure["response_status"] = status
+                    if stage == "general_manager_cycle":
+                        failure["response_body_json"] = "object" if isinstance(body, dict) else "non_object"
+                        if isinstance(body, dict):
+                            cycle_id = body.get("cycle_id")
+                            if isinstance(cycle_id, str) and re.fullmatch(
+                                    r"OOM-MANAGER-CYCLE-[0-9]{8}T[0-9]{12}Z-[0-9A-F]{32}", cycle_id):
+                                failure["response_cycle_id"] = cycle_id
+                            kind = body.get("failure_kind")
+                            if isinstance(kind, str) and re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,63}", kind):
+                                failure["response_failure_kind"] = kind
+                            timings = body.get("processing_timings_ms")
+                            if isinstance(timings, dict):
+                                safe_timings = {key: timings[key] for key in (
+                                    "source_collection", "reconciliation_and_claim", "dispatch")
+                                    if type(timings.get(key)) in (int, float)
+                                    and 0 <= timings[key] <= 3600000}
+                                if safe_timings:
+                                    failure["response_processing_timings_ms"] = safe_timings
                     if stage == "morning_schedule":
                         recipients = _recipient_failures(body)
                         if recipients:
