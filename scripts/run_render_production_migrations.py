@@ -28,6 +28,7 @@ from scripts import charlie_mission_access as charlie_access
 from scripts import charlie_admin_ledger_contract as charlie_ledger
 from scripts import charlie_email_contract as charlie_email
 from scripts import charlie_ceo_worker_contract as charlie_ceo
+from scripts import oom_manager_event_index as manager_index
 
 LOCK_KEY = 8_260_820_000_1
 HEX_COMMIT = re.compile(r"^[0-9a-f]{40}$")
@@ -152,6 +153,10 @@ ALLOWLIST += (AllowedMigration(charlie_email.MIGRATION_ID, charlie_email.FILENAM
 ALLOWLIST += (AllowedMigration(charlie_ceo.MIGRATION_ID, charlie_ceo.FILENAME,
     charlie_ceo.SQL_SHA256),)
 
+# Manager27 extends only the exact, genuinely verified 26-item prefix.
+ALLOWLIST += (AllowedMigration(manager_index.MIGRATION_ID, manager_index.FILENAME,
+    manager_index.SQL_SHA256),)
+
 # One recorded external migration changed an object already covered by prefix 8.
 # This is a closed transition, not an alternate baseline or a generic drift waiver.
 # The original checkpoint and historical migration execution remain immutable.
@@ -226,6 +231,7 @@ FARROWING_PREDECESSOR_ACTION_KINDS = tuple(
     if value != "herdmaster_record_farrowing_litter"
 )
 EXPECTED_MIGRATION_LOG_DESCRIPTIONS = {
+    manager_index.MIGRATION_ID: manager_index.DESCRIPTION,
     charlie_access.MIGRATION_ID: charlie_access.DESCRIPTION,
     charlie_ledger.MIGRATION_ID: charlie_ledger.DESCRIPTION,
     charlie_email.MIGRATION_ID: charlie_email.DESCRIPTION,
@@ -536,9 +542,11 @@ def _rootline_catalog_scope(items=None) -> tuple[list[str], list[str]]:
         + (list(charlie_access.RELATIONS) if any(item.migration_id == charlie_access.MIGRATION_ID for item in selected) else [])
         + (list(charlie_ledger.RELATIONS) if any(item.migration_id == charlie_ledger.MIGRATION_ID for item in selected) else [])
         + (list(charlie_email.RELATIONS) if any(item.migration_id == charlie_email.MIGRATION_ID for item in selected) else [])
-        + (list(charlie_ceo.RELATIONS) if any(item.migration_id == charlie_ceo.MIGRATION_ID for item in selected) else []),
+        + (list(charlie_ceo.RELATIONS) if any(item.migration_id == charlie_ceo.MIGRATION_ID for item in selected) else [])
+        + ([manager_index.TABLE_NAME] if any(item.migration_id == manager_index.MIGRATION_ID for item in selected) else []),
         [name for name in CATALOG_FUNCTIONS
-         if has_a or name not in ROOTLINE_CATALOG_FUNCTIONS],
+         if has_a or name not in ROOTLINE_CATALOG_FUNCTIONS]
+        + ([manager_index.FUNCTION_NAME] if any(item.migration_id == manager_index.MIGRATION_ID for item in selected) else []),
     )
 
 
@@ -2452,6 +2460,9 @@ def _verify_catalog_checkpoint(connection, *, service_id: str | None = None) -> 
     expected_functions = [
         name for name in CATALOG_FUNCTIONS if name not in unavailable_functions
     ]
+    if manager_index.MIGRATION_ID in checkpoint_ids:
+        expected_relations += [manager_index.TABLE_NAME]
+        expected_functions += [manager_index.FUNCTION_NAME]
     expected_scope = {
         "relations": expected_relations,
         "functions": expected_functions,
@@ -2616,6 +2627,11 @@ def _verify_migration_precondition(
     *,
     already_applied: bool,
 ) -> str | dict:
+    if item.migration_id == manager_index.MIGRATION_ID:
+        manager_index.verify_target(connection)
+        manager_index.verify_index(connection)
+        _verify_migration_log(connection, item.migration_id, required=already_applied)
+        return "target" if already_applied else "prepared"
     if item.migration_id == charlie_ceo.MIGRATION_ID:
         if already_applied:
             return charlie_ceo.verify(connection, _catalog_snapshot)
@@ -2783,6 +2799,11 @@ def _verify_migration_precondition(
 
 
 def _verify_migration_readback(connection, item: AllowedMigration, *, preimage=None) -> dict:
+    if item.migration_id == manager_index.MIGRATION_ID:
+        manager_index.verify_target(connection)
+        manager_index.verify_index(connection)
+        _verify_migration_log(connection, item.migration_id, required=True)
+        return {"index_exact_valid_ready_live": True, "migration_log_present": True}
     if item.migration_id == charlie_ceo.MIGRATION_ID:
         return charlie_ceo.verify(connection, _catalog_snapshot, before=preimage)
     if item.migration_id == charlie_email.MIGRATION_ID:
@@ -3046,6 +3067,72 @@ def _prepare_accounting_index(connection, runtime_env, *, service_id):
             _verify_migration_readback(connection, item)
     return accounting_index.prepare_index(connection, selected.migration_id)
 
+def _prepare_manager_event_index(connection, runtime_env, *, service_id):
+    """Strict normal successor only; no baseline/bootstrap or missing predecessor."""
+    if (len(ALLOWLIST) != 27 or ALLOWLIST[-1] != AllowedMigration(
+            manager_index.MIGRATION_ID, manager_index.FILENAME, manager_index.SQL_SHA256)
+            or _json_sha256(_allowlist_payload(ALLOWLIST[:-1])) != manager_index.PRIOR_PREFIX_SHA256):
+        raise RuntimeError("manager_index_requires_exact26_prefix")
+    if any(runtime_env.get(name, "").strip() for name in (
+        "RENDER_MIGRATION_BASELINE_IDS", "RENDER_MIGRATION_BASELINE_CATALOG_SHA256",
+        "RENDER_MIGRATION_BASELINE_AUTHORIZATION_ID", "RENDER_MIGRATION_LEGACY_ADOPTION_JSON",
+        "RENDER_MIGRATION_LEGACY_ADOPTION_AUTHORIZATION_ID", "RENDER_MIGRATION_LEGACY_ADOPTION_PACKET_SHA256",
+    )):
+        raise RuntimeError("manager_index_requires_initialized26")
+    with connection.transaction():
+        _verify_private_schema(connection, required=True)
+        for relation in (
+            "app_private.production_migration_receipts",
+            "app_private.production_migration_receipt_identity_anchors",
+            "app_private.production_migration_baselines",
+            "app_private.production_migration_catalog_checkpoints",
+        ):
+            if not connection.execute("select pg_catalog.to_regclass(%s) is not null", (relation,)).fetchone()[0]:
+                raise RuntimeError("manager_index_requires_initialized26")
+        _verify_receipt_guard(connection)
+        checkpoint = _verify_catalog_checkpoint(connection, service_id=service_id)
+        baseline = _load_baseline(connection)
+        baseline_ids = set(baseline["migration_ids"] if baseline else ())
+        for ordinal, item in enumerate(ALLOWLIST, 1):
+            exists = connection.execute("""select exists(select 1 from app_private.production_migration_receipts
+                where migration_id=%s and outcome='applied')""", (item.migration_id,)).fetchone()[0]
+            if item.migration_id in baseline_ids:
+                if exists:
+                    raise RuntimeError("migration_baseline_receipt_overlap:" + item.migration_id)
+                continue
+            if not exists:
+                if ordinal != 27:
+                    raise RuntimeError("manager_index_predecessor_not_applied:" + item.migration_id)
+                _verify_migration_log(connection, item.migration_id, required=False)
+                expected_checkpoint = _allowlist_payload(ALLOWLIST[:-1])
+                continue
+            receipt = _verify_receipt_row(connection, item, ordinal, service_id=service_id,
+                outcome="applied", create_anchor=False)
+            if receipt.get("identity_anchor_missing"):
+                raise RuntimeError("legacy_migration_receipt_identity_unverifiable:" + item.migration_id)
+            _verify_migration_precondition(connection, item, already_applied=True)
+            _verify_migration_readback(connection, item)
+            if ordinal == 27:
+                expected_checkpoint = _allowlist_payload()
+        if checkpoint["allowlist"] != expected_checkpoint:
+            raise RuntimeError("manager_index_requires_exact26_or_receipted27_checkpoint")
+    return manager_index.prepare_index(connection, _catalog_snapshot)
+
+
+def _acquire_manager_migration_lock(connection):
+    """New tail only: at most one second waiting, no snapshot held while asleep."""
+    settings = dict(connection.execute("select name,setting::integer from pg_catalog.pg_settings where name in ('statement_timeout','lock_timeout')").fetchall())
+    wait_seconds = min(1.0, settings['lock_timeout'] / 1000) if settings['lock_timeout'] else 1.0
+    deadline = time.monotonic() + wait_seconds
+    while True:
+        if connection.execute("select pg_try_advisory_lock(%s)", (LOCK_KEY,)).fetchone()[0]:
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise RuntimeError("migration_lock_busy:manager_event_index:no_changes")
+        time.sleep(min(0.1, remaining))
+
+
 ACCOUNTING_LOCK_WAIT_SECONDS = 180.0
 
 
@@ -3081,7 +3168,10 @@ def run(database_url: str, environ: dict[str, str] | None = None) -> dict:
     # transaction. The selected reviewed concurrent index is prepared after read-only
     # eligibility checks. SQL migrations, receipts and checkpoints remain atomic.
     with psycopg.connect(database_url, connect_timeout=10, autocommit=True) as connection:
-        _acquire_migration_lock(connection)
+        if any(item.migration_id == manager_index.MIGRATION_ID for item in ALLOWLIST):
+            _acquire_manager_migration_lock(connection)
+        else:
+            _acquire_migration_lock(connection)
         try:
             preparation_key = ("notification_candidate_index_preparation" if any(
                 item.migration_id == accounting_index.NOTIFICATION_CANDIDATE_MIGRATION_ID for item in ALLOWLIST) else
@@ -3106,11 +3196,19 @@ def run(database_url: str, environ: dict[str, str] | None = None) -> dict:
                 else "restoration_index_preparation" if any(
                 item.migration_id == accounting_index.RESTORATION_MIGRATION_ID for item in ALLOWLIST)
                 else "accounting_index_preparation")
-            report[preparation_key] = _prepare_accounting_index(
-                connection, runtime_env, service_id=service_id
-            )
+            if any(item.migration_id == manager_index.MIGRATION_ID for item in ALLOWLIST):
+                preparation_key = "manager_event_index_preparation"
+                report[preparation_key] = _prepare_manager_event_index(
+                    connection, runtime_env, service_id=service_id
+                )
+            else:
+                report[preparation_key] = _prepare_accounting_index(
+                    connection, runtime_env, service_id=service_id
+                )
             try:
                 with connection.transaction():
+                    if any(item.migration_id == manager_index.MIGRATION_ID for item in ALLOWLIST):
+                        manager_index.lock_prepared_catalog(connection, report[preparation_key], _catalog_snapshot)
                     receipt_table_exists = connection.execute(
                         "select pg_catalog.to_regclass('app_private.production_migration_receipts') is not null"
                     ).fetchone()[0]
@@ -3189,6 +3287,8 @@ def run(database_url: str, environ: dict[str, str] | None = None) -> dict:
                     for ordinal, (item, sql) in enumerate(sql_by_id, 1):
                         active_item = item
                         applying_new_item = False
+                        if item.migration_id == manager_index.MIGRATION_ID:
+                            manager_index.verify_prepared_catalog(connection, report[preparation_key], _catalog_snapshot)
                         if item.migration_id in baseline_ids:
                             applied_exists = connection.execute(
                                 """select exists(select 1
@@ -3314,6 +3414,8 @@ def run(database_url: str, environ: dict[str, str] | None = None) -> dict:
                             prior_checkpoint if "recorded_purpose_transition" in prior_checkpoint else None
                         ),
                     )
+                    if any(item.migration_id == manager_index.MIGRATION_ID for item in ALLOWLIST):
+                        manager_index.verify_prepared_catalog(connection, report[preparation_key], _catalog_snapshot)
             except Exception as exc:
                 if active_item is not None and applying_new_item:
                     prepared = report.get(preparation_key)
