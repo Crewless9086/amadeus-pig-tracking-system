@@ -40,3 +40,11 @@ def test_existing_serialized_job_rail_and_exact_commit_binding_are_preserved():
     assert "cancel-in-progress: false" in WORKFLOW
     assert "RENDER_MIGRATION_EXPECTED_COMMIT=$EXPECTED_SOURCE_COMMIT" in WORKFLOW
     assert "python scripts/run_render_production_migrations.py" in WORKFLOW
+
+
+def test_normal_migration_has_an_on_host_deadline_including_shutdown():
+    expected = ('command="RENDER_MIGRATION_EXPECTED_COMMIT=$EXPECTED_SOURCE_COMMIT '
+                'timeout --signal=INT --kill-after=15s 280s python scripts/run_render_production_migrations.py"')
+    assert WORKFLOW.count(expected) == 1
+    assert WORKFLOW.count('command="RENDER_MIGRATION_EXPECTED_COMMIT=') == 2
+    assert 'environment: production' in WORKFLOW

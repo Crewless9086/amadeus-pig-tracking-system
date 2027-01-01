@@ -76,7 +76,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          command="RENDER_MIGRATION_EXPECTED_COMMIT=$EXPECTED_SOURCE_COMMIT python scripts/run_render_production_migrations.py"
+          command="RENDER_MIGRATION_EXPECTED_COMMIT=$EXPECTED_SOURCE_COMMIT timeout --signal=INT --kill-after=15s 280s python scripts/run_render_production_migrations.py"
           if [[ -n "$LEGACY_ADOPTION_AUTHORIZATION_ID" ]]; then
             command="RENDER_MIGRATION_EXPECTED_COMMIT=$EXPECTED_SOURCE_COMMIT RENDER_MIGRATION_LEGACY_ADOPTION_AUTHORIZATION_ID=$LEGACY_ADOPTION_AUTHORIZATION_ID RENDER_MIGRATION_LEGACY_ADOPTION_PACKET_SHA256=$LEGACY_ADOPTION_PACKET_SHA256 python scripts/run_render_production_migrations.py"
           fi
