@@ -109,6 +109,47 @@ def test_bad_custody_never_reaches_ddl(monkeypatch, fault):
     assert not any(c[0]=='prepare' for c in calls)
 
 
+@pytest.mark.parametrize('ordinals, accepted', [
+    ((1, 1, 2), True), ((1, 2, 3), True),
+    ((1, 1, 3), False), ((1, 2, 2), False), ((2, 1, 2), False),
+    ((1, 2, 1), False), ((1, 3, 2), False),
+])
+def test_adopted_fourth_baseline_checks_complete_anchored_order(monkeypatch, ordinals, accepted):
+    baseline = PREFIX[3].migration_id
+    db, calls = gate(monkeypatch, GateDB({m.migration_id for m in PREFIX} - {baseline}))
+    monkeypatch.setattr(rail, '_load_baseline', lambda _: {'migration_ids': [baseline]})
+    observed = []
+
+    def verify(db, item, ordinal, **options):
+        position = ALL.index(item) + 1
+        assert options == dict(service_id='srv-synthetic', outcome='applied', create_anchor=False)
+        assert ordinal == (None if position <= 3 else position)
+        observed.append(position)
+        stored = ordinals[position - 1] if position <= 3 else position
+        return {'identity_anchor_missing': False, 'ordinal': stored}
+
+    monkeypatch.setattr(rail, '_verify_receipt_row', verify)
+    if accepted:
+        assert rail._prepare_manager_event_index(db, {}, service_id='srv-synthetic') == 'prepared-fixed-only'
+        assert observed == [1, 2, 3, *range(5, 27)]
+        assert [c[1] for c in calls if c[0] == 'read'] == [PREFIX[i-1].migration_id for i in observed]
+        assert calls[-1][0] == 'prepare'
+    else:
+        with pytest.raises(RuntimeError, match='manager_index_legacy_receipt_ordinal_mismatch'):
+            rail._prepare_manager_event_index(db, {}, service_id='srv-synthetic')
+        assert not any(c[0] == 'prepare' for c in calls)
+
+
+def test_adoption_cannot_create_a_missing_anchor(monkeypatch):
+    baseline = PREFIX[3].migration_id
+    db, calls = gate(monkeypatch, GateDB({m.migration_id for m in PREFIX} - {baseline}), receipt_fault=True)
+    monkeypatch.setattr(rail, '_load_baseline', lambda _: {'migration_ids': [baseline]})
+    with pytest.raises(RuntimeError, match='legacy_migration_receipt_identity_unverifiable'):
+        rail._prepare_manager_event_index(db, {}, service_id='srv-synthetic')
+    assert calls == [('receipt', PREFIX[0].migration_id, None,
+                      dict(service_id='srv-synthetic', outcome='applied', create_anchor=False))]
+
+
 def test_replay_requires_27_receipt_and_matching_checkpoint(monkeypatch):
     db,calls=gate(monkeypatch,GateDB({x.migration_id for x in ALL}),checkpoint=rail._allowlist_payload())
     assert rail._prepare_manager_event_index(db,{},service_id='srv-synthetic') == 'prepared-fixed-only'
@@ -184,6 +225,32 @@ def test_nonidle_refuses_before_any_metadata(monkeypatch):
     db=SettingsDB({'statement_timeout':0,'lock_timeout':0});db.autocommit=False
     with pytest.raises(RuntimeError,match='requires_idle_autocommit'):index.prepare_index(db,None)
     assert not db.sql
+
+
+@pytest.mark.parametrize('statement,lock', [(0, 0), (360000, 3000), (3000, 20), (0, 30), (3000, 0)])
+def test_manager_session_limits_precede_lock_and_preserve_stricter_defaults(statement, lock):
+    db = SettingsDB({'statement_timeout': statement, 'lock_timeout': lock})
+    expected = {'statement_timeout': min(statement or 180000, 180000),
+                'lock_timeout': min(lock or 1000, 1000)}
+    execute = db.execute
+    snapshots = []
+
+    def checked(sql, params=()):
+        if 'pg_try_advisory_lock' in sql:
+            snapshots.append(dict(db.settings))
+            return SimpleNamespace(fetchone=lambda: (True,))
+        return execute(sql, params)
+
+    db.execute = checked
+    rail._acquire_manager_migration_lock(db)
+    assert snapshots == [expected]
+    assert db.settings == expected
+
+
+def test_manager_session_limit_mismatch_aborts_before_lock():
+    db = SettingsDB({'statement_timeout': 0, 'lock_timeout': 0}, ack=False)
+    with pytest.raises(RuntimeError, match='manager_index_session_timeout_not_acknowledged'):
+        rail._acquire_manager_migration_lock(db)
 
 
 def test_new_lock_wait_is_bounded_and_never_changes_old_lock_path(monkeypatch):

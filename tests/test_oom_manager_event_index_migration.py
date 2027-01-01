@@ -384,7 +384,50 @@ def _full_state():
 
 def test_full27_real_receipt_checkpoint_replay_and_history(manager_normal_prefix):
     manager_normal_prefix(26)
-    before=_full_state()
+    _assert_full27_apply_and_replay(_full_state())
+
+
+class TestHistoricalOrdinal27:
+    @pytest.fixture
+    def predecessor(self, purpose_predecessor):
+        # Only this class selects the real legacy adoption instead of the clean reset.
+        return purpose_predecessor
+
+    def test_full27_anchored_legacy_history_and_replay(self, manager_normal_prefix):
+        manager_normal_prefix(26)
+        before=_full_state()
+        self._assert_legacy_history(before, ALL26)
+        after=_assert_full27_apply_and_replay(before)
+        self._assert_legacy_history(after, ALL27)
+
+    @staticmethod
+    def _assert_legacy_history(state, items):
+        import json
+        from datetime import datetime, timezone
+
+        ((baseline,),)=state['baselines']
+        assert baseline['migration_ids_json']==[items[3].migration_id]
+        assert baseline['migration_checksums_json']=={items[3].migration_id:items[3].sha256}
+        receipts={row['migration_id']:row for row, in state['receipts']}
+        anchors={row['receipt_id']:row['identity_sha256'] for row, in state['anchors']}
+        assert len(state['receipts'])==len(receipts)==len(state['anchors'])==len(anchors)==len(items)-1
+        assert set(receipts)=={item.migration_id for item in items if item!=items[3]}
+        assert set(anchors)=={row['receipt_id'] for row in receipts.values()}
+        for position,item in enumerate(items,1):
+            if position==4:
+                continue
+            row=receipts[item.migration_id]
+            assert row['ordinal']==((1,1,2)[position-1] if position<=3 else position)
+            assert row['outcome']=='applied' and row['error_class'] is None
+            assert row['migration_filename']==item.filename and row['migration_sha256']==item.sha256
+            assert row['render_service_id']==legacy.ENV['RENDER_SERVICE_ID']
+            applied=datetime.fromisoformat(row['applied_at']).astimezone(timezone.utc)
+            identity=dict(row,applied_at=applied.isoformat(timespec='microseconds'))
+            raw=json.dumps(identity,sort_keys=True,separators=(',',':'),ensure_ascii=True).encode()
+            assert anchors[row['receipt_id']]==hashlib.sha256(raw).hexdigest()
+
+
+def _assert_full27_apply_and_replay(before):
     first=rail.run(legacy.DATABASE_URL,legacy.ENV)
     assert first['manager_event_index_preparation']['status']=='created_exact_valid'
     assert first['migrations'][-1]['outcome']=='applied'
@@ -403,6 +446,7 @@ def test_full27_real_receipt_checkpoint_replay_and_history(manager_normal_prefix
     with security.db() as db:
         assert len(rail._verify_catalog_checkpoint(db,service_id=legacy.ENV['RENDER_SERVICE_ID'])['allowlist'])==27
         assert index.verify_target(db) and index.verify_index(db)
+    return after
 
 
 def test_full27_missing26_refuses_before_new_index_DDL(manager_normal_prefix):

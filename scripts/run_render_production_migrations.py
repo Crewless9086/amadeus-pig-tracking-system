@@ -3093,6 +3093,9 @@ def _prepare_manager_event_index(connection, runtime_env, *, service_id):
         checkpoint = _verify_catalog_checkpoint(connection, service_id=service_id)
         baseline = _load_baseline(connection)
         baseline_ids = set(baseline["migration_ids"] if baseline else ())
+        # The adopted fourth-item baseline retained the first three receipts
+        # from two batches. Verify their anchored positions as a complete set.
+        adopted_ordinals = []
         for ordinal, item in enumerate(ALLOWLIST, 1):
             exists = connection.execute("""select exists(select 1 from app_private.production_migration_receipts
                 where migration_id=%s and outcome='applied')""", (item.migration_id,)).fetchone()[0]
@@ -3106,10 +3109,18 @@ def _prepare_manager_event_index(connection, runtime_env, *, service_id):
                 _verify_migration_log(connection, item.migration_id, required=False)
                 expected_checkpoint = _allowlist_payload(ALLOWLIST[:-1])
                 continue
-            receipt = _verify_receipt_row(connection, item, ordinal, service_id=service_id,
-                outcome="applied", create_anchor=False)
+            adopted = (baseline_ids == set(LEGACY_ADOPTION_BASELINE_IDS)
+                       and item.migration_id in LEGACY_ADOPTION_RECEIPT_IDS)
+            receipt = _verify_receipt_row(
+                connection, item, None if adopted else ordinal, service_id=service_id,
+                outcome="applied", create_anchor=False,
+            )
             if receipt.get("identity_anchor_missing"):
                 raise RuntimeError("legacy_migration_receipt_identity_unverifiable:" + item.migration_id)
+            if adopted:
+                adopted_ordinals.append(receipt["ordinal"])
+                if ordinal == 3 and adopted_ordinals not in ([1, 1, 2], [1, 2, 3]):
+                    raise RuntimeError("manager_index_legacy_receipt_ordinal_mismatch")
             _verify_migration_precondition(connection, item, already_applied=True)
             _verify_migration_readback(connection, item)
             if ordinal == 27:
@@ -3122,6 +3133,20 @@ def _prepare_manager_event_index(connection, runtime_env, *, service_id):
 def _acquire_manager_migration_lock(connection):
     """New tail only: at most one second waiting, no snapshot held while asleep."""
     settings = dict(connection.execute("select name,setting::integer from pg_catalog.pg_settings where name in ('statement_timeout','lock_timeout')").fetchall())
+    # This dedicated session also runs the older checkpoint and receipt code.
+    # Keep stricter provider limits for its entire lifetime, including preflight.
+    limits = {"lock_timeout": 1000, "statement_timeout": 180000}
+    max_settings = {k: min(settings[k] or cap, cap) for k, cap in limits.items()}
+    if settings != max_settings:
+        for name, value in max_settings.items():
+            if settings[name] != value:
+                connection.execute("select pg_catalog.set_config(%s,%s,false)", (name, str(value)))
+        settings = dict(connection.execute(
+            "select name,setting::integer from pg_catalog.pg_settings "
+            "where name in ('statement_timeout','lock_timeout')"
+        ).fetchall())
+        if settings != max_settings:
+            raise RuntimeError("manager_index_session_timeout_not_acknowledged")
     wait_seconds = min(1.0, settings['lock_timeout'] / 1000) if settings['lock_timeout'] else 1.0
     deadline = time.monotonic() + wait_seconds
     while True:
